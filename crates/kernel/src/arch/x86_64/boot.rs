@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! PVH entry: QEMU (and Firecracker, Cloud Hypervisor) load the image's segments at their physical addresses and start the CPU at the address in the `XEN_ELFNOTE_PHYS32_ENTRY` note, in 32-bit protected mode with paging disabled and `ebx` holding the physical address of the `hvm_start_info` structure.
 //!
 //! The entry identity-maps the first 4 GiB with 2 MiB pages, enables SSE (Rust code may use it), switches to 64-bit mode and calls `kernel_main` on the boot stack. The image is linked at a fixed address below 2 GiB, so 32-bit absolute addresses reach every symbol.

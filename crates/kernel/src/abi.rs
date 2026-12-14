@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! The functions the standard library calls (`x86_64-unknown-hermit`, `hermit-abi` 0.5.2).
 //!
 //! Each is defined with the types `hermit-abi` declares, so that the standard library's calls match exactly and inline under LTO. Failures return negative errno values, which the standard library turns into `io::Error`.

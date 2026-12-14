@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Split virtqueues (virtio 1.x, section 2.7).
 //!
 //! Each descriptor is paired permanently with one buffer, so posting buffer `i` is writing `i` into the available ring, and the used ring returns `i` with the length the device wrote. Memory is identity-mapped, so buffer addresses are the device's addresses too.

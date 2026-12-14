@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Switching between contexts: threads, and each CPU's idle loop.
 //!
 //! Every switch is a call: the switching context saves the registers the calling convention requires callees to preserve, and its stack pointer, then resumes the next context where it last switched. Threads run with interrupts disabled and switch only when they block, so nothing else needs saving: the vector registers are all caller-saved.

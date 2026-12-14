@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Starting the application processors.
 //!
 //! A started CPU begins in real mode at the page its startup IPI names. The trampoline below is copied to `TRAMPOLINE` (below 1 MiB, where the heap never reaches), moves through protected mode into long mode on the kernel's page tables, and calls the entry with the CPU's index on its own stack. CPUs start one at a time, so one copy of the parameters serves them all.

@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Futexes: threads waiting for a 32-bit word to change, kept in a table of locked buckets hashed by address.
 
 use super::{Thread, current, scheduler};

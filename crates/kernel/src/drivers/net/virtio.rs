@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! virtio-net (virtio 1.x, section 5.1), single queue pair.
 //!
 //! The driver posts buffers and returns used ones; it has no protocol knowledge. Every frame is preceded by a 12-byte `virtio_net_hdr`, which is zero for transmission since no offloads are negotiated yet.

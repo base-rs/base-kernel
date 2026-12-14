@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! A unikernel for Base's explicit scheduler capabilities.
 //!
 //! [`Scheduler`] composes Native's work-stealing executor and timers with [`KernelSelector`], one driver per worker, on our own kernel (`crates/kernel`), which linking this crate links. Images build for `x86_64-unknown-hermit`, whose standard library calls the kernel's `sys_*` functions.

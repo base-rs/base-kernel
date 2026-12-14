@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Bring up the network shard and answer ARP and ping for a while: `network [SECONDS]` (default 10).
 //!
 //! Boot with a virtio-net device and an address, for example on the tap device `bktap0` (see the readme):

@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Device interrupts: each wakes one thread.
 //!
 //! A thread registers for a vector on its own CPU and points its device there (MSI-X). When the device interrupts, the vector's stub records it, and the idle loop unparks the thread. Interrupts only arrive while the CPU is idle (see `arch::wait_for_interrupt`), so a busy CPU sees them when it next idles.

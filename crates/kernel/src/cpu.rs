@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Per-CPU data, addressed through each CPU's GS base.
 
 use crate::arch;

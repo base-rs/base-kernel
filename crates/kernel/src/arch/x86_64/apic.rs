@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! The local x2APIC: inter-processor interrupts and the TSC-deadline timer.
 //!
 //! Interrupts only wake idle CPUs (see `wait_for_interrupt`), so the vectors below carry no work: their handlers acknowledge the interrupt and return to the idle loop, which then looks for work.

@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! ARP for IPv4 over Ethernet (RFC 826): answering requests for the interface's address.
 
 use crate::ethernet::MacAddress;

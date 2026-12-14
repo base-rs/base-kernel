@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! The serial console (COM1, a 16550 UART): kernel messages, and the standard library's standard output and error.
 
 use crate::arch::{inb, outb};

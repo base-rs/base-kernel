@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! ICMP for IPv4 (RFC 792): answering echo requests.
 
 use crate::checksum;

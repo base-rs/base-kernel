@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Check that Native's executor, timers and shutdown run, with tasks on every CPU.
 
 #[cfg(target_os = "hermit")]

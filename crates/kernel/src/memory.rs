@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Physical memory: one identity map, built once on the boot CPU, and the heap.
 //!
 //! Every address below the end of RAM (and at least 4 GiB, which covers the devices below 4 GiB) maps to itself, so a pointer is also the address a device uses. The heap is all RAM above 1 MiB outside the image.

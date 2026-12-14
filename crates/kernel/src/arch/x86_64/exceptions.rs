@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! The interrupt descriptor table: every CPU exception prints the fault and stops the virtual machine, and the APIC's vectors (`apic`) acknowledge their interrupt and return to the idle loop.
 
 use super::read_cr2;

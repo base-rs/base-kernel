@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! x86-64 support: boot, CPU registers and instructions, exceptions.
 
 pub mod apic;

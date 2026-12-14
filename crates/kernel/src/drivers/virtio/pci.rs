@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! The virtio 1.x PCI transport (modern devices only): the common configuration, notification and device-specific registers that the vendor capabilities locate, and MSI-X.
 
 use crate::drivers::pci::{self, Function};

@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Per-CPU descriptor tables: the code segment, and a task-state segment whose interrupt stack catches faults that cannot run on the faulting stack, such as a thread overflowing into its guard page.
 
 use crate::memory;

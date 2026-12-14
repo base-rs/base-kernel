@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! The base-kernel kernel: boot, memory, threads, time and devices, compiled into the application for `x86_64-unknown-hermit`.
 //!
 //! The image boots through PVH (`arch::x86_64::boot`), builds the identity map and heap, makes the boot code the main thread (`thread`), starts the other CPUs into their idle loops, and enters the standard library, which runs `main`. The standard library reaches the kernel through the functions in `abi`. See `context/architecture.md`.

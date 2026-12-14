@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! A standard-library program on the base-kernel kernel: output, arguments, the environment, allocation, time, entropy (through `HashMap`'s random keys) and exit.
 
 use kernel as _;

@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! The internet checksum (RFC 1071): the ones' complement of the ones' complement sum of 16-bit big-endian words.
 
 /// Add `bytes` to a running ones' complement sum, as 16-bit big-endian words; an odd final byte is padded with zero.

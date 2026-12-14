@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Thread stacks: fixed slots in `memory::STACK_REGION`, each with unmapped pages below its stack, so that an overflow faults instead of overwriting other memory.
 //!
 //! A slot's pages are mapped from the top down as stacks need them, and stay mapped: a finished thread's slot, with its memory, goes to the next thread. Mappings are never removed, so no CPU needs its TLB flushed.

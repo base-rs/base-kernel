@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Time from KVM's paravirtual clock (kvmclock).
 //!
 //! KVM publishes how to convert the time-stamp counter to nanoseconds since boot, and the wall-clock time at boot. When it marks the TSC stable across CPUs, the conversion taken at boot holds for the whole run, so reading the clock is a TSC read, a multiply and a shift.

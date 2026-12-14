@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Threads: creation, exit, joining and sleeping. Scheduling is in `scheduler`, futexes in `futex`, stacks in `stack`.
 
 pub mod futex;

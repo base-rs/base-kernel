@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! base-kernel's network protocols.
 //!
 //! Independent of the kernel and its devices: the protocols take frames and the buffers to answer them in, and return what to send, so they build, test and fuzz on the host. The kernel's shards (`kernel::shard`) connect them to devices.

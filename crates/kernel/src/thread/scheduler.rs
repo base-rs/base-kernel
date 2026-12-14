@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Per-CPU scheduling: each thread stays on the CPU it was placed on, and gives up the CPU only when it blocks, yields or exits.
 //!
 //! A blocking thread switches to its CPU's idle loop, which runs the next ready thread, or fires expired timers, or waits. It polls for work for `POLL_NANOSECONDS` first, since waking a halted virtual CPU costs a VM exit on both sides, then halts until an interrupt: the TSC-deadline timer for the earliest timed wait, or a wake-up from another CPU that gave it work.

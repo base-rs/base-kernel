@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Network shards: a device queue pair and the protocols, run by one thread.
 //!
 //! Milestone 3 has one shard, on the single queue pair, answering ARP and ping. Its owner (the selector's first worker) calls `enter` once, then `poll` in each turn, and `prepare_wait`/`finish_wait` around parking, so that a frame arriving while it is parked raises an interrupt that unparks it.

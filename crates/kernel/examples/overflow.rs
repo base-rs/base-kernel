@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! A thread that overflows its stack faults on the guard page below it: the kernel reports the overflow and exits with status 70.
 
 use kernel as _;

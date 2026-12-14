@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! The PVH start information (`hvm_start_info`, Xen's `arch-x86/hvm/start_info.h`): the memory map and command line.
 
 const MAGIC: u32 = 0x336E_C578;

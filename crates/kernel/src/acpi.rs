@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! The ACPI tables the kernel reads: the MADT's list of CPUs, and the MCFG's PCI configuration space.
 
 use alloc::vec::Vec;

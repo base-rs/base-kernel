@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Thread-local storage for the standard library's thread-locals (static executable, initial-exec model, x86-64 variant II).
 //!
 //! A thread's TLS block lies immediately below its thread pointer, which the FS base holds. The thread pointer addresses a control block whose first word points to itself. The block starts as a copy of the image's TLS template: its initialized data, then zeros.

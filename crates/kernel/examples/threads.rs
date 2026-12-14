@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Milestone 2's checks: threads on every CPU, blocking and waking across CPUs, timed waits, and thread lifetimes. Exits with status 1 if a check fails.
 //!
 //! The target aborts on panic, so a panic in any thread ends the program, as it does under Hermit.

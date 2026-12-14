@@ -1,3 +1,6 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
 //! Echo and HTTP benchmark servers, written once against the scheduler capabilities, for comparing guests:
 //!
 //! - Our kernel: `NativeScheduler<KernelSelector>`, once it has TCP (milestone 5 of `context/architecture.md`). The Hermit proof of concept ran here as `NativeScheduler<HermitSelector>`; see `context/hermit.md`.
