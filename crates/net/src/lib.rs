@@ -3,7 +3,7 @@
 
 //! base-kernel's network protocols.
 //!
-//! Independent of the kernel and its devices: the protocols take frames and the buffers to answer them in, and return what to send, so they build, test and fuzz on the host. The kernel's shards (`kernel::shard`) connect them to devices.
+//! Independent of the kernel and its devices: the protocols take frames and the buffers to answer them in, and return what to send, so they build, test and fuzz on the host. The kernel's shards (`base_kernel_system::shard`) connect them to devices.
 //!
 //! So far: Ethernet, ARP and IPv4, and ICMP echo, enough for an interface to answer ARP and ping.
 

@@ -1,15 +1,16 @@
 [package]
-name = "kernel"
-version = "0.0.0"
+name = "base-kernel-system"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/base-rs/base-kernel"
-publish = false
-description = "The base-kernel kernel: boot, memory, threads, time and devices, compiled into the application."
+description = "base-kernel's no_std kernel: boot, memory, threads, time, devices and network shards, compiled into the application for x86_64-unknown-hermit."
+readme = "readme.md"
+include = ["src/**", "Cargo.toml", "readme.md", "license.md"]
 
 [dependencies]
-net = { path = "../net" }
+base-kernel-net = { path = "../net", version = "0.1.0" }
 # The types of the functions the standard library calls, at the version it was built with.
 hermit-abi = "=0.5.2"
 talc = { version = "5.2", default-features = false }

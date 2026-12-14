@@ -3,7 +3,7 @@
 
 //! A standard-library program on the base-kernel kernel: output, arguments, the environment, allocation, time, entropy (through `HashMap`'s random keys) and exit.
 
-use kernel as _;
+use base_kernel_system as _;
 
 use std::{
     collections::HashMap,

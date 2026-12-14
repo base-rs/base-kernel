@@ -16,7 +16,7 @@ const BATCH: usize = 64;
 
 pub struct Shard {
     device: VirtioNet,
-    interface: net::Interface,
+    interface: base_kernel_net::Interface,
     registration: Option<Registration>,
 }
 
@@ -28,7 +28,7 @@ pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 static SHARD: Mutex<Option<Shard>> = Mutex::new(None);
 
 /// Make the shard for `device`, configured as `interface`, available to `take`.
-pub(crate) fn install(device: VirtioNet, interface: net::Interface) {
+pub(crate) fn install(device: VirtioNet, interface: base_kernel_net::Interface) {
     *SHARD.lock() = Some(Shard {
         device,
         interface,
@@ -42,7 +42,7 @@ pub fn take() -> Option<Shard> {
 }
 
 impl Shard {
-    pub fn interface(&self) -> &net::Interface {
+    pub fn interface(&self) -> &base_kernel_net::Interface {
         &self.interface
     }
 

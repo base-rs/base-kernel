@@ -5,7 +5,7 @@
 //!
 //! The target aborts on panic, so a panic in any thread ends the program, as it does under Hermit.
 
-use kernel as _;
+use base_kernel_system as _;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};

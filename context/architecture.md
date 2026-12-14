@@ -54,7 +54,7 @@ A request to a server on CPU 2 flows as: the device writes a frame into a receiv
 
 ## Components
 
-### Standard library interface (`kernel::abi`)
+### Standard library interface (`base_kernel_system::abi`)
 
 Applications build for `x86_64-unknown-hermit` with Hermit's prebuilt standard library (`rust-std-hermit`). The standard library calls these functions, which the kernel defines; the list comes from linking a standard-library program without a kernel:
 
@@ -72,30 +72,30 @@ The kernel enters the program through the standard library's `runtime_entry(argc
 
 The target shapes the kernel: application code may use the red zone below the stack pointer and SSE registers, so every interrupt and exception switches to a per-CPU interrupt stack (IST) and saves the SIMD state (`xsaveopt`) before running Rust code.
 
-### Boot (`kernel::arch::boot`)
+### Boot (`base_kernel_system::arch::boot`)
 
 The image is the application's static PIE ELF with a PVH note, booted directly by QEMU's `-kernel` (and later Firecracker and Cloud Hypervisor) without a loader. It is linked at a fixed base above 1 MiB, where QEMU's PVH loading places its segments; the boot code applies the image's relative relocations before running Rust code that depends on them. A short 32-bit entry builds the boot page tables, enables long mode and jumps to Rust with the PVH start information: memory map, command line, ACPI root pointer.
 
-### Memory (`kernel::memory`)
+### Memory (`base_kernel_system::memory`)
 
 - All RAM is identity-mapped with 1 GiB pages (2 MiB where needed), with code read-only and executable and everything else non-executable, built before any other CPU starts. Device registers are mapped uncached during device discovery, also before other CPUs start. A virtual address is therefore the physical address the device uses: any heap buffer is DMA-capable and physically contiguous, and no translation or bounce buffer is needed.
 - The heap is the remaining RAM, behind a scalable allocator with per-CPU caches; `sys_malloc` and Rust's global allocator share it.
 - Thread stacks come from a reserved region of fixed slots separated by unmapped guard pages, mapped with 4 KiB pages. A slot's pages are mapped on first touch by the page-fault handler under one lock, and kept for reuse, so slots are never unmapped and need no TLB shootdowns.
 
-### CPUs, interrupts and time (`kernel::arch`, `kernel::time`)
+### CPUs, interrupts and time (`base_kernel_system::arch`, `base_kernel_system::time`)
 
 - SMP start-up through the x2APIC with INIT-SIPI, from the CPUs in ACPI's MADT, through a real-mode trampoline copied to `0x8000`; per-CPU data reached through `gs`.
 - Interrupts: threads run with interrupts disabled, and a CPU enables them only in its idle loop, for one `sti; hlt`. An interrupt therefore never lands in application code, so its red zone and vector registers never need saving, kernel locks need no interrupt masking, and the handlers only acknowledge the interrupt. Faults that may come from a broken stack (NMI, double fault, page fault, machine check) run on a per-CPU IST stack. Later: MSI-X vectors routed to the CPU that owns each device queue; IPIs to wake a halted CPU or to forward work.
 - Time: the invariant TSC as the monotonic clock, calibrated from the hypervisor (kvmclock or CPUID); the TSC-deadline timer for per-CPU wake-ups; wall-clock time from kvmclock. Timers stay in Native's per-worker queues; the kernel only needs "wake this CPU at time T".
 
-### Threads (`kernel::thread`)
+### Threads (`base_kernel_system::thread`)
 
 Few threads: one Native worker per CPU, plus blocking-pool threads. Each thread is placed on a CPU when created, round-robin unless the creator names one, and stays there. Each CPU has a run queue and switches only when its running thread blocks, on a futex, a sleep, a join or a driver wait. Futexes are a hash of wait queues keyed by address.
 
 Threads are pinned unless marked preemptible. Event-driven workers do best when they run until they block, on a CPU of their own, so that is the default; preemption is an opt-in property of a thread, not a policy applied to all of them. This is not yet implemented, and will be when the selector's blocking pool needs it:
 
 - **Pinned (the default).** Runs until it blocks, is never preempted, and never migrates. Native's workers are pinned. Pinned threads run with interrupts disabled, so they pay nothing for preemption existing.
-- **Preemptible (opt-in).** Marked by the thread itself with `kernel::thread::set_preemptible(true)`, since the standard library's `sys_spawn2` carries no such flag (it always passes the normal priority). The selector marks its blocking-pool threads, which run long synchronous work beside the workers. A preemptible thread runs with interrupts enabled. A preempting interrupt runs on a per-CPU IST stack, so the thread's red zone is preserved, and saves its full register state, including the vector registers with `XSAVE`, into an area only preemptible threads have.
+- **Preemptible (opt-in).** Marked by the thread itself with `base_kernel_system::thread::set_preemptible(true)`, since the standard library's `sys_spawn2` carries no such flag (it always passes the normal priority). The selector marks its blocking-pool threads, which run long synchronous work beside the workers. A preemptible thread runs with interrupts enabled. A preempting interrupt runs on a per-CPU IST stack, so the thread's red zone is preserved, and saves its full register state, including the vector registers with `XSAVE`, into an area only preemptible threads have.
 
 Preemption has two triggers, and no tick runs otherwise:
 
@@ -110,7 +110,7 @@ An idle CPU polls its queue for 50 µs before halting, since waking a halted vir
 
 Thread stacks are fixed 64 MiB slots in a virtual region above RAM, mapped from the top down with 4 KiB pages and an unmapped guard below. A finished thread's slot, with its memory, goes to the next thread, and mappings are only added, never removed, so no CPU needs a TLB shootdown; Hermit's equivalent race, unlocked page-table updates during concurrent thread creation, cannot occur.
 
-### Devices (`kernel::drivers`)
+### Devices (`base_kernel_system::drivers`)
 
 - PCI enumeration through the configuration space (ECAM from ACPI MCFG on QEMU's `q35` machine, which the kernel targets; the legacy I/O ports otherwise), MSI-X set-up.
 - Virtio 1.x over PCI (modern only): feature negotiation, split virtqueues with event-index notification suppression, per-queue MSI-X.
@@ -119,7 +119,7 @@ Thread stacks are fixed 64 MiB slots in a virtual region above RAM, mapped from 
 
 Later: virtio-blk, virtio-fs and a read-only image for files; virtio-rng if RDRAND is unavailable; virtio over MMIO for Firecracker.
 
-### Network protocols (`net` crate)
+### Network protocols (`base-kernel-net`)
 
 A `no_std` crate with `alloc`, independent of the kernel and the hardware, so that it is tested, fuzzed and benchmarked on the host:
 
@@ -129,7 +129,7 @@ A `no_std` crate with `alloc`, independent of the kernel and the hardware, so th
 
 The crate's interfaces are explicit: it receives a frame, the time and a buffer allocator, and returns the frames to send, the events for connections, and the next deadline. It owns no threads, clocks or devices.
 
-### Network shards (`kernel::shard`)
+### Network shards (`base_kernel_system::shard`)
 
 One per CPU, each owning a virtio-net queue pair, its receive buffer pool, its connections, their timers, and a mailbox for work from other CPUs. Shards share only read-mostly state: interface addresses, the neighbor table, routes and the listening table.
 
@@ -153,28 +153,28 @@ Zero-copy follows the existing contracts. A stream reader's owned `read` returns
 base-kernel/
   Cargo.toml            workspace; the `base-kernel` crate (std): selector, scheduler()
   src/selector/         KernelSelector, KernelDriver, socket and packet handles
-  crates/kernel/        no_std
+  crates/system/        base-kernel-system: no_std
     src/abi/            sys_* functions, runtime entry, TLS
     src/arch/x86_64/    boot (PVH), GDT/IDT/IST, x2APIC, MSI-X, SMP, TSC
     src/memory/         identity map, heap, stack slots, page faults
     src/thread/         threads, run queues, futexes
     src/drivers/        pci.rs, virtio/{pci.rs, queue.rs}, net/virtio.rs, serial.rs
     src/shard/          per-CPU network shards, mailboxes, steering
-  crates/net/           no_std: ethernet.rs, arp.rs, ipv4.rs, icmp.rs, udp.rs, tcp/
+  crates/net/           base-kernel-net: no_std: ethernet.rs, arp.rs, ipv4.rs, icmp.rs, udp.rs, tcp/
   examples/             bench, smoke
   tests/                conformance suites, run in QEMU
   bench/                the Linux comparison
 ```
 
-Device drivers live under `kernel/src/drivers/`; protocol implementations live in the `net` crate (`net/src/tcp/`, `net/src/udp.rs`), separate from the drivers so that they build and test on the host.
+Device drivers live under `crates/system/src/drivers/`; protocol implementations live in `base-kernel-net` (`crates/net/src/tcp/`, `crates/net/src/udp.rs`), separate from the drivers so that they build and test on the host.
 
 ## Milestones
 
 Each milestone ends with something that runs in QEMU and a measurement or test that shows it.
 
-1. **Boot.** PVH entry, long mode, identity map, serial, heap, `runtime_entry`, TLS, exit: a standard-library "hello" runs. *Done*: `crates/kernel`, `cargo boot -p kernel --example hello`; a 107 KiB image runs from QEMU start to exit in about 110 ms, including a 20 ms sleep, and `sys_clock_gettime` inlines away entirely in release builds.
+1. **Boot.** PVH entry, long mode, identity map, serial, heap, `runtime_entry`, TLS, exit: a standard-library "hello" runs. *Done*: `crates/system`, `cargo boot -p base-kernel-system --example hello`; a 107 KiB image runs from QEMU start to exit in about 110 ms, including a 20 ms sleep, and `sys_clock_gettime` inlines away entirely in release builds.
 2. **Threads and time.** SMP start-up, run queues, futexes, stacks, TSC clock and deadlines: Native's smoke example runs on all CPUs. *Done*: `KernelSelector` in `src/selector/`; `./test.sh` passes up to 8 CPUs, and soak runs pass at 16, 24 and 32.
-3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping. *Done*: `drivers/`, `interrupt.rs` and `shard.rs` in `crates/kernel`, and `crates/net` (Ethernet, ARP, IPv4, ICMP echo, with 100% coverage on the host); the `network` example answers pings in 35–40 µs at 2 ms intervals, and in 90 µs from a halted CPU, in line with a Linux 7.3.8 guest under the same QEMU configuration (38 µs and 112 µs).
+3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping. *Done*: `drivers/`, `interrupt.rs` and `shard.rs` in `crates/system`, and `crates/net` (Ethernet, ARP, IPv4, ICMP echo, with 100% coverage on the host); the `network` example answers pings in 35–40 µs at 2 ms intervals, and in 90 µs from a halted CPU, in line with a Linux 7.3.8 guest under the same QEMU configuration (38 µs and 112 µs).
 4. **UDP and IP.** Ethernet, ARP, IPv4, ICMP, UDP, the selector's packet handles: the datagram conformance suites pass.
 5. **TCP, one shard.** Our TCP with copying buffers on a single queue: the stream conformance suites pass, and the echo and HTTP benchmarks run against Linux.
 6. **Shards.** Multiqueue, one shard per CPU, flow ownership and mailboxes: throughput scales with connections in the 32-connection benchmarks.
@@ -184,7 +184,7 @@ Then: IPv6, DHCP and DNS, files (read-only image, virtio-blk), graceful shutdown
 
 ## Testing
 
-- `net` on the host: unit tests per protocol, recorded packet traces replayed through the TCP state machine, and fuzzing of every parser.
+- `base-kernel-net` on the host: unit tests per protocol, recorded packet traces replayed through the TCP state machine, and fuzzing of every parser.
 - Kernel and selector in QEMU: the examples through `test.sh`; from milestone 4, the `base-scheduler-conformance` suites, one boot per case since the target aborts on panic (the proof of concept's harness, `conformance.sh` and `tests/conformance.rs` in commit `89185e5`, is the starting point); and TCP interoperability against Linux peers on the tap network.
 - Performance: `bench/run.py`, extended to the kernel as a second guest, with the Linux guest as the reference.
 - Inlining: a probe program built with the release profile, whose disassembly is checked so that the fast paths (`Instant::now`, allocation, uncontended lock release, an operation on the current shard) contain no calls into the kernel, as a test that fails when a change stops them inlining.

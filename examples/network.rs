@@ -32,9 +32,9 @@ fn main() -> std::io::Result<()> {
     });
     println!(
         "network: {} frames received, {} answered, {} dropped.",
-        kernel::shard::RECEIVED.load(Ordering::Relaxed),
-        kernel::shard::ANSWERED.load(Ordering::Relaxed),
-        kernel::shard::DROPPED.load(Ordering::Relaxed),
+        base_kernel_system::shard::RECEIVED.load(Ordering::Relaxed),
+        base_kernel_system::shard::ANSWERED.load(Ordering::Relaxed),
+        base_kernel_system::shard::DROPPED.load(Ordering::Relaxed),
     );
     scheduler.block_on(scheduler.shutdown());
     Ok(())

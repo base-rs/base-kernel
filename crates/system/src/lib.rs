@@ -3,7 +3,7 @@
 
 //! The base-kernel kernel: boot, memory, threads, time and devices, compiled into the application for `x86_64-unknown-hermit`.
 //!
-//! The image boots through PVH (`arch::x86_64::boot`), builds the identity map and heap, makes the boot code the main thread (`thread`), starts the other CPUs into their idle loops, and enters the standard library, which runs `main`. The standard library reaches the kernel through the functions in `abi`. See `context/architecture.md`.
+//! The image boots through PVH (`arch::x86_64::boot`), builds the identity map and heap, makes the boot code the main thread (`thread`), starts the other CPUs into their idle loops, and enters the standard library, which runs `main`. The standard library reaches the kernel through the functions in `abi`. See [the architecture](https://github.com/base-rs/base-kernel/blob/main/context/architecture.md).
 
 // The kernel exists only for its target; elsewhere, such as in host builds of the workspace, the crate is empty.
 #![cfg(target_os = "hermit")]
@@ -99,14 +99,14 @@ fn start_network<'a>(mut parameters: impl Iterator<Item = &'a [u8]>) {
             return;
         }
     };
-    let mac = net::ethernet::MacAddress(device.mac());
+    let mac = base_kernel_net::ethernet::MacAddress(device.mac());
     let address = parameters
         .find_map(|word| word.strip_prefix(b"ip="))
         .and_then(|value| core::str::from_utf8(value).ok());
-    match address.map(|address| (address, net::ipv4::Cidr::parse(address))) {
+    match address.map(|address| (address, base_kernel_net::ipv4::Cidr::parse(address))) {
         Some((_, Some(address))) => {
             kprintln!("base-kernel: network {mac} {address}");
-            shard::install(device, net::Interface::new(mac, address));
+            shard::install(device, base_kernel_net::Interface::new(mac, address));
         }
         Some((text, None)) => kprintln!("base-kernel: network {mac}: cannot parse ip={text}"),
         None => kprintln!("base-kernel: network {mac}: no address; set ip=ADDRESS/PREFIX"),
