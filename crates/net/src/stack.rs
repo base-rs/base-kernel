@@ -241,6 +241,8 @@ impl Stack {
     }
 
     /// Which shard should handle `frame`, as received by this one: decided from its headers alone, verifying no checksum but the IPv4 header's, so that frames are verified once, by the shard that handles them.
+    ///
+    /// A SYN opening a connection is handled by the shard that receives it, if that shard listens, without asking the others whether they have the connection already: so a device must deliver each flow's segments to one queue, until it transmits on another, as a tap device does. One that spread a flow over queues could make two shards answer it.
     pub fn steer(&self, frame: &[u8]) -> Steering {
         let shards = self.shards.max(1);
         if shards == 1 {

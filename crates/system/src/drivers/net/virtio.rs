@@ -66,7 +66,11 @@ fn enable(
     let mut queue =
         Queue::new(size, buffer_size, device_writes).ok_or("out of memory for a queue")?;
     let (descriptors, driver, device) = queue.addresses();
-    queue.set_notify(transport.enable_queue(index, size, descriptors, driver, device, entry));
+    queue.set_notify(
+        transport
+            .enable_queue(index, size, descriptors, driver, device, entry)
+            .ok_or("the device could not assign a queue's interrupt")?,
+    );
     // Receive interrupts only when the waiting owner asks; senders reclaim transmit completions before they send.
     queue.set_interrupts(false);
     Ok(queue)
@@ -103,6 +107,10 @@ impl VirtioNet {
             let most = unsafe {
                 read_volatile((transport.device_config() + CONFIG_MAX_QUEUE_PAIRS) as *const u16)
             };
+            // The specification allows 1 to 0x8000 pairs; the control queue's index must fit in 16 bits too.
+            if !(1..0x8000).contains(&most) {
+                return Err("the device reports an unusable number of queue pairs");
+            }
             let pairs = pairs
                 .min(usize::from(most))
                 .min(usize::from(transport.msix_entries()))
@@ -171,6 +179,9 @@ impl VirtioNet {
     }
 }
 
+/// How long to wait for the device to acknowledge a control command, in polls of the used ring.
+const COMMAND_POLLS: u32 = 100_000_000;
+
 /// Send a control command, its class, command and data in `request`, and wait for the device to acknowledge it.
 fn command(control: &mut Queue, request: &[u8]) -> Result<(), &'static str> {
     control.chain(0, 1);
@@ -179,7 +190,12 @@ fn command(control: &mut Queue, request: &[u8]) -> Result<(), &'static str> {
     control.post(0, request.len() as u32);
     control.publish();
     // The device answers control commands at once; it is set up during boot, before anything else would run.
+    let mut polls = 0;
     while control.take_used().is_none() {
+        polls += 1;
+        if polls == COMMAND_POLLS {
+            return Err("the device did not answer a control command");
+        }
         core::hint::spin_loop();
     }
     if control.buffer(1)[0] == CONTROL_OK {

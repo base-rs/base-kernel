@@ -183,7 +183,7 @@ impl Transport {
         }
     }
 
-    /// Configure and enable queue `index` with the given ring addresses, raising MSI-X entry `vector` (or `NO_VECTOR`). Returns the queue's notification register.
+    /// Configure and enable queue `index` with the given ring addresses, raising MSI-X entry `vector` (or `NO_VECTOR`). Returns the queue's notification register, or `None` if the device could not assign the vector, leaving the queue disabled.
     pub fn enable_queue(
         &self,
         index: u16,
@@ -192,7 +192,7 @@ impl Transport {
         driver: u64,
         device: u64,
         vector: u16,
-    ) -> u64 {
+    ) -> Option<u64> {
         // SAFETY: As above.
         unsafe {
             write(self.common + QUEUE_SELECT, index);
@@ -201,9 +201,14 @@ impl Transport {
             write(self.common + QUEUE_DRIVER, driver);
             write(self.common + QUEUE_DEVICE, device);
             write(self.common + QUEUE_MSIX_VECTOR, vector);
+            // The device reads back `NO_VECTOR` for a vector it could not assign (virtio 1.x, section 4.1.4.3).
+            let assigned: u16 = read(self.common + QUEUE_MSIX_VECTOR);
+            if assigned != vector {
+                return None;
+            }
             let notify_offset: u16 = read(self.common + QUEUE_NOTIFY_OFF);
             write(self.common + QUEUE_ENABLE, 1u16);
-            self.notify + u64::from(notify_offset) * u64::from(self.notify_multiplier)
+            Some(self.notify + u64::from(notify_offset) * u64::from(self.notify_multiplier))
         }
     }
 
