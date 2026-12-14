@@ -15,6 +15,11 @@ pub mod ipv4;
 use ethernet::MacAddress;
 use ipv4::Cidr;
 
+/// The `N` bytes of `bytes` at `offset`, for fields of a header whose length was checked when it was taken.
+fn field<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
+    core::array::from_fn(|index| bytes[offset + index])
+}
+
 /// One Ethernet interface's IPv4 configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct Interface {
@@ -229,6 +234,48 @@ mod tests {
             None,
             "ICMP checksum"
         );
+    }
+
+    #[test]
+    fn ignores_other_protocols_and_malformed_packets() {
+        let mut reply = [0u8; 128];
+        let (frame, length) = echo_request(OUR_ADDRESS, b"x");
+        let mut ipv6 = frame;
+        ipv6[12..14].copy_from_slice(&[0x86, 0xDD]);
+        assert_eq!(
+            interface().receive(&ipv6[..length], &mut reply),
+            None,
+            "another Ethernet type"
+        );
+        let mut udp = frame;
+        udp[14 + 9] = ipv4::PROTOCOL_UDP;
+        udp[14 + 10..14 + 12].copy_from_slice(&[0, 0]);
+        let sum = checksum::checksum(&udp[14..34]);
+        udp[14 + 10..14 + 12].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(
+            interface().receive(&udp[..length], &mut reply),
+            None,
+            "an unsupported IP protocol"
+        );
+        assert_eq!(
+            interface().receive(&frame[..20], &mut reply),
+            None,
+            "a truncated IPv4 header"
+        );
+        let arp = arp_request(OUR_ADDRESS);
+        assert_eq!(
+            interface().receive(&arp[..30], &mut reply),
+            None,
+            "a truncated ARP packet"
+        );
+    }
+
+    #[test]
+    fn answers_only_into_a_large_enough_buffer() {
+        let arp = arp_request(OUR_ADDRESS);
+        assert_eq!(interface().receive(&arp, &mut [0u8; 41]), None);
+        let (frame, length) = echo_request(OUR_ADDRESS, b"payload");
+        assert_eq!(interface().receive(&frame[..length], &mut [0u8; 30]), None);
     }
 
     #[test]

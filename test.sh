@@ -10,7 +10,7 @@ expect() {
 	local status="$1" cpus="$2" package="$3" example="$4"
 	shift 4
 	local output
-	output=$(BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_PARAMETERS="env=GREETING=hello" timeout 120 cargo run -q ${PROFILE:-} -p "$package" --example "$example" -- "$@" 2>&1)
+	output=$(BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_PARAMETERS="env=GREETING=hello" timeout 120 cargo boot -q ${PROFILE:-} -p "$package" --example "$example" -- "$@" 2>&1)
 	local actual=$?
 	if [ "$actual" -eq "$status" ]; then
 		echo "ok   $example on $cpus CPUs: status $actual"
@@ -26,7 +26,7 @@ network_check() {
 	local cpus="$1" log
 	log=$(mktemp)
 	BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_TAP="$TAP" BASE_KERNEL_PARAMETERS="ip=$ADDRESS/24" \
-		timeout 120 cargo run -q ${PROFILE:-} --example network -- 15 >"$log" 2>&1 &
+		timeout 120 cargo boot -q ${PROFILE:-} --example network -- 15 >"$log" 2>&1 &
 	local vm=$!
 	for _ in $(seq 1 600); do
 		grep -q "answering" "$log" && break
@@ -57,10 +57,10 @@ TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
 ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
 
 # The protocols, on the host.
-if cargo test -q -p net --target x86_64-unknown-linux-gnu >/dev/null 2>&1; then
+if cargo test -q -p net >/dev/null 2>&1; then
 	echo "ok   net: protocol tests on the host"
 else
-	echo "FAIL net: protocol tests on the host (cargo test -p net --target x86_64-unknown-linux-gnu)"
+	echo "FAIL net: protocol tests on the host (cargo test -p net)"
 	failures=$((failures + 1))
 fi
 

@@ -28,7 +28,6 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEDULER = ROOT.parent / "base-scheduler-portable-native"
 OUTPUT = ROOT / "target" / "bench"
 GUEST_ADDRESS = "10.77.0.2"
 PORT = 9000
@@ -39,13 +38,13 @@ def run(command, **options):
     return subprocess.run(command, check=True, **options)
 
 
-def build(kernel_release):
+def build(kernel_release, scheduler):
     run(
         ["cargo", "build", "--release", "--target", "x86_64-unknown-linux-gnu", "--example", "bench"],
         cwd=ROOT,
         env={**os.environ, "RUSTFLAGS": "-C target-feature=+crt-static"},
     )
-    run(["cargo", "build", "--release", "--locked", "-p", "base-scheduler-benchmark-echo"], cwd=SCHEDULER)
+    run(["cargo", "build", "--release", "--locked", "-p", "base-scheduler-benchmark-echo"], cwd=scheduler)
     initramfs = OUTPUT / "linux-initramfs.cpio"
     modules = Path("/lib/modules") / kernel_release / "kernel"
     write_initramfs(
@@ -59,7 +58,7 @@ def build(kernel_release):
     )
     return {
         "initramfs": initramfs,
-        "client": SCHEDULER / "target/release/base-scheduler-benchmark-echo",
+        "client": scheduler / "target/release/base-scheduler-benchmark-echo",
     }
 
 
@@ -149,6 +148,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--kernel-release", default=sorted(os.listdir("/lib/modules"))[-1])
     parser.add_argument("--tap", default="bktap0")
+    parser.add_argument("--scheduler", type=Path, default=ROOT.parent / "base-scheduler", help="a base-scheduler checkout, which builds the echo benchmark client")
     parser.add_argument("--vcpus", type=int, default=4)
     parser.add_argument("--guest-cpus", default="0-5", help="host CPUs for QEMU, including its vhost thread")
     parser.add_argument("--client-cpus", default="8-15", help="host CPUs for the load generators")
@@ -163,7 +163,7 @@ def main():
     options = parser.parse_args()
     options.kernel = Path("/lib/modules") / options.kernel_release / "vmlinuz"
 
-    artifacts = build(options.kernel_release)
+    artifacts = build(options.kernel_release, options.scheduler)
     cases = [("echo", connections, size) for connections in options.connections for size in options.bytes]
     cases += [("http", connections, None) for connections in options.connections]
     cases = [case for case in cases if case[0] in options.modes]

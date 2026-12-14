@@ -23,3 +23,24 @@ pub fn echo_reply(message: &[u8], reply: &mut [u8]) -> Option<usize> {
     reply[2..4].copy_from_slice(&sum.to_be_bytes());
     Some(message.len())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_room_for_the_reply() {
+        let mut request = [ECHO_REQUEST, 0, 0, 0, 0, 1, 0, 1, b'x'];
+        let sum = checksum::checksum(&request);
+        request[2..4].copy_from_slice(&sum.to_be_bytes());
+        let mut reply = [0u8; 9];
+        assert_eq!(echo_reply(&request, &mut reply), Some(9));
+        assert_eq!(echo_reply(&request, &mut reply[..8]), None);
+        let mut reply_to_reply = [0u8; 9];
+        assert_eq!(
+            echo_reply(&reply, &mut reply_to_reply),
+            None,
+            "only requests are answered"
+        );
+    }
+}

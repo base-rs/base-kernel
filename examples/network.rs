@@ -3,7 +3,7 @@
 //! Boot with a virtio-net device and an address, for example on the tap device `bktap0` (see the readme):
 //!
 //! ```bash
-//! BASE_KERNEL_TAP=bktap0 BASE_KERNEL_PARAMETERS="ip=10.77.0.2/24" cargo run --release --example network -- 30
+//! BASE_KERNEL_TAP=bktap0 BASE_KERNEL_PARAMETERS="ip=10.77.0.2/24" cargo boot --release --example network -- 30
 //! ```
 
 #[cfg(target_os = "hermit")]

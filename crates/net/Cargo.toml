@@ -2,7 +2,9 @@
 name = "net"
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.99"
 license = "MIT"
+repository = "https://github.com/base-rs/base-kernel"
 publish = false
 description = "base-kernel's network protocols: no_std, independent of the kernel and its devices, so that they build and test on the host."
 

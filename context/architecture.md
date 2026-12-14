@@ -172,9 +172,9 @@ Device drivers live under `kernel/src/drivers/`; protocol implementations live i
 
 Each milestone ends with something that runs in QEMU and a measurement or test that shows it.
 
-1. **Boot.** PVH entry, long mode, identity map, serial, heap, `runtime_entry`, TLS, exit: a standard-library "hello" runs. *Done*: `crates/kernel`, `cargo run -p kernel --example hello`; a 107 KiB image runs from QEMU start to exit in about 110 ms, including a 20 ms sleep, and `sys_clock_gettime` inlines away entirely in release builds.
+1. **Boot.** PVH entry, long mode, identity map, serial, heap, `runtime_entry`, TLS, exit: a standard-library "hello" runs. *Done*: `crates/kernel`, `cargo boot -p kernel --example hello`; a 107 KiB image runs from QEMU start to exit in about 110 ms, including a 20 ms sleep, and `sys_clock_gettime` inlines away entirely in release builds.
 2. **Threads and time.** SMP start-up, run queues, futexes, stacks, TSC clock and deadlines: Native's smoke example runs on all CPUs. *Done*: `KernelSelector` in `src/selector/`; `./test.sh` passes up to 8 CPUs, and soak runs pass at 16, 24 and 32.
-3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping.
+3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping. *Done*: `drivers/`, `interrupt.rs` and `shard.rs` in `crates/kernel`, and `crates/net` (Ethernet, ARP, IPv4, ICMP echo, with 100% coverage on the host); the `network` example answers pings in 35–40 µs at 2 ms intervals, and in 90 µs from a halted CPU, in line with a Linux 7.3.8 guest under the same QEMU configuration (38 µs and 112 µs).
 4. **UDP and IP.** Ethernet, ARP, IPv4, ICMP, UDP, the selector's packet handles: the datagram conformance suites pass.
 5. **TCP, one shard.** Our TCP with copying buffers on a single queue: the stream conformance suites pass, and the echo and HTTP benchmarks run against Linux.
 6. **Shards.** Multiqueue, one shard per CPU, flow ownership and mailboxes: throughput scales with connections in the 32-connection benchmarks.

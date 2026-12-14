@@ -2,23 +2,33 @@
 name = "base-kernel"
 version = "0.0.0"
 edition = "2024"
+# Hermit publishes its prebuilt standard library, which the kernel's images use, for specific releases; see `rust-toolchain.toml`.
+rust-version = "1.99"
 license = "MIT"
+repository = "https://github.com/base-rs/base-kernel"
+description = "A unikernel for Base's scheduler capabilities: Rust programs as bootable images, with per-CPU networking."
 publish = false
 
 [workspace]
-members = [".", "crates/kernel", "crates/net"]
+members = [".", "crates/kernel", "crates/net", "bake"]
+
+[workspace.metadata.bake]
+manifest = "bake/Cargo.toml"
+
+[workspace.metadata.bake.release]
+reviewers = ["base-rs/maintainers"]
 
 [dependencies]
-# The portable-native branch of base-scheduler, until the selector split is released.
-base-scheduler = { path = "../base-scheduler-portable-native" }
-base-scheduler-native = { path = "../base-scheduler-portable-native/crates/native", default-features = false }
+# The portable-native branch of base-scheduler, until the selector split, which builds Native without its readiness selector, is released.
+base-scheduler = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
+base-scheduler-native = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native", default-features = false }
 
 [target.'cfg(target_os = "hermit")'.dependencies]
 kernel = { path = "crates/kernel" }
 
 # The Linux guest of the benchmark comparison (`examples/bench.rs`, `bench/`).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-base-scheduler-iouring = { path = "../base-scheduler-portable-native/crates/iouring" }
+base-scheduler-iouring = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
 libc = "0.2"
 
 # Images optimize across the kernel, the standard library and the application.

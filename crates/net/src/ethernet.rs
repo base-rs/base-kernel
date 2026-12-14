@@ -1,5 +1,7 @@
 //! Ethernet II frames.
 
+use crate::field;
+
 pub const HEADER_LENGTH: usize = 14;
 pub const TYPE_IPV4: u16 = 0x0800;
 pub const TYPE_ARP: u16 = 0x0806;
@@ -28,10 +30,10 @@ pub struct Header {
 
 impl Header {
     pub fn parse(frame: &[u8]) -> Option<Self> {
-        let header: &[u8; HEADER_LENGTH] = frame.get(..HEADER_LENGTH)?.try_into().ok()?;
+        let header = frame.first_chunk::<HEADER_LENGTH>()?;
         Some(Self {
-            destination: MacAddress(header[0..6].try_into().ok()?),
-            source: MacAddress(header[6..12].try_into().ok()?),
+            destination: MacAddress(field(header, 0)),
+            source: MacAddress(field(header, 6)),
             kind: u16::from_be_bytes([header[12], header[13]]),
         })
     }
@@ -41,5 +43,25 @@ impl Header {
         frame[0..6].copy_from_slice(&self.destination.0);
         frame[6..12].copy_from_slice(&self.source.0);
         frame[12..14].copy_from_slice(&self.kind.to_be_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_addresses() {
+        extern crate std;
+        use std::string::ToString;
+        assert_eq!(
+            MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0xAB]).to_string(),
+            "52:54:00:12:34:ab"
+        );
+    }
+
+    #[test]
+    fn rejects_short_frames() {
+        assert_eq!(Header::parse(&[0; HEADER_LENGTH - 1]), None);
     }
 }

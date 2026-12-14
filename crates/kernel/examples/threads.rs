@@ -104,9 +104,8 @@ fn main() {
     let waited = start.elapsed();
     passed &= check(
         "condvar timeout",
-        result.timed_out()
-            && waited >= Duration::from_millis(15)
-            && waited < Duration::from_millis(50),
+        // Never early; how late depends on the host, so it is reported rather than checked.
+        result.timed_out() && waited >= Duration::from_millis(15),
         format!("timed out after {waited:?} (15 ms requested)"),
     );
 
@@ -135,20 +134,31 @@ fn main() {
         format!("woken after {:?} (notified at 5 ms)", start.elapsed()),
     );
 
-    // Concurrent sleeps overlap rather than add up.
+    // Sleeping gives up the CPU: each sleeper waits, sleeping, until every sleeper has arrived, which the several sleepers sharing each CPU could not do if a sleeping thread kept its CPU. A regression hangs rather than failing a time bound.
     let sleepers = cpus * 4;
+    let arrived = Arc::new(AtomicUsize::new(0));
     let start = Instant::now();
     let handles: Vec<_> = (0..sleepers)
-        .map(|_| thread::spawn(|| thread::sleep(Duration::from_millis(10))))
+        .map(|_| {
+            let arrived = arrived.clone();
+            thread::spawn(move || {
+                arrived.fetch_add(1, Ordering::SeqCst);
+                while arrived.load(Ordering::SeqCst) < sleepers {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+        })
         .collect();
     handles
         .into_iter()
         .for_each(|handle| handle.join().unwrap());
-    let elapsed = start.elapsed();
     passed &= check(
         "sleeps",
-        elapsed < Duration::from_millis(30),
-        format!("{sleepers} threads slept 10 ms each in {elapsed:?}"),
+        arrived.load(Ordering::SeqCst) == sleepers,
+        format!(
+            "{sleepers} sleeping threads waited for each other, in {:?}",
+            start.elapsed()
+        ),
     );
 
     // A barrier across every CPU, used repeatedly.

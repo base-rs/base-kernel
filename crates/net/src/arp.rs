@@ -1,6 +1,7 @@
 //! ARP for IPv4 over Ethernet (RFC 826): answering requests for the interface's address.
 
 use crate::ethernet::MacAddress;
+use crate::field;
 use crate::ipv4::Address;
 
 pub const LENGTH: usize = 28;
@@ -19,17 +20,17 @@ pub struct Packet {
 impl Packet {
     /// Parse an Ethernet/IPv4 ARP packet.
     pub fn parse(packet: &[u8]) -> Option<Self> {
-        let packet: &[u8; LENGTH] = packet.get(..LENGTH)?.try_into().ok()?;
+        let packet = packet.first_chunk::<LENGTH>()?;
         // Hardware type Ethernet, protocol type IPv4, address lengths 6 and 4.
         if packet[0..6] != [0, 1, 0x08, 0x00, 6, 4] {
             return None;
         }
         Some(Self {
             operation: u16::from_be_bytes([packet[6], packet[7]]),
-            sender_mac: MacAddress(packet[8..14].try_into().ok()?),
-            sender_address: Address(packet[14..18].try_into().ok()?),
-            target_mac: MacAddress(packet[18..24].try_into().ok()?),
-            target_address: Address(packet[24..28].try_into().ok()?),
+            sender_mac: MacAddress(field(packet, 8)),
+            sender_address: Address(field(packet, 14)),
+            target_mac: MacAddress(field(packet, 18)),
+            target_address: Address(field(packet, 24)),
         })
     }
 
@@ -56,5 +57,28 @@ impl Packet {
         packet[14..18].copy_from_slice(&self.sender_address.0);
         packet[18..24].copy_from_slice(&self.target_mac.0);
         packet[24..28].copy_from_slice(&self.target_address.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_short_packets_and_other_protocols() {
+        let mut packet = [0u8; LENGTH];
+        Packet {
+            operation: REQUEST,
+            sender_mac: MacAddress([2, 0, 0, 0, 0, 1]),
+            sender_address: Address([10, 0, 0, 1]),
+            target_mac: MacAddress([0; 6]),
+            target_address: Address([10, 0, 0, 2]),
+        }
+        .write(&mut packet);
+        assert!(Packet::parse(&packet).is_some_and(|packet| packet.is_request()));
+        assert_eq!(Packet::parse(&packet[..LENGTH - 1]), None, "truncated");
+        let mut ipv6 = packet;
+        ipv6[2..4].copy_from_slice(&[0x86, 0xDD]);
+        assert_eq!(Packet::parse(&ipv6), None, "not IPv4");
     }
 }

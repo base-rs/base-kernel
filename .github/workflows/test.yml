@@ -1,0 +1,131 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The host: the `net` crate's protocols and the task package. The kernel compiles to nothing off its target, so the `kernel` job tests it.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: clippy, llvm-tools-preview, rustfmt
+          # Start new caches: older ones hold `cargo-bake` installed from `bake`, which blocks installing it from `cargo-bake`.
+          cache-shared-key: coverage-cargo-bake-v1
+      - name: Install Bake launcher
+        run: cargo install cargo-bake --locked
+      - name: Install coverage tool
+        run: cargo install cargo-llvm-cov --locked
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run tests and require complete source-region coverage
+        run: cargo bake --locked test:coverage --all-targets true
+
+  # The kernel on its target: Clippy, then every example booted in QEMU with KVM, including answering pings on a tap device.
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: clippy
+          cache-shared-key: kernel-v1
+      - name: Install Hermit's prebuilt standard library for the pinned toolchain
+        run: |
+          version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          curl --fail --location --silent --show-error \
+            "https://github.com/hermit-os/rust-std-hermit/releases/download/$version/rust-std-$version-x86_64-unknown-hermit.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/rust-std-$version-x86_64-unknown-hermit/install.sh" --prefix="$(rustc --print sysroot)"
+      - name: Install QEMU and give the runner KVM, vhost-net and a tap device
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo modprobe vhost_net
+          sudo chmod 0666 /dev/vhost-net
+          sudo ip tuntap add dev bktap0 mode tap user "$USER"
+          sudo ip addr add 10.77.0.1/24 dev bktap0
+          sudo ip link set bktap0 up
+      - run: cargo clippy --target x86_64-unknown-hermit --package kernel --package base-kernel --lib --examples --locked -- -D warnings
+      - name: Boot the examples and check their results
+        run: ./test.sh --release
+
+  minimum-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the declared minimum Rust version
+        id: rust-version
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          test -n "$version" || { echo "Cargo.toml declares no rust-version" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+      - name: Build the publishable packages with the declared minimum Rust version
+        run: |
+          packages=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.publish != []) | "--package=\(.name)"')
+          cargo check $packages --all-targets --locked
+
+  license:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Copyright lines come from the full history of the commits under review, not of GitHub's merge commit.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: license-cargo-bake-v1
+      - name: Install Bake launcher
+        run: cargo install cargo-bake --locked
+      - name: Check license files and Rust source headers
+        run: cargo bake --locked license:check
+
+  releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The check compares the commits under review with their base.
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: releases-cargo-bake-v1
+      - name: Install Bake launcher
+        run: cargo install cargo-bake --locked
+      - name: Reject hand edits to the generated release notes
+        env:
+          # A pull request's checkout merges it into its base branch as that is now, the merge's first parent; the event's base SHA can be older, from when the pull request was opened, and would count the base branch's own commits since. A merge group uses its own base. A push checks what it landed against the branch's tip before it, so a hand edit that passed its pull request's check, such as with a forged `Release:` trailer on its own commits, still fails on `main`. Empty on manual runs, which check nothing.
+          BAKE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.merge_group.base_sha || github.event.before }}
+        run: cargo bake --locked releases:check "$BAKE_BASE"
+
+  test-result:
+    if: always()
+    needs: [test, kernel, minimum-rust, license, releases]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful tests and coverage
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$JOB_RESULTS" | jq -e 'all(.[]; .result == "success")'

@@ -1,6 +1,6 @@
 //! IPv4 headers.
 
-use crate::checksum;
+use crate::{checksum, field};
 
 pub const MINIMUM_HEADER_LENGTH: usize = 20;
 pub const PROTOCOL_ICMP: u8 = 1;
@@ -80,12 +80,12 @@ pub struct Header {
 impl Header {
     /// Parse and verify the header at the start of `packet`. Returns `None` for anything malformed, with a bad checksum, or fragmented (reassembly is not supported).
     pub fn parse(packet: &[u8]) -> Option<Self> {
-        let first = *packet.first()?;
+        let &[first, _, length_high, length_low] = packet.first_chunk::<4>()?;
         if first >> 4 != 4 {
             return None;
         }
         let header_length = usize::from(first & 0x0F) * 4;
-        let total_length = usize::from(u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]));
+        let total_length = usize::from(u16::from_be_bytes([length_high, length_low]));
         if header_length < MINIMUM_HEADER_LENGTH
             || total_length < header_length
             || packet.len() < total_length
@@ -104,8 +104,8 @@ impl Header {
             header_length,
             total_length,
             protocol: header[9],
-            source: Address(header[12..16].try_into().ok()?),
-            destination: Address(header[16..20].try_into().ok()?),
+            source: Address(field(header, 12)),
+            destination: Address(field(header, 16)),
         })
     }
 
@@ -152,6 +152,43 @@ mod tests {
             Address::BROADCAST
         );
         assert_eq!(Cidr::parse("10.77.0.2/33"), None);
+    }
+
+    #[test]
+    fn rejects_malformed_addresses_and_formats_them() {
+        extern crate std;
+        use std::string::ToString;
+        assert_eq!(Cidr::parse("10.77.0.2"), None, "no prefix");
+        assert_eq!(Cidr::parse("10.77.0.2/x"), None, "bad prefix");
+        assert_eq!(Cidr::parse("10.77.0/24"), None, "bad address");
+        assert_eq!(Address::parse("10.77.x.2"), None, "bad octet");
+        let cidr = Cidr::parse("10.77.0.2/24").unwrap();
+        assert_eq!(cidr.to_string(), "10.77.0.2/24");
+        assert_eq!(cidr.address.to_string(), "10.77.0.2");
+    }
+
+    #[test]
+    fn rejects_short_and_non_ipv4_packets() {
+        assert_eq!(Header::parse(&[]), None, "empty");
+        assert_eq!(
+            Header::parse(&[0x45, 0, 0]),
+            None,
+            "shorter than the length field"
+        );
+        let mut packet = [0u8; 28];
+        Header::write(
+            &mut packet,
+            PROTOCOL_ICMP,
+            Address([10, 0, 0, 1]),
+            Address([10, 0, 0, 2]),
+            8,
+        );
+        let mut ipv6 = packet;
+        ipv6[0] = 0x65;
+        assert_eq!(Header::parse(&ipv6), None, "version 6");
+        let mut short_header = packet;
+        short_header[0] = 0x44;
+        assert_eq!(Header::parse(&short_header), None, "header length below 20");
     }
 
     #[test]
