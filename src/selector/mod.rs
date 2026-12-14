@@ -5,9 +5,9 @@
 //!
 //! Each Native worker enters one `KernelDriver`. Its turn parks the worker's kernel thread until the deadline or the driver's waker, which unparks it: a wake-up from another CPU costs an interrupt only if that CPU has halted.
 //!
-//! The first driver owns the network device, if the image has one: its turn polls the device for frames and the stack's timers, and before parking asks the device to interrupt, so that a frame arriving meanwhile unparks it.
+//! The drivers own the network's shards between them, driver `i` of `n` those whose index divided by `n` leaves `i`: its turn polls each shard's queue pair for frames and the shard's timers, and before parking asks the queue pairs to interrupt, so that a frame arriving meanwhile unparks it.
 //!
-//! Sockets (`socket`) and their packet and stream handles (`packet`, `stream`) operate on the kernel's network directly, from any worker: an operation runs as far as it can under the network's lock, and otherwise waits for its socket's waker. TCP over loopback is delivered within the operation that sends it. Owned stream output belongs to its socket once submitted, which releases it when it is copied for sending, abandoned by its writer, or closed with the socket; other operations retain no storage beyond their own futures, so closing the selector retires everything at once.
+//! Sockets (`socket`) and their packet and stream handles (`packet`, `stream`) operate on the kernel's network directly, from any worker: an operation runs as far as it can under its socket's shard's lock, and otherwise waits for its socket's waker. TCP over loopback is delivered within the operation that sends it. Owned stream output belongs to its socket once submitted, which releases it when it is copied for sending, abandoned by its writer, or closed with the socket; other operations retain no storage beyond their own futures, so closing the selector retires everything at once.
 
 mod packet;
 mod socket;
@@ -64,7 +64,7 @@ pub struct KernelSelector {
 }
 
 impl KernelSelector {
-    /// A selector with one driver for each of `workers` Native workers. The first driver owns the network device.
+    /// A selector with one driver for each of `workers` Native workers, which own the network's shards between them.
     pub fn with_workers(workers: usize) -> (Self, Vec<KernelDriver>) {
         let closed = Arc::new(AtomicBool::new(false));
         let drivers: Vec<Arc<DriverShared>> = (0..workers)
@@ -81,7 +81,7 @@ impl KernelSelector {
             .enumerate()
             .map(|(index, shared)| KernelDriver {
                 shared: shared.clone(),
-                owner: index == 0,
+                shards: (index..network::count()).step_by(workers.max(1)).collect(),
             })
             .collect();
         (
@@ -124,8 +124,10 @@ impl Selector for KernelSelector {
             driver.wake_by_ref();
         }
         // Pending reads look again and find the selector closed. Readers of other selectors' sockets look again too, find nothing new, and wait again.
-        let mut wakers = network::with(|network| network.stack().take_all_waiters());
-        network::wake(&mut wakers);
+        for shard in 0..network::count() {
+            let mut wakers = network::with(shard, |network| network.stack().take_all_waiters());
+            network::wake(&mut wakers);
+        }
     }
 
     fn shutdown(&self) -> impl Future<Output = ()> + Send {
@@ -144,8 +146,8 @@ impl Drop for KernelSelector {
 /// A movable driver, entered by one Native worker.
 pub struct KernelDriver {
     shared: Arc<DriverShared>,
-    /// Whether this driver owns the network device.
-    owner: bool,
+    /// The network shards this driver owns.
+    shards: Vec<usize>,
 }
 
 impl SelectorDriver for KernelDriver {
@@ -154,19 +156,21 @@ impl SelectorDriver for KernelDriver {
     fn enter(self) -> KernelWorker {
         // Each driver is entered once, by its worker.
         let _ = self.shared.thread.set(thread::current());
-        // Without interrupts the device would be polled only when the worker happened to turn. The message is printed once the network's lock is released.
-        let entered = if self.owner {
-            network::lock().enter()
-        } else {
-            Ok(())
-        };
-        if let Err(message) = entered {
-            eprintln!("base-kernel: the network device cannot run: {message}");
-        }
-        let owner = self.owner && entered.is_ok();
+        // Without interrupts a queue pair would be polled only when the worker happened to turn. Messages are printed once the shard's lock is released.
+        let shards = self
+            .shards
+            .into_iter()
+            .filter(|&shard| {
+                let entered = network::lock(shard).enter();
+                if let Err(message) = entered {
+                    eprintln!("base-kernel: network shard {shard} cannot run: {message}");
+                }
+                entered.is_ok()
+            })
+            .collect();
         KernelWorker {
             shared: self.shared,
-            owner,
+            shards,
             wakers: Vec::new(),
             _thread_bound: PhantomData,
         }
@@ -176,23 +180,29 @@ impl SelectorDriver for KernelDriver {
 /// An entered driver, on its worker's thread.
 pub struct KernelWorker {
     shared: Arc<DriverShared>,
-    /// Whether this worker polls the network device.
-    owner: bool,
-    /// Readers to wake once the network's lock is released.
+    /// The network shards whose queue pairs this worker polls.
+    shards: Vec<usize>,
+    /// Readers to wake once a shard's lock is released.
     wakers: Vec<Waker>,
     _thread_bound: PhantomData<*const ()>,
 }
 
 impl KernelWorker {
-    /// Poll the network device, waking readers whose datagrams arrived. Returns whether frames arrived.
+    /// Poll the shards' queue pairs, waking readers whose datagrams arrived. Returns whether frames arrived.
     fn poll_network(&mut self) -> bool {
-        if !self.owner {
-            return false;
+        let mut worked = false;
+        for &shard in &self.shards {
+            worked |= network::poll(shard, &mut self.wakers);
+            network::wake(&mut self.wakers);
         }
-        let wakers = &mut self.wakers;
-        let worked = network::with(|network| network.poll(wakers));
-        network::wake(&mut self.wakers);
         worked
+    }
+
+    /// Stop the shards' interrupts while polling.
+    fn finish_wait(&self) {
+        for &shard in &self.shards {
+            network::lock(shard).finish_wait();
+        }
     }
 }
 
@@ -216,10 +226,12 @@ impl SelectorWorker for KernelWorker {
         let mut deadline = timeout.map(|timeout| {
             now.saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
         });
-        if self.owner {
-            let mut network = network::lock();
+        for &shard in &self.shards {
+            let mut network = network::lock(shard);
             // Frames that arrived after the poll: poll again rather than park.
             if !network.prepare_wait() {
+                drop(network);
+                self.finish_wait();
                 return Ok(shared.closed.load(Ordering::Acquire));
             }
             // Wake for the stack's timers, such as ARP retries, too.
@@ -231,8 +243,8 @@ impl SelectorWorker for KernelWorker {
         // Returns early after a wake-up or a device interrupt, including one that raced the checks above, since `unpark` before `park` makes `park` return at once.
         scheduler::park(deadline);
         shared.woken.store(false, Ordering::SeqCst);
-        if self.owner {
-            network::lock().finish_wait();
+        if !self.shards.is_empty() {
+            self.finish_wait();
             self.poll_network();
         }
         Ok(shared.closed.load(Ordering::Acquire))

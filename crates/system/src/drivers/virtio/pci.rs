@@ -216,6 +216,11 @@ impl Transport {
         self.device
     }
 
+    /// How many MSI-X entries the device has.
+    pub fn msix_entries(&self) -> u16 {
+        self.msix_entries
+    }
+
     fn mask(&self, entry: u16) {
         // SAFETY: The MSI-X table was mapped in `new`; the vector control word is at offset 12.
         unsafe { write(self.msix_table + u64::from(entry) * 16 + 12, 1u32) };

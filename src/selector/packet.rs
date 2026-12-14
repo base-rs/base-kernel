@@ -54,7 +54,9 @@ struct WaitingReceive {
 impl Drop for WaitingReceive {
     fn drop(&mut self) {
         if let Some(waker) = self.waker.take() {
-            network::lock().stack().forget_waiter(self.id, &waker);
+            network::lock(network::UDP)
+                .stack()
+                .forget_waiter(self.id, &waker);
         }
     }
 }
@@ -89,7 +91,7 @@ impl KernelPacketReader<'_> {
                 return Poll::Ready(Err(error.into()));
             }
             {
-                let mut network = network::lock();
+                let mut network = network::lock(network::UDP);
                 let stack = network.stack();
                 match stack.poll_receive(id, context.waker()) {
                     Ok(Some(datagram)) => {
@@ -152,7 +154,7 @@ impl SocketPacketReader for KernelPacketReader<'_> {
                 Some(buffer) => buffer,
                 None => pool.acquire(cancellation).await?,
             };
-            let taken = network::lock()
+            let taken = network::lock(network::UDP)
                 .stack()
                 .take_received(self.id)
                 .map_err(io_error)?;
@@ -274,7 +276,7 @@ impl KernelPacketWriter<'_> {
             if let Err(error) = selector.check_open() {
                 return Poll::Ready(Err(error.into()));
             }
-            let mut network = network::lock();
+            let mut network = network::lock(network::UDP);
             match network.send_udp(id, destination, &pieces(), flags.dont_route, &mut wakers) {
                 Err(base_kernel_net::Error::QueueFull) => {
                     if network.wait_for_transmit(context.waker()) {

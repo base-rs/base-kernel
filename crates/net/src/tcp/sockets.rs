@@ -170,6 +170,8 @@ pub struct TcpSockets {
     connection_ports: BTreeMap<u16, usize>,
     /// The generator choosing ephemeral ports, and the key that makes initial sequence numbers unpredictable.
     random: u64,
+    /// The ephemeral ports this table chooses from: those whose remainder divided by the second is the first (see `set_partition`).
+    partition: (u16, u16),
     key: [u64; 2],
     /// Connections that had segments to send when the device had no room: they try again when it has.
     blocked: Vec<u32>,
@@ -259,6 +261,11 @@ impl TcpSockets {
         self.key = [seed[1], seed[2]];
     }
 
+    /// Choose ephemeral ports only among those whose remainder divided by `count` is `index`, so that tables sharing a host's ports between them, one per shard, never choose the same one.
+    pub fn set_partition(&mut self, index: u16, count: u16) {
+        self.partition = (index, count);
+    }
+
     pub fn open(&mut self) -> SocketId {
         let index = self.free.pop().unwrap_or_else(|| {
             self.slots.push(Slot::default());
@@ -313,10 +320,12 @@ impl TcpSockets {
     ) -> Result<u16, Error> {
         let count = u32::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
         let offset = (self.next_random() % u64::from(count)) as u32;
+        let (index, modulus) = self.partition;
         (0..count)
             .map(|step| EPHEMERAL_PORTS.start() + ((offset + step) % count) as u16)
             .find(|&port| {
-                self.port_is_free(address, port)
+                port % modulus.max(1) == index
+                    && self.port_is_free(address, port)
                     && match connection {
                         Some((source, remote)) => !self
                             .connections
@@ -780,6 +789,50 @@ impl TcpSockets {
 
     // Segments.
 
+    /// The listener that connections to `local` reach: one bound to its address, or else to every address.
+    fn listener(&self, local: SocketAddrV4) -> Option<u32> {
+        self.by_port.get(&local.port()).and_then(|indices| {
+            let listening = |&&index: &&u32| {
+                matches!(
+                    self.slots[index as usize]
+                        .socket
+                        .as_ref()
+                        .map(|socket| &socket.kind),
+                    Some(Kind::Listening { .. })
+                )
+            };
+            let bound = |index: u32| {
+                self.slots[index as usize]
+                    .socket
+                    .as_ref()
+                    .and_then(|socket| socket.bound)
+                    .map(|bound| *bound.ip())
+            };
+            let exact = indices
+                .iter()
+                .filter(listening)
+                .find(|&&index| bound(index) == Some(*local.ip()));
+            exact
+                .or_else(|| {
+                    indices
+                        .iter()
+                        .filter(listening)
+                        .find(|&&index| bound(index) == Some(Ipv4Addr::UNSPECIFIED))
+                })
+                .copied()
+        })
+    }
+
+    /// Whether a socket listens for connections to `local`.
+    pub fn listens(&self, local: SocketAddrV4) -> bool {
+        self.listener(local).is_some()
+    }
+
+    /// Whether the table has a connection between `local` and `remote`, in any state, including one waiting out TIME-WAIT.
+    pub fn has_connection(&self, local: SocketAddrV4, remote: SocketAddrV4) -> bool {
+        self.connections.contains_key(&(local, remote))
+    }
+
     /// Handle a segment from `remote` to `local`, whose route back carries segments of at most `segment_limit` bytes.
     #[allow(clippy::too_many_arguments)]
     pub fn receive(
@@ -811,37 +864,7 @@ impl TcpSockets {
         if flags.contains(Flags::RST) {
             return;
         }
-        let listener = self.by_port.get(&local.port()).and_then(|indices| {
-            let listening = |&&index: &&u32| {
-                matches!(
-                    self.slots[index as usize]
-                        .socket
-                        .as_ref()
-                        .map(|socket| &socket.kind),
-                    Some(Kind::Listening { .. })
-                )
-            };
-            let bound = |index: u32| {
-                self.slots[index as usize]
-                    .socket
-                    .as_ref()
-                    .and_then(|socket| socket.bound)
-                    .map(|bound| *bound.ip())
-            };
-            let exact = indices
-                .iter()
-                .filter(listening)
-                .find(|&&index| bound(index) == Some(*local.ip()));
-            exact
-                .or_else(|| {
-                    indices
-                        .iter()
-                        .filter(listening)
-                        .find(|&&index| bound(index) == Some(Ipv4Addr::UNSPECIFIED))
-                })
-                .copied()
-        });
-        match listener {
+        match self.listener(local) {
             Some(listener) if flags.contains(Flags::SYN) && !flags.contains(Flags::ACK) => {
                 self.answer_syn(listener, local, remote, segment, segment_limit, now, emit)
             }

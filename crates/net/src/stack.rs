@@ -7,6 +7,8 @@
 //!
 //! TCP segments between this host's own addresses are delivered before the operation that sent them returns, without IPv4 headers or checksums.
 //!
+//! A host may run one stack per CPU, each a shard with its own device queue (`set_shard`): `steer` says which shard should handle each received frame, so that each connection is handled by the shard that has it, every shard learns its neighbors, and UDP goes to the first shard, which holds every UDP socket.
+//!
 //! Frames from the network are not trusted: packets claiming an impossible source, such as a loopback address or this host's own, are dropped (RFC 1122, section 3.2.1.3), and ARP adds a neighbor only from ARP addressed to this host, by a sender that could be a neighbor, at a unicast link address not this host's; otherwise it only refreshes neighbors already in the table (RFC 826).
 
 use crate::error::Error;
@@ -54,6 +56,26 @@ pub struct Stack {
     loopback: VecDeque<(SocketAddrV4, SocketAddrV4, tcp::Header, Vec<u8>)>,
     /// Datagrams and packets dropped: no receiving socket or a full queue, no transmit buffer, an unresolved or evicted neighbor, or an impossible source address.
     pub dropped: u64,
+    /// This stack's place among the host's shards: its index, and how many there are (none counts as one).
+    shard: usize,
+    shards: usize,
+}
+
+/// Which shard should handle a received frame, as `Stack::steer` decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Steering {
+    /// This one: TCP for its connections and listeners, ICMP, and anything it will drop.
+    Here,
+    /// ARP: this one, and then every other shard learns from it (`Stack::learn`), so that each knows its neighbors.
+    Everywhere,
+    /// The shard with this index: UDP goes to the first.
+    Shard(usize),
+    /// TCP for a connection this shard does not have: the shard that has it, looking first in `first`, the shard of the connection's local port (see `Stack::set_shard`), or else this one, which answers it as a segment for no connection.
+    Connection {
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        first: usize,
+    },
 }
 
 fn address(ip: Ipv4Addr) -> Address {
@@ -205,6 +227,73 @@ impl Stack {
     /// Whether `ip` is this host's: loopback, or the interface's address.
     fn is_local(&self, ip: Ipv4Addr) -> bool {
         is_local(self.interface, ip)
+    }
+
+    /// Make this stack shard `index` of `count`, one per device queue, which share the host's addresses and ports. TCP chooses ephemeral ports only among those whose remainder divided by `count` is `index`; its caller binds sockets to port `p` only in shard `p % count`, and makes every shard listen where one does, so that the shards' ports never conflict, and each connection a shard starts uses a local port that names it. UDP sockets belong to shard 0.
+    pub fn set_shard(&mut self, index: usize, count: usize) {
+        assert!(
+            index < count && count <= usize::from(u16::MAX),
+            "shard {index} of {count}"
+        );
+        self.shard = index;
+        self.shards = count;
+        self.tcp.set_partition(index as u16, count as u16);
+    }
+
+    /// Which shard should handle `frame`, as received by this one: decided from its headers alone, verifying no checksum but the IPv4 header's, so that frames are verified once, by the shard that handles them.
+    pub fn steer(&self, frame: &[u8]) -> Steering {
+        let shards = self.shards.max(1);
+        if shards == 1 {
+            return Steering::Here;
+        }
+        let Some(header) = ethernet::Header::parse(frame) else {
+            return Steering::Here;
+        };
+        let packet = &frame[ethernet::HEADER_LENGTH..];
+        match header.kind {
+            ethernet::TYPE_ARP => Steering::Everywhere,
+            ethernet::TYPE_IPV4 => {
+                let Some(header) = ipv4::Header::parse(packet) else {
+                    return Steering::Here;
+                };
+                match header.protocol {
+                    ipv4::PROTOCOL_UDP if self.shard != 0 => Steering::Shard(0),
+                    ipv4::PROTOCOL_TCP => {
+                        let Some(segment) = packet[header.header_length..header.total_length]
+                            .first_chunk::<{ tcp::header::HEADER_LENGTH }>()
+                        else {
+                            return Steering::Here;
+                        };
+                        let port = |offset: usize| {
+                            u16::from_be_bytes([segment[offset], segment[offset + 1]])
+                        };
+                        let local = SocketAddrV4::new(ip(header.destination), port(2));
+                        let remote = SocketAddrV4::new(ip(header.source), port(0));
+                        let flags = tcp::header::Flags(segment[13]);
+                        let opening = flags.contains(tcp::header::Flags::SYN)
+                            && !flags.contains(tcp::header::Flags::ACK);
+                        if self.tcp.has_connection(local, remote)
+                            || (opening && self.tcp.listens(local))
+                        {
+                            Steering::Here
+                        } else {
+                            Steering::Connection {
+                                local,
+                                remote,
+                                first: usize::from(local.port()) % shards,
+                            }
+                        }
+                    }
+                    _ => Steering::Here,
+                }
+            }
+            _ => Steering::Here,
+        }
+    }
+
+    /// Whether this stack has a TCP connection between `local` and `remote`, to decide where a frame that `steer` could not place goes.
+    pub fn has_tcp_connection(&self, local: SocketAddrV4, remote: SocketAddrV4) -> bool {
+        self.tcp.has_connection(local, remote)
     }
 
     /// Start choosing ephemeral ports at a point derived from `seed`, such as a random number, so that they are not predictable (RFC 6056).
@@ -668,7 +757,7 @@ impl Stack {
         }
         let payload = &frame[ethernet::HEADER_LENGTH..];
         match header.kind {
-            ethernet::TYPE_ARP => self.receive_arp(&interface, payload, now, sink),
+            ethernet::TYPE_ARP => self.receive_arp(&interface, payload, now, sink, true),
             ethernet::TYPE_IPV4 => {
                 self.receive_ipv4(&interface, header.source, payload, now, sink, wakers)
             }
@@ -676,12 +765,33 @@ impl Stack {
         }
     }
 
+    /// Learn from an ARP frame that another shard received and handled (`Steering::Everywhere`): refresh or add its sender as `receive` would, and send what waited for it, but answer nothing. Other frames are ignored.
+    pub fn learn(&mut self, frame: &[u8], now: u64, sink: &mut impl FrameSink) {
+        let (Some(interface), Some(header)) = (self.interface, ethernet::Header::parse(frame))
+        else {
+            return;
+        };
+        if header.kind == ethernet::TYPE_ARP
+            && (header.destination == interface.mac || header.destination == MacAddress::BROADCAST)
+        {
+            self.receive_arp(
+                &interface,
+                &frame[ethernet::HEADER_LENGTH..],
+                now,
+                sink,
+                false,
+            );
+        }
+    }
+
+    /// Handle an ARP packet, answering requests for this host's address if `answer`.
     fn receive_arp(
         &mut self,
         interface: &Interface,
         packet: &[u8],
         now: u64,
         sink: &mut impl FrameSink,
+        answer: bool,
     ) {
         let Some(packet) = arp::Packet::parse(packet) else {
             return;
@@ -714,7 +824,7 @@ impl Stack {
                 }
             }
         }
-        if for_us && plausible_mac && packet.is_request() {
+        if answer && for_us && plausible_mac && packet.is_request() {
             sink.send(|frame| {
                 ethernet::Header {
                     destination: packet.sender_mac,

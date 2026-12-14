@@ -83,7 +83,7 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
     array
 }
 
-/// Set up the network: loopback always, and a virtio-net device if there is one and an `ip=ADDRESS/PREFIX` parameter gives its address, with `gateway=ADDRESS` optionally naming a router.
+/// Set up the network: loopback always, and a virtio-net device if there is one and an `ip=ADDRESS/PREFIX` parameter gives its address, with `gateway=ADDRESS` optionally naming a router; with a queue pair, and so a shard of the network, for each CPU, as far as the device has them.
 fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     use drivers::net::virtio::{self, VirtioNet};
     let parameter = |name: &[u8]| {
@@ -96,7 +96,7 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
         .into_iter()
         .find(|function| function.vendor == virtio::VENDOR && function.device_id == virtio::DEVICE)
         .and_then(|function| {
-            VirtioNet::new(function)
+            VirtioNet::new(function, cpu::count())
                 .inspect_err(|message| kprintln!("base-kernel: virtio-net: {message}"))
                 .ok()
         });
@@ -128,12 +128,16 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
         }
         gateway
     });
+    let pairs = device.into_pairs();
+    let queues = pairs.len();
     match gateway {
-        Some(gateway) => kprintln!("base-kernel: network {mac} {address} via {gateway}"),
-        None => kprintln!("base-kernel: network {mac} {address}"),
+        Some(gateway) => {
+            kprintln!("base-kernel: network {mac} {address} via {gateway}, {queues} queue pairs")
+        }
+        None => kprintln!("base-kernel: network {mac} {address}, {queues} queue pairs"),
     }
     network::init(Some((
-        device,
+        pairs,
         base_kernel_net::Interface {
             mac,
             address,

@@ -10,6 +10,7 @@ use core::alloc::Layout;
 use core::ptr::{self, read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
+const DESCRIPTOR_NEXT: u16 = 1;
 const DESCRIPTOR_WRITE: u16 = 2;
 /// In the available ring's flags: the driver does not want interrupts.
 const AVAILABLE_NO_INTERRUPT: u16 = 1;
@@ -99,6 +100,17 @@ impl Queue {
             self.available as u64,
             self.used as u64,
         )
+    }
+
+    /// Chain buffer `second`, for the device to write, after buffer `first`, for it to read: posting `first` then gives the device both, as control commands need.
+    pub fn chain(&mut self, first: u16, second: u16) {
+        // SAFETY: Both descriptors lie within the table; the device reads them only once `first` is posted.
+        unsafe {
+            let descriptor = self.descriptors.add(usize::from(first));
+            (*descriptor).flags = DESCRIPTOR_NEXT;
+            (*descriptor).next = second;
+            (*self.descriptors.add(usize::from(second))).flags = DESCRIPTOR_WRITE;
+        }
     }
 
     pub fn set_notify(&mut self, notify: u64) {

@@ -1,20 +1,22 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The network: one IPv4 stack (`base_kernel_net::Stack`), with the virtio-net device if the image has one.
+//! The network: a shard for each of the virtio-net device's queue pairs (one per CPU, as far as the device allows), or one per CPU, for loopback, without a device. Each shard is an IPv4 stack (`base_kernel_net::Stack`) and its queue pair behind its own lock.
 //!
-//! Until milestone 6, the stack and the device share one lock, which any thread takes to use its sockets; one owner, the selector's first worker, polls the device for received frames and runs the stack's timers, woken by the device's interrupt, or by an operation on another thread that gives the stack an earlier timer. Senders reclaim transmitted buffers themselves, so sending needs nothing from the owner. Milestone 6 replaces the lock with a shard per CPU and messages between them (see the architecture).
+//! Any thread takes a shard's lock to use the sockets in it. Each shard has an owner, one of the selector's workers, which polls the queue pair for received frames and runs the stack's timers, woken by the queue pair's interrupt, or by an operation on another thread that gives the stack an earlier timer. Senders reclaim transmitted buffers themselves, so sending needs nothing from the owner.
+//!
+//! The device chooses which queue receives a frame. Each shard's stack steers the frames it receives (`Stack::steer`): those for its own connections, listeners and pings it handles; the owner then hands the rest, copied, to the shards they belong to, taking one shard's lock at a time: UDP to shard 0, which holds every UDP socket; ARP to every shard, which each learn their neighbors from; and TCP for a connection the shard lacks to the shard that has it, looking first in the shard of its local port, or else back to the shard that received it, which answers it as a segment for no connection. A tap device delivers a flow's frames to the queue that last transmitted on it, which is its shard's, so forwarding is rare.
 //!
 //! Operations run through `with`, which wakes the tasks they made ready, and drops the owned output TCP has finished with, after releasing the lock.
 
-use crate::drivers::net::virtio::{Transmitter, VirtioNet};
+use crate::drivers::net::virtio::{QueuePair, Transmitter};
 use crate::interrupt::{self, Registration};
 use crate::thread::{Thread, scheduler};
-use crate::{arch, thread, time};
+use crate::{arch, cpu, thread, time};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base_kernel_net::tcp::Owner;
-use base_kernel_net::{FrameSink, Interface, Stack};
+use base_kernel_net::{FrameSink, Interface, Stack, Steering};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Waker;
 use spin::{Mutex, MutexGuard, Once};
@@ -22,28 +24,44 @@ use spin::{Mutex, MutexGuard, Once};
 /// The most frames one `poll` handles, so that a flood cannot starve the owner's other work.
 const BATCH: usize = 64;
 
-/// Frames received from the device.
-pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// The shard that holds every UDP socket.
+pub const UDP: usize = 0;
 
-pub struct Network {
+/// Frames received from the device, by every shard.
+pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// Frames a shard received for another, and handed on.
+pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
+
+/// One shard of the network: a stack, and the device queue pair it receives from and transmits on.
+pub struct Shard {
     stack: Stack,
-    device: Option<VirtioNet>,
+    device: Option<QueuePair>,
     registration: Option<Registration>,
-    /// The thread that polls the device, to wake when the stack's timers need it sooner.
+    /// The thread that polls the queue pair, to wake when the stack's timers need it sooner.
     owner: Option<Arc<Thread>>,
-    /// Senders waiting for room in the device's transmit queue.
+    /// Senders waiting for room in the transmit queue.
     transmit_waiters: Vec<Waker>,
     /// Tasks made ready, to wake once the lock is released.
     woken: Vec<Waker>,
 }
 
-fn network(stack: Stack, device: Option<VirtioNet>) -> Mutex<Network> {
-    let mut stack = stack;
+/// A frame a shard received for others, with where it goes.
+type Forward = (Steering, Vec<u8>);
+
+/// Shard `index` of `count`.
+fn shard(
+    index: usize,
+    count: usize,
+    interface: Option<Interface>,
+    device: Option<QueuePair>,
+) -> Mutex<Shard> {
+    let mut stack = Stack::new(interface);
+    stack.set_shard(index, count);
     // Unpredictable ephemeral ports and TCP sequence numbers, from the processor's random number generator.
     let random = || arch::rdrand().unwrap_or(0);
     stack.seed_ephemeral_ports(random());
     stack.seed_tcp([random(), random(), random()]);
-    Mutex::new(Network {
+    Mutex::new(Shard {
         stack,
         device,
         registration: None,
@@ -53,7 +71,7 @@ fn network(stack: Stack, device: Option<VirtioNet>) -> Mutex<Network> {
     })
 }
 
-/// Transmits through the device's queue, or drops frames without a device.
+/// Transmits through a queue pair, or drops frames without a device.
 pub struct Sink<'a, 'device>(Option<&'a mut Transmitter<'device>>);
 
 impl FrameSink for Sink<'_, '_> {
@@ -64,35 +82,63 @@ impl FrameSink for Sink<'_, '_> {
     }
 }
 
-static NETWORK: Once<Mutex<Network>> = Once::new();
+static SHARDS: Once<Vec<Mutex<Shard>>> = Once::new();
 
-/// Set up the network, with `device` configured as `interface` if the image has one.
-pub(crate) fn init(device: Option<(VirtioNet, Interface)>) {
-    NETWORK.call_once(|| {
-        let (device, interface) = device.unzip();
-        network(Stack::new(interface), device)
+/// Set up the network: a shard for each of the device's queue pairs, configured as `interface`, if the image has a device; otherwise one for each CPU, for loopback.
+pub(crate) fn init(device: Option<(Vec<QueuePair>, Interface)>) {
+    SHARDS.call_once(|| match device {
+        Some((pairs, interface)) if !pairs.is_empty() => {
+            let count = pairs.len();
+            pairs
+                .into_iter()
+                .enumerate()
+                .map(|(index, pair)| shard(index, count, Some(interface), Some(pair)))
+                .collect()
+        }
+        _ => loopback(),
     });
 }
 
-/// Lock the network. Hold it briefly: every socket operation and the device's owner share it.
-pub fn lock() -> MutexGuard<'static, Network> {
-    NETWORK.call_once(|| network(Stack::new(None), None));
-    NETWORK.get().expect("initialized above").lock()
+/// A shard for each CPU, without a device.
+fn loopback() -> Vec<Mutex<Shard>> {
+    let count = cpu::count();
+    (0..count)
+        .map(|index| shard(index, count, None, None))
+        .collect()
 }
 
-/// Wake readers whose datagrams arrived, after the network's lock is released.
+fn shards() -> &'static [Mutex<Shard>] {
+    SHARDS.call_once(loopback)
+}
+
+/// How many shards there are.
+pub fn count() -> usize {
+    shards().len()
+}
+
+/// The shard for sockets that the running CPU starts: its own, if each CPU has one.
+pub fn home() -> usize {
+    cpu::current_index() % count()
+}
+
+/// Lock shard `index`. Hold it briefly: socket operations from every CPU and the shard's owner share it. Lock one shard at a time.
+pub fn lock(index: usize) -> MutexGuard<'static, Shard> {
+    shards()[index].lock()
+}
+
+/// Wake readers whose datagrams arrived, after the shard's lock is released.
 pub fn wake(wakers: &mut Vec<Waker>) {
     wakers.drain(..).for_each(Waker::wake);
 }
 
-/// Run `operation` on the locked network; then, with the lock released, wake the tasks it made ready, and drop the owned output TCP has finished with.
-pub fn with<T>(operation: impl FnOnce(&mut Network) -> T) -> T {
+/// Run `operation` on locked shard `index`; then, with the lock released, wake the tasks it made ready, and drop the owned output TCP has finished with.
+pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
     let (mut wakers, mut released) = (Vec::new(), Vec::<Owner>::new());
     let result = {
-        let mut network = lock();
-        let result = operation(&mut network);
-        wakers.append(&mut network.woken);
-        network.stack.take_effects(&mut wakers, &mut released);
+        let mut shard = lock(index);
+        let result = operation(&mut shard);
+        wakers.append(&mut shard.woken);
+        shard.stack.take_effects(&mut wakers, &mut released);
         result
     };
     wake(&mut wakers);
@@ -100,7 +146,59 @@ pub fn with<T>(operation: impl FnOnce(&mut Network) -> T) -> T {
     result
 }
 
-impl Network {
+/// For shard `index`'s owner: poll it (see `Shard::poll`), then hand the frames it received for other shards to them, adding the readers they woke to `wakers`. Returns whether frames arrived.
+pub fn poll(index: usize, wakers: &mut Vec<Waker>) -> bool {
+    let mut forwards = Vec::new();
+    let received = with(index, |shard| shard.poll(wakers, &mut forwards));
+    FORWARDED.fetch_add(forwards.len() as u64, Ordering::Relaxed);
+    for (steering, frame) in forwards {
+        forward(index, steering, &frame, wakers);
+    }
+    received
+}
+
+/// Have `shard` handle `frame` as received, transmitting any answer on its own queue.
+fn receive(shard: &mut Shard, frame: &[u8], wakers: &mut Vec<Waker>) {
+    shard.transmit(|stack, now, sink| stack.receive(frame, now, sink, wakers));
+}
+
+/// Hand `frame`, which shard `from` received, to the shards `steering` names.
+fn forward(from: usize, steering: Steering, frame: &[u8], wakers: &mut Vec<Waker>) {
+    match steering {
+        Steering::Here => with(from, |shard| receive(shard, frame, wakers)),
+        Steering::Everywhere => {
+            for index in (0..count()).filter(|&index| index != from) {
+                with(index, |shard| {
+                    shard.transmit(|stack, now, sink| stack.learn(frame, now, sink))
+                });
+            }
+        }
+        Steering::Shard(index) => with(index, |shard| receive(shard, frame, wakers)),
+        Steering::Connection {
+            local,
+            remote,
+            first,
+        } => {
+            let candidates =
+                core::iter::once(first).chain((0..count()).filter(|&index| index != first));
+            for index in candidates.filter(|&index| index != from) {
+                let delivered = with(index, |shard| {
+                    let owns = shard.stack.has_tcp_connection(local, remote);
+                    if owns {
+                        receive(shard, frame, wakers);
+                    }
+                    owns
+                });
+                if delivered {
+                    return;
+                }
+            }
+            with(from, |shard| receive(shard, frame, wakers));
+        }
+    }
+}
+
+impl Shard {
     /// The stack, for socket operations that send nothing.
     pub fn stack(&mut self) -> &mut Stack {
         &mut self.stack
@@ -115,7 +213,7 @@ impl Network {
         self.device.is_some()
     }
 
-    /// Run a stack operation that may transmit: reclaim transmitted buffers first, retrying connections that found the device full; give the operation the device's transmitter and the time; notify the device of its frames; and wake the owner if the stack's timers now need it sooner.
+    /// Run a stack operation that may transmit: reclaim transmitted buffers first, retrying connections that found the queue full; give the operation the queue's transmitter and the time; notify the device of its frames; and wake the owner if the stack's timers now need it sooner.
     pub fn transmit<T>(
         &mut self,
         operation: impl FnOnce(&mut Stack, u64, &mut Sink<'_, '_>) -> T,
@@ -134,7 +232,7 @@ impl Network {
                     .retry_blocked(now, &mut Sink(Some(&mut device.transmitter())));
             }
         }
-        let mut transmitter = self.device.as_mut().map(VirtioNet::transmitter);
+        let mut transmitter = self.device.as_mut().map(QueuePair::transmitter);
         let result = operation(&mut self.stack, now, &mut Sink(transmitter.as_mut()));
         if let Some(device) = &mut self.device {
             device.flush();
@@ -181,9 +279,9 @@ impl Network {
         false
     }
 
-    /// Become the device's owner: its interrupts wake the running thread, on the running thread's CPU.
+    /// Become the shard's owner: its queue pair's interrupts wake the running thread, on the running thread's CPU.
     pub fn enter(&mut self) -> Result<(), &'static str> {
-        // Only an owner that takes the device's interrupts is one: senders wait for transmit interrupts only when there is one.
+        // Only an owner that takes the queue pair's interrupts is one: senders wait for transmit interrupts only when there is one.
         let Some(device) = &self.device else {
             self.owner = Some(thread::current());
             return Ok(());
@@ -196,8 +294,8 @@ impl Network {
         Ok(())
     }
 
-    /// For the owner: handle a batch of received frames and the stack's due timers, reclaim transmitted buffers, and transmit again for connections that found the device full. Returns whether frames arrived.
-    pub fn poll(&mut self, wakers: &mut Vec<Waker>) -> bool {
+    /// For the owner: handle a batch of received frames and the stack's due timers, reclaim transmitted buffers, and transmit again for connections that found the queue full. Frames for other shards are copied into `forwards`, for the owner to hand on once it has released this shard. Returns whether frames arrived.
+    fn poll(&mut self, wakers: &mut Vec<Waker>, forwards: &mut Vec<Forward>) -> bool {
         let now = time::monotonic_nanoseconds();
         let due = self
             .stack
@@ -220,7 +318,13 @@ impl Network {
             stack.retry_blocked(now, &mut Sink(Some(&mut device.transmitter())));
         }
         let received = device.receive(BATCH, |frame, transmitter| {
-            stack.receive(frame, now, &mut Sink(Some(transmitter)), wakers);
+            let steering = stack.steer(frame);
+            if matches!(steering, Steering::Here | Steering::Everywhere) {
+                stack.receive(frame, now, &mut Sink(Some(transmitter)), wakers);
+            }
+            if steering != Steering::Here {
+                forwards.push((steering, frame.to_vec()));
+            }
         });
         if due {
             stack.poll(now, &mut Sink(Some(&mut device.transmitter())));

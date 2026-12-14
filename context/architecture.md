@@ -44,8 +44,8 @@ Non-goals: processes, users, isolation inside the image (the virtual machine is 
                      arch:     boot, GDT/IDT/IST, x2APIC, MSI-X, IPIs, SMP
                      drivers:  PCI, virtio (PCI transport, split virtqueues),
                                virtio-net, serial console
-                     network:  the stack and the device (milestone 6: a
-                               shard per CPU, each a queue pair + protocols)
+                     network:  a shard per CPU, each a queue pair and a
+                               stack behind its own lock
  net (no_std)        Ethernet, ARP, IPv4, ICMP, UDP, TCP; host-testable
  ───────────────────────────────────────────────────────────────────────────────
  QEMU/KVM: virtio-net (vhost-net, multiqueue), x2APIC, TSC
@@ -132,25 +132,26 @@ The crate's interfaces are explicit: it receives a frame, the time and a buffer 
 
 ### Network (`base_kernel_system::network`)
 
-Until milestone 6, `network.rs` keeps the stack and the device behind one spin lock, which any thread takes to use a socket. The selector's first worker owns the device: its interrupts wake that worker, which receives frames and keeps the stack's timers; a send that gives the stack an earlier timer, such as an ARP retry, wakes it too. Senders reclaim transmitted buffers themselves, and when the transmit queue is full they wait for its interrupt rather than drop the datagram. Readers' wakers are collected under the lock and woken after it is released.
+`network.rs` keeps the network as shards (below), each a stack and a device queue pair behind its own spin lock, which any thread takes to use a socket in that shard. Each shard has an owner among the selector's workers: the queue pair's interrupts wake it, and it receives frames and keeps the stack's timers; a send that gives the stack an earlier timer, such as an ARP retry, wakes it too. Senders reclaim transmitted buffers themselves, and when the transmit queue is full they wait for its interrupt rather than drop the datagram. Wakers are collected under the lock and woken after it is released.
 
 Frames from the network are not trusted: packets from impossible sources (loopback, multicast, broadcast, unspecified, or this host's own address) are dropped, and ARP adds a neighbor only from ARP addressed to this host, at a unicast link address, refreshing known neighbors otherwise (RFC 826). The neighbor table is bounded; entries expire, though one still in use keeps its address while it is asked again; and each ephemeral port is chosen at random (RFC 6056).
 
 ### Network shards (milestone 6)
 
-One per CPU, each owning a virtio-net queue pair, its receive buffer pool, its connections, their timers, and a mailbox for work from other CPUs. Shards share only read-mostly state: interface addresses, the neighbor table, routes and the listening table.
+One per virtio-net queue pair, and so per CPU as far as the device has queue pairs (one per CPU, for loopback, without a device): each a complete `Stack` (the interface, its own neighbor table, sockets, connections and their timers) and its queue pair, behind its own lock. The driver negotiates `VIRTIO_NET_F_MQ` and sets the number of pairs through the control queue; each pair raises its own MSI-X entry, routed to its owner's CPU. Shards share no state: what they must agree on is kept consistent by where things are put.
 
-- **Flow ownership.** A connection belongs to the shard that created it. A frame arriving on another shard's queue is forwarded to the owner through its mailbox, so correctness never depends on how the hypervisor chooses receive queues. Steering keeps forwarding rare: replies on a flow follow the queue that sent on it (to be measured with tap multiqueue), and `VIRTIO_NET_F_RSS` where the host offers it.
-- **Listening.** Each shard listens on every listening port, as `SO_REUSEPORT` does; a connection's handshake completes on the shard that received its SYN, and `accept` takes from the caller's shard first, then any other.
-- **Outgoing connections** choose a local port that steering maps back to their own shard.
+- **Flow ownership.** A connection belongs to the shard that created it: the one that received its SYN, or the one its socket was in when it connected. A shard steers each frame it receives (`Stack::steer`, from the headers alone) and the owner hands frames for other shards on, copied, once it has released its own lock, taking one shard's lock at a time; correctness never depends on how the device chooses receive queues. A tap device sends a flow's frames to the queue that last transmitted on it, which is its shard's, and otherwise chooses by a hash of the flow, which is how the SYN chose its shard; so forwarding is rare: about ten frames, of over a hundred thousand, in a single-connection benchmark run.
+- **Ports.** Every binding of port `p` is in shard `p % n` of `n`: a TCP socket opens in the running CPU's shard and moves, while unbound, to its port's shard when bound to one, and each shard chooses ephemeral ports only from its own residue class. Binding never needs more than one shard's lock, and a segment for a connection a shard lacks is looked for first in its local port's shard.
+- **Listening.** A listener listens in every shard, as the same address, as `SO_REUSEPORT` does; a connection's handshake completes in the shard that received its SYN, and `accept` takes from the caller's shard first, then any other. Listening binds every copy before any listens, so that a failure leaves none listening.
+- **ARP and UDP.** A shard answers the ARP it receives, and the others learn from it without answering (`Stack::learn`), so each knows the neighbors. UDP sockets all live in shard 0, which other shards forward UDP to.
 
 ### Selector (`base-kernel` crate)
 
-The `std` crate that applications use. `KernelSelector` implements `Selector` and the socket, packet and buffer-pool capabilities; `KernelDriver` per CPU implements `SelectorDriver`, entering the shard of the CPU it runs on; and `scheduler()` returns `NativeScheduler<KernelSelector>` with one worker per CPU.
+The `std` crate that applications use. `KernelSelector` implements `Selector` and the socket, packet and buffer-pool capabilities; `KernelDriver` implements `SelectorDriver`, driver `i` of `w` owning the shards whose index divided by `w` leaves `i`, so that every shard has an owner whatever the number of workers; and `scheduler()` returns `NativeScheduler<KernelSelector>` with one worker per CPU.
 
-`SelectorWorker::turn(timeout)` is the shard's loop: collect a bounded batch from the receive queue, run the protocols, complete operations and wake their tasks, reclaim transmitted buffers, take mailbox work, fire due protocol timers, and return. With nothing to do it enables queue interrupts, re-checks, sets the TSC deadline to the earliest of `timeout` and its protocol timers, and blocks; a device interrupt, the deadline, or the worker's waker (an IPI) wakes it.
+`SelectorWorker::turn(timeout)` is its shards' loop: collect a bounded batch from each receive queue, run the protocols, wake the tasks made ready, reclaim transmitted buffers, fire due protocol timers, hand on frames for other shards, and return. With nothing to do it enables queue interrupts, re-checks, sets the deadline to the earliest of `timeout` and its protocol timers, and parks; a device interrupt, the deadline, or the worker's waker (an IPI) wakes it.
 
-Socket handles name their shard and connection. An operation polled on the owning CPU runs directly; from another CPU it is submitted to the owner's mailbox, and its completion wakes the task wherever it runs, as the interface allows.
+Socket handles share their socket's place, its shard and identity there, which they look up at each operation: an atomic load once the socket is bound or connected. An operation takes its shard's lock from whichever CPU polls it; since a task is usually woken, and so run, by the worker that owns its connection's shard, the lock is mostly taken on its own CPU. Submitting operations to the owner instead, so that they need no lock, waits on measurements that show the lock's cost.
 
 Zero-copy follows the existing contracts. A stream reader's owned `read` returns a lease on the receive buffer, sliced to the payload; a packet reader's `read` returns the datagram's buffer as its message. Owned `submit` and `write_owned` pass the application's buffer to the device and retain it until TCP has it acknowledged, or until UDP's transmission completes. Borrowed `read_into` and `write` copy, as they must, since their buffers are only valid during a poll.
 
@@ -167,8 +168,8 @@ base-kernel/
     src/memory/         identity map, heap, stack slots, page faults
     src/thread/         threads, run queues, futexes
     src/drivers/        pci.rs, virtio/{pci.rs, queue.rs}, net/virtio.rs, serial.rs
-    src/network.rs      the stack and the device behind one lock (milestone 6:
-                        per-CPU shards, mailboxes, steering)
+    src/network.rs      shards: a stack and a queue pair behind a lock each,
+                        forwarding frames between them
   crates/net/           base-kernel-net: no_std: ethernet.rs, arp.rs, ipv4.rs, icmp.rs, udp.rs,
                         neighbors.rs, udp_sockets.rs, stack.rs, tcp/ (header.rs,
                         connection.rs, sockets.rs), siphash.rs
@@ -199,7 +200,22 @@ Each milestone ends with something that runs in QEMU and a measurement or test t
    | HTTP hello | 32 | 219,072 (130, 432) | 140,819 (165, 756) |
 
    One connection runs faster than on Linux; 32 run behind it, through one lock and one queue pair, all received on one CPU, which is what milestone 6 replaces. Deferred: SYN cookies, compact TIME-WAIT records, and a deadline heap for the stack's timers, which scan every connection.
-6. **Shards.** Multiqueue, one shard per CPU, flow ownership and mailboxes: throughput scales with connections in the 32-connection benchmarks. *So far*: profiling the guest from the host (`perf kvm --guest`, with the image as its `vmlinux`) showed four CPUs spending 62% of their time spinning on the network's lock at 32 connections, and 11% in `Stack::next_deadline`, which scanned every connection twice per socket operation under it. Keeping a conservative earliest deadline instead, made exact when timers run, took 64-byte echo at 32 connections from 131,000 to 333,000 requests per second on 4 vCPUs, past Linux on one queue pair (343,000 there, and 210,000 on four, where Linux's interrupts reach every CPU). With 8 vCPUs and 128 connections, though, Linux on 8 queue pairs reaches about 370,000 against our 138,000 on one: the one lock and queue still bound us as CPUs are added, which the shards address. Guests now use a multiqueue tap device (`multi_queue`, opened with `queues=N` and `mq=on`): Linux spreads its traffic over every queue pair, while our kernel uses only the first until the shards, and the device's vhost threads, one per queue pair, share the guest's host CPUs with its vCPUs.
+6. **Shards.** Multiqueue, one shard per CPU, flow ownership: throughput scales with connections in the 32-connection benchmarks. *Done*: multiqueue virtio-net (`VIRTIO_NET_F_MQ` through the control queue, an MSI-X entry per queue pair), a shard per queue pair in `network.rs`, each a stack behind its own lock, with steering, forwarding, port partitions, listeners in every shard and ARP learned everywhere in `base-kernel-net` (100% coverage on the host), and sockets that find their shard in the selector; all 48 conformance cases pass on 1, 2 and 4 CPUs, one of them for the shards. On the way, profiling the guest from the host (`perf kvm --guest`, with the image as its `vmlinux`) showed four CPUs spending 62% of their time spinning on milestone 5's one lock at 32 connections, and 11% in `Stack::next_deadline`, which scanned every connection twice per socket operation under it; keeping a conservative earliest deadline instead, made exact when timers run, took 64-byte echo at 32 connections from 131,000 to 333,000 requests per second before the shards. Guests now use a multiqueue tap device (`multi_queue`, opened with `queues=N` and `mq=on`), with a queue pair per vCPU for both. `bench/run.py`, medians of 3 runs of 5 s:
+
+   | Workload | vCPUs | Connections | Linux, requests/s (p50, p99 µs) | base-kernel, requests/s (p50, p99 µs) |
+   | --- | --- | --- | --- | --- |
+   | echo 64 B | 4 | 1 | 18,161 (28, 607) | 54,562 (18, 24) |
+   | echo 4096 B | 4 | 1 | 25,633 (37, 65) | 31,259 (30, 39) |
+   | HTTP hello | 4 | 1 | 33,865 (28, 42) | 50,639 (19, 27) |
+   | echo 64 B | 4 | 32 | 199,200 (156, 308) | 543,307 (45, 124) |
+   | echo 4096 B | 4 | 32 | 159,702 (185, 465) | 276,884 (98, 550) |
+   | HTTP hello | 4 | 32 | 221,969 (138, 284) | 530,728 (58, 101) |
+   | echo 64 B | 8 | 32 | 442,881 (68, 135) | 717,284 (43, 82) |
+   | echo 64 B | 8 | 128 | 761,494 (142, 464) | 1,192,680 (88, 432) |
+   | HTTP hello | 8 | 32 | 416,821 (72, 147) | 708,060 (43, 77) |
+   | HTTP hello | 8 | 128 | 662,850 (147, 535) | 1,431,873 (88, 154) |
+
+   At 8 vCPUs the guests run on 8 host cores and their SMT siblings, with the clients on the other 8. Both guests sometimes show millisecond stalls with one connection, as Linux's 64-byte median shows here and ours did in some early runs (16,000 requests per second, p99 0.9 ms), which further runs did not reproduce; the host's scheduling of vCPU and vhost threads is the likely cause, and it is not yet understood. Deferred: submitting operations to their shard's owner rather than taking its lock from other CPUs, SYN cookies, compact TIME-WAIT records, and a deadline heap.
 7. **Zero-copy.** Receive leases, owned transmission, checksum and segmentation offload: measured against milestone 6 and Linux.
 
 Then: IPv6, DHCP and DNS, files (read-only image, virtio-blk), graceful shutdown from ACPI power-off, QUIC over zero-copy UDP with segmentation offload, Firecracker and Cloud Hypervisor, aarch64, public-cloud devices.
@@ -214,6 +230,6 @@ Then: IPv6, DHCP and DNS, files (read-only image, virtio-blk), graceful shutdown
 ## Open questions
 
 - Performance targets for milestones 5–7, relative to the Linux guest; the current baseline is in [the proof of concept's record](hermit.md#measurements).
-- Receive steering on tap multiqueue with vhost-net: whether replies follow the transmitting queue reliably, and whether RSS is available, which decides how often frames are forwarded between shards.
+- Receive steering beyond tap multiqueue: whether `VIRTIO_NET_F_RSS` or a device's own steering keeps flows on the queue that transmits on them, as a tap device does (milestone 6), which decides how often frames are forwarded between shards.
 - Whether the standard-library interface stays stable enough across Rust releases, given that Hermit publishes `rust-std-hermit` for specific releases.
 - Debugging support beyond the serial console: QEMU's GDB stub with symbols, per-shard counters, packet capture.

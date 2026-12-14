@@ -27,6 +27,7 @@ mod udp_sockets;
 pub use error::Error;
 pub use stack::{
     DATAGRAM_LIMIT, FRAME_LIMIT, FrameSink, LOOPBACK_SEGMENT_LIMIT, MTU, SEGMENT_LIMIT, Stack,
+    Steering,
 };
 pub use udp_sockets::{Datagram, EPHEMERAL_PORTS, QUEUE_LIMIT, SocketId};
 

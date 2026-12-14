@@ -129,7 +129,9 @@ fn main() -> std::io::Result<()> {
         base_kernel_system::network::RECEIVED.load(Ordering::Relaxed),
         echoed.load(Ordering::Relaxed),
         connections.load(Ordering::Relaxed),
-        base_kernel_system::network::lock().stack().dropped,
+        (0..base_kernel_system::network::count())
+            .map(|shard| base_kernel_system::network::lock(shard).stack_ref().dropped)
+            .sum::<u64>(),
     );
     scheduler.block_on(scheduler.shutdown());
     Ok(())
