@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare the same echo and HTTP servers (examples/bench.rs) in two QEMU guests:
+"""Measure the echo and HTTP servers (examples/bench.rs) in QEMU guests:
 
-- Hermit: NativeScheduler<HermitSelector>, booted through the Hermit loader.
-- Linux: NativeScheduler<IoUringSelector> as /init of a minimal initramfs, on the host's installed kernel.
+- Linux: NativeScheduler<IoUringSelector> as /init of a minimal initramfs, on the host's installed kernel: the baseline.
+- Our kernel joins once it has TCP (milestone 5 of context/architecture.md). The Hermit guest of the proof of concept was removed after commit 89185e5; its results are in context/hermit.md.
 
-Both guests get the same QEMU configuration (KVM, vCPUs, memory, virtio-net over a tap device with vhost-net) and are measured from the host by the same clients: base-scheduler's echo benchmark client, and oha for HTTP.
+Every guest gets the same QEMU configuration (KVM, vCPUs, memory, virtio-net over a tap device with vhost-net) and are measured from the host by the same clients: base-scheduler's echo benchmark client, and oha for HTTP.
 
 Create the tap device once, owned by the user running this script:
 
@@ -14,7 +14,7 @@ Create the tap device once, owned by the user running this script:
 
 Run with rustup's cargo on the PATH:
 
-    python3 -I bench/run.py --loader path/to/hermit-loader-x86_64-multiboot
+    python3 -I bench/run.py
 """
 
 import argparse
@@ -40,13 +40,6 @@ def run(command, **options):
 
 
 def build(kernel_release):
-    # Hermit's build: its feature, its own target directory, and an empty RUSTFLAGS, which replaces .cargo/config.toml's flags for our kernel, since Hermit's loader needs position-independent images.
-    run(
-        ["cargo", "build", "--release", "--target", "x86_64-unknown-hermit", "--example", "bench",
-         "--no-default-features", "--features", "virtio-net"],
-        cwd=ROOT,
-        env={**os.environ, "RUSTFLAGS": "", "CARGO_TARGET_DIR": str(ROOT / "target/hermit")},
-    )
     run(
         ["cargo", "build", "--release", "--target", "x86_64-unknown-linux-gnu", "--example", "bench"],
         cwd=ROOT,
@@ -65,7 +58,6 @@ def build(kernel_release):
         ],
     )
     return {
-        "hermit": ROOT / "target/hermit/x86_64-unknown-hermit/release/examples/bench",
         "initramfs": initramfs,
         "client": SCHEDULER / "target/release/base-scheduler-benchmark-echo",
     }
@@ -104,16 +96,10 @@ def boot(guest, mode, artifacts, options):
         "-netdev", f"tap,id=net0,ifname={options.tap},script=no,downscript=no,vhost=on",
         "-device", "virtio-net-pci,netdev=net0,disable-legacy=on",
     ]
-    if guest == "hermit":
-        command += [
-            "-kernel", options.loader, "-initrd", artifacts["hermit"],
-            "-append", f"ip={GUEST_ADDRESS}/24:10.77.0.1 -- {mode} {PORT}",
-        ]
-    else:
-        command += [
-            "-kernel", options.kernel, "-initrd", artifacts["initramfs"],
-            "-append", f"console=ttyS0 quiet -- {mode} {PORT} {GUEST_ADDRESS}/24",
-        ]
+    command += [
+        "-kernel", options.kernel, "-initrd", artifacts["initramfs"],
+        "-append", f"console=ttyS0 quiet -- {mode} {PORT} {GUEST_ADDRESS}/24",
+    ]
     process = subprocess.Popen([str(part) for part in command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -161,7 +147,6 @@ def http_sample(options, connections):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--loader", required=True, help="hermit-loader-x86_64-multiboot")
     parser.add_argument("--kernel-release", default=sorted(os.listdir("/lib/modules"))[-1])
     parser.add_argument("--tap", default="bktap0")
     parser.add_argument("--vcpus", type=int, default=4)
@@ -173,7 +158,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--warmup", type=float, default=1)
     parser.add_argument("--seconds", type=float, default=5)
-    parser.add_argument("--guests", nargs="+", default=["linux", "hermit"])
+    parser.add_argument("--guests", nargs="+", default=["linux"], choices=["linux"])
     parser.add_argument("--modes", nargs="+", default=["echo", "http"])
     options = parser.parse_args()
     options.kernel = Path("/lib/modules") / options.kernel_release / "vmlinuz"

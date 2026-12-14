@@ -1,6 +1,6 @@
 //! Stopping the virtual machine.
 //!
-//! QEMU's `isa-debug-exit` device (`-device isa-debug-exit,iobase=0xf4,iosize=0x04`) ends QEMU with exit code `(value << 1) | 1` when a value is written to its port, so a program's status `s` becomes QEMU's `2s + 1`. Without the device, the CPU halts.
+//! QEMU's `isa-debug-exit` device (`-device isa-debug-exit,iobase=0xf4,iosize=0x04`) ends QEMU with exit code `(value << 1) | 1` when a value is written to its port. The kernel writes the status plus one, so a program's status `s` becomes QEMU's `2s + 3`, and QEMU's own failure status, 1, cannot be mistaken for a program's success. QEMU's exit code is 8 bits, so statuses above 126 cannot be reported. Without the device, the CPU halts.
 
 use crate::arch::{halt, outl};
 
@@ -13,7 +13,7 @@ pub const FAULT_STATUS: i32 = 70;
 pub const ABORT_STATUS: i32 = 71;
 
 pub fn exit(status: i32) -> ! {
-    outl(DEBUG_EXIT_PORT, status as u32);
+    outl(DEBUG_EXIT_PORT, (status as u32).wrapping_add(1));
     loop {
         halt();
     }

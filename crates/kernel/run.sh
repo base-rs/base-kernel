@@ -12,9 +12,9 @@ qemu-system-x86_64 \
 	-kernel "$image" \
 	-append "${BASE_KERNEL_PARAMETERS:-} -- $*"
 status=$?
-# The debug exit device reports status s as 2s + 1.
-if [ $((status % 2)) -eq 1 ]; then
-	exit $(((status - 1) / 2))
+# The kernel reports status s through the debug exit device as 2s + 3 (see `exit.rs`); other statuses are QEMU's own.
+if [ $((status % 2)) -eq 1 ] && [ "$status" -ge 3 ]; then
+	exit $(((status - 3) / 2))
 fi
 echo "base-kernel: QEMU exited with $status without the program exiting" >&2
-exit 1
+exit 125

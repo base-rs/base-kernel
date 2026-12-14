@@ -2,7 +2,7 @@
 
 ## Status
 
-A proposal. It replaces the Hermit kernel used by the proof of concept, keeping what the proof of concept established: Native's executor and timers run unchanged over a selector supplied by this crate, and the `base-scheduler-conformance` suites and the Linux comparison in `bench/` measure the result. Requirements will move into `design/*.md` as each part is implemented.
+Milestones 1 and 2 are implemented; the rest is a proposal. The kernel replaces the Hermit kernel used by the proof of concept ([its record](hermit.md); the code was removed after commit `89185e5`), keeping what the proof of concept established: Native's executor and timers run unchanged over a selector supplied by this crate, and the `base-scheduler-conformance` suites and the Linux comparison in `bench/` measure the result. Requirements will move into `design/*.md` as each part is implemented.
 
 ## Why
 
@@ -90,7 +90,19 @@ The image is the application's static PIE ELF with a PVH note, booted directly b
 
 ### Threads (`kernel::thread`)
 
-Few threads: one Native worker per CPU, plus blocking-pool threads. Each thread is placed on a CPU when created, round-robin unless the creator names one, and stays there. Each CPU has a run queue and switches only when its running thread blocks, on a futex, a sleep, a join or a driver wait. Later, a tick will preempt, armed only while more than one thread is runnable on that CPU; until then a thread that never blocks delays the others on its CPU. Futexes are a hash of wait queues keyed by address.
+Few threads: one Native worker per CPU, plus blocking-pool threads. Each thread is placed on a CPU when created, round-robin unless the creator names one, and stays there. Each CPU has a run queue and switches only when its running thread blocks, on a futex, a sleep, a join or a driver wait. Futexes are a hash of wait queues keyed by address.
+
+Threads are pinned unless marked preemptible. Event-driven workers do best when they run until they block, on a CPU of their own, so that is the default; preemption is an opt-in property of a thread, not a policy applied to all of them. This is not yet implemented, and will be when the selector's blocking pool needs it:
+
+- **Pinned (the default).** Runs until it blocks, is never preempted, and never migrates. Native's workers are pinned. Pinned threads run with interrupts disabled, so they pay nothing for preemption existing.
+- **Preemptible (opt-in).** Marked by the thread itself with `kernel::thread::set_preemptible(true)`, since the standard library's `sys_spawn2` carries no such flag (it always passes the normal priority). The selector marks its blocking-pool threads, which run long synchronous work beside the workers. A preemptible thread runs with interrupts enabled. A preempting interrupt runs on a per-CPU IST stack, so the thread's red zone is preserved, and saves its full register state, including the vector registers with `XSAVE`, into an area only preemptible threads have.
+
+Preemption has two triggers, and no tick runs otherwise:
+
+- A pinned thread becomes ready on a CPU running a preemptible thread: the wake-up IPI that `enqueue` already sends preempts it at once, so a worker waits one IPI behind a preemptible thread, as behind a halt. Pinned threads thus take priority over the preemptible threads sharing their CPU, like Linux's `SCHED_FIFO` over `SCHED_OTHER`.
+- Two or more preemptible threads are runnable on one CPU: only then is a time-slice deadline armed, sharing the TSC-deadline timer with timed waits.
+
+An application's own unmarked threads are pinned, so one that computes for a long time on a worker's CPU delays that worker until it blocks. A diagnostic reports this once on the console when a pinned thread has waited behind a long-running pinned thread, so the latency is visible rather than silent. With N workers on N CPUs every other thread shares a CPU with a worker; placement is round-robin, and migrating preemptible threads to idle CPUs waits for a measured need.
 
 Blocking is `park` and `unpark`, with `std::thread::park`'s semantics. A blocked thread switches to its CPU's idle loop, which runs the next ready thread, fires due timers, or waits. Because only a thread's own CPU runs it, a parking thread has always finished switching away before it can be resumed, so a wake-up needs no handshake with the switch. Making a thread ready on a halted CPU sends that CPU an IPI.
 
@@ -149,7 +161,7 @@ base-kernel/
     src/drivers/        pci.rs, virtio/{pci.rs, queue.rs}, net/virtio.rs, serial.rs
     src/shard/          per-CPU network shards, mailboxes, steering
   crates/net/           no_std: ethernet.rs, arp.rs, ipv4.rs, icmp.rs, udp.rs, tcp/
-  examples/             echo, bench, smoke
+  examples/             bench, smoke
   tests/                conformance suites, run in QEMU
   bench/                the Linux comparison
 ```
@@ -160,7 +172,7 @@ Device drivers live under `kernel/src/drivers/`; protocol implementations live i
 
 Each milestone ends with something that runs in QEMU and a measurement or test that shows it.
 
-1. **Boot.** PVH entry, long mode, identity map, serial, heap, `runtime_entry`, TLS, exit: a standard-library "hello" runs. *Done*: `crates/kernel`, `cargo run --example hello` there; a 107 KiB image runs from QEMU start to exit in about 110 ms, including a 20 ms sleep, and `sys_clock_gettime` inlines away entirely in release builds.
+1. **Boot.** PVH entry, long mode, identity map, serial, heap, `runtime_entry`, TLS, exit: a standard-library "hello" runs. *Done*: `crates/kernel`, `cargo run -p kernel --example hello`; a 107 KiB image runs from QEMU start to exit in about 110 ms, including a 20 ms sleep, and `sys_clock_gettime` inlines away entirely in release builds.
 2. **Threads and time.** SMP start-up, run queues, futexes, stacks, TSC clock and deadlines: Native's smoke example runs on all CPUs. *Done*: `KernelSelector` in `src/selector/`; `./test.sh` passes up to 8 CPUs, and soak runs pass at 16, 24 and 32.
 3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping.
 4. **UDP and IP.** Ethernet, ARP, IPv4, ICMP, UDP, the selector's packet handles: the datagram conformance suites pass.
@@ -173,13 +185,13 @@ Then: IPv6, DHCP and DNS, files (read-only image, virtio-blk), graceful shutdown
 ## Testing
 
 - `net` on the host: unit tests per protocol, recorded packet traces replayed through the TCP state machine, and fuzzing of every parser.
-- Kernel and selector in QEMU: the `base-scheduler-conformance` suites through `conformance.sh`, and TCP interoperability against Linux peers on the tap network.
-- Performance: `bench/run.py`, extended to the kernel as a third guest, with the Linux guest as the reference.
+- Kernel and selector in QEMU: the examples through `test.sh`; from milestone 4, the `base-scheduler-conformance` suites, one boot per case since the target aborts on panic (the proof of concept's harness, `conformance.sh` and `tests/conformance.rs` in commit `89185e5`, is the starting point); and TCP interoperability against Linux peers on the tap network.
+- Performance: `bench/run.py`, extended to the kernel as a second guest, with the Linux guest as the reference.
 - Inlining: a probe program built with the release profile, whose disassembly is checked so that the fast paths (`Instant::now`, allocation, uncontended lock release, an operation on the current shard) contain no calls into the kernel, as a test that fails when a change stops them inlining.
 
 ## Open questions
 
-- Performance targets for milestones 5–7, relative to the Linux guest; the current baseline is in `target/bench/results.json`.
+- Performance targets for milestones 5–7, relative to the Linux guest; the current baseline is in [the proof of concept's record](hermit.md#measurements).
 - Receive steering on tap multiqueue with vhost-net: whether replies follow the transmitting queue reliably, and whether RSS is available, which decides how often frames are forwarded between shards.
 - Whether the standard-library interface stays stable enough across Rust releases, given that Hermit publishes `rust-std-hermit` for specific releases.
 - Debugging support beyond the serial console: QEMU's GDB stub with symbols, per-shard counters, packet capture.

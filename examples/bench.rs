@@ -1,17 +1,14 @@
-//! Echo and HTTP benchmark servers, written once against the scheduler capabilities and built for two guests:
+//! Echo and HTTP benchmark servers, written once against the scheduler capabilities, for comparing guests:
 //!
-//! - Hermit: `NativeScheduler<HermitSelector>`.
+//! - Our kernel: `NativeScheduler<KernelSelector>`, once it has TCP (milestone 5 of `context/architecture.md`). The Hermit proof of concept ran here as `NativeScheduler<HermitSelector>`; see `context/hermit.md`.
 //! - Linux: `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs. As process 1 it mounts `/dev`, loads the virtio network driver and configures the interface itself.
 //!
-//! Arguments: `echo|http PORT [ADDRESS/PREFIX]`. The address is used only by the Linux init; Hermit takes its address from the kernel's `ip=` parameter.
+//! Arguments: `echo|http PORT [ADDRESS/PREFIX]`. The address is used only by the Linux init.
 //!
 //! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response.
 
-// The shared code serves the Hermit and Linux guests; our kernel has no sockets until the network milestones.
-#![cfg_attr(
-    not(any(feature = "hermit", target_os = "linux")),
-    allow(dead_code, unused_imports)
-)]
+// The shared code serves only the Linux guest until our kernel has sockets.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use base_scheduler::{
     Cancellation, SocketAccept, SocketBind, SocketClose, SocketDomain, SocketListen, SocketOpen,
@@ -180,15 +177,6 @@ where
     }
 }
 
-#[cfg(all(target_os = "hermit", feature = "hermit"))]
-fn main() -> io::Result<()> {
-    let arguments = arguments()?;
-    let scheduler = Arc::new(base_kernel::scheduler(
-        base_kernel::NativeExecutorOptions::default(),
-    )?);
-    scheduler.block_on(serve(scheduler.clone(), arguments.mode, arguments.port))
-}
-
 #[cfg(target_os = "linux")]
 fn main() -> io::Result<()> {
     use base_scheduler_iouring::{IoUringOptions, IoUringSelector};
@@ -224,11 +212,13 @@ fn main() -> io::Result<()> {
     scheduler.block_on(serve(scheduler.clone(), arguments.mode, arguments.port))
 }
 
-#[cfg(not(any(all(target_os = "hermit", feature = "hermit"), target_os = "linux")))]
+// Links our kernel, so that the image boots and reports why it cannot serve.
+#[cfg(target_os = "hermit")]
+use base_kernel as _;
+
+#[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!(
-        "Build this example for Linux, or for x86_64-unknown-hermit with the `hermit` feature: it uses Hermit's sockets."
-    );
+    eprintln!("Build this example for Linux: our kernel has no sockets until milestone 5.");
 }
 
 /// The work of an init system that the benchmark guest needs: device nodes, the virtio network driver and an address.
