@@ -3,7 +3,7 @@
 
 //! The internet checksum (RFC 1071): the ones' complement of the ones' complement sum of 16-bit big-endian words.
 
-/// Add `bytes` to a running ones' complement sum, as 16-bit big-endian words; an odd final byte is padded with zero.
+/// Add `bytes` to a running ones' complement sum, as 16-bit big-endian words; an odd final byte is padded with zero. Chaining calls sums the concatenation only when every piece but the last has an even length; a piece at an odd offset is summed alone and its sum byte-swapped instead (RFC 1071, section 2).
 ///
 /// The words are summed in the processor's byte order, four bytes at a time into a 64-bit accumulator, which the compiler can vectorize, and folded and swapped into big-endian order once: the ones' complement sum does not depend on byte order but for that swap (RFC 1071, section 2).
 pub fn add(sum: u32, bytes: &[u8]) -> u32 {
@@ -21,9 +21,9 @@ pub fn add(sum: u32, bytes: &[u8]) -> u32 {
         total += u64::from(u16::from_ne_bytes([*byte, 0]));
     }
     let native = fold64(total);
-    let sum = sum + u32::from(u16::from_be_bytes(native.to_ne_bytes()));
-    // Keep room for further additions.
-    (sum & 0xFFFF) + (sum >> 16)
+    let sum = u64::from(sum) + u64::from(u16::from_be_bytes(native.to_ne_bytes()));
+    // Folded to 16 bits, whatever the running sum given, keeping room for further additions.
+    u32::from(fold64(sum))
 }
 
 /// Fold a 64-bit sum of 16-bit words to 16 bits.
@@ -129,6 +129,11 @@ mod tests {
         assert_eq!(
             finish(add(0x1_FFFF, &[0xFF, 0xFF])),
             reference(&[0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01])
+        );
+        // Any running sum, however large.
+        assert_eq!(
+            finish(add(u32::MAX, &[0, 1])),
+            finish(add(add(0, &[0xFF, 0xFF, 0xFF, 0xFF]), &[0, 1]))
         );
     }
 
