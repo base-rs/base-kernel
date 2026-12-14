@@ -393,7 +393,7 @@ impl SocketPacketReading for KernelSelector {
         self.check_open()?;
         Ok(KernelPacketReader {
             selector: self,
-            id: socket.id,
+            id: socket.require_udp()?,
             pool: None,
             closed: false,
         })
@@ -407,7 +407,7 @@ impl SocketPacketReading for KernelSelector {
         self.check_open()?;
         Ok(KernelPacketReader {
             selector: self,
-            id: socket.id,
+            id: socket.require_udp()?,
             pool: Some(pool),
             closed: false,
         })
@@ -423,7 +423,7 @@ impl SocketPacketWriting for KernelSelector {
         self.check_open()?;
         Ok(KernelPacketWriter {
             selector: self,
-            id: socket.id,
+            id: socket.require_udp()?,
             closed: false,
         })
     }

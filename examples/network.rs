@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Bring up the network, answer ARP and ping, and echo UDP datagrams on port 7, for a while: `network [SECONDS]` (default 10).
+//! Bring up the network, answer ARP and ping, and echo UDP datagrams and TCP connections on port 7, for a while: `network [SECONDS]` (default 10).
 //!
 //! Boot with a virtio-net device and an address, for example on the tap device `bktap0` (see the readme):
 //!
@@ -12,9 +12,10 @@
 #[cfg(target_os = "hermit")]
 fn main() -> std::io::Result<()> {
     use base_scheduler::{
-        Cancellation, Clock, SocketBind, SocketDomain, SocketOpen, SocketPacketReader,
-        SocketPacketReading, SocketPacketWriter, SocketPacketWriting, SocketProtocol, SocketType,
-        Spawn,
+        Cancellation, Clock, SocketAccept, SocketBind, SocketClose, SocketDomain, SocketListen,
+        SocketOpen, SocketPacketReader, SocketPacketReading, SocketPacketWriter,
+        SocketPacketWriting, SocketProtocol, SocketShutdown, SocketStreamReader,
+        SocketStreamReading, SocketStreamWriter, SocketStreamWriting, SocketType, Spawn,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +29,7 @@ fn main() -> std::io::Result<()> {
         base_kernel::NativeExecutorOptions::default(),
     )?);
     let echoed = Arc::new(AtomicU64::new(0));
+    let connections = Arc::new(AtomicU64::new(0));
     let stop = Cancellation::new();
     let never = Cancellation::never();
     let socket = scheduler.block_on(async {
@@ -42,8 +44,16 @@ fn main() -> std::io::Result<()> {
         scheduler
             .socket_bind(&socket, "0.0.0.0:7".parse().unwrap(), &never)
             .await?;
-        std::io::Result::Ok(socket)
+        let listener = scheduler
+            .socket_open(SocketDomain::Ipv4, SocketType::Stream, None, &never)
+            .await?;
+        scheduler
+            .socket_bind(&listener, "0.0.0.0:7".parse().unwrap(), &never)
+            .await?;
+        scheduler.socket_listen(&listener, 128, &never).await?;
+        std::io::Result::Ok((socket, listener))
     })?;
+    let (socket, listener) = socket;
     // Echo each datagram to its sender, until stopped.
     let echo = {
         let (scheduler, echoed, stop) = (scheduler.clone(), echoed.clone(), stop.clone());
@@ -63,8 +73,46 @@ fn main() -> std::io::Result<()> {
         })
     }
     .map_err(std::io::Error::other)?;
+    // Echo each TCP connection's bytes back until its peer finishes, in a task of its own, whose handle the accepting task keeps: dropping a handle would end its task.
+    let accept = {
+        let (scheduler, connections, stop) = (scheduler.clone(), connections.clone(), stop.clone());
+        scheduler.clone().spawn(async move {
+            let mut tasks = Vec::new();
+            while let Ok((connection, _)) = scheduler.socket_accept(&listener, &stop).await {
+                connections.fetch_add(1, Ordering::Relaxed);
+                let scheduler = scheduler.clone();
+                let stop = stop.clone();
+                let task = scheduler.clone().spawn(async move {
+                    let mut reader = scheduler.socket_stream_reader(&connection).expect("reader");
+                    let mut writer = scheduler.socket_stream_writer(&connection).expect("writer");
+                    let mut buffer = vec![0; 64 * 1024];
+                    'echo: while let Ok(received) = reader.read_into(&mut buffer, &stop).await {
+                        if received == 0 {
+                            let _ = scheduler
+                                .socket_shutdown(&connection, std::net::Shutdown::Write)
+                                .await;
+                            break;
+                        }
+                        let mut sent = 0;
+                        while sent < received {
+                            match writer.write(&buffer[sent..received], &stop).await {
+                                Ok(count) => sent += count,
+                                Err(_) => break 'echo,
+                            }
+                        }
+                    }
+                    let _ = scheduler.socket_close(connection).await;
+                });
+                tasks.extend(task);
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+        })
+    }
+    .map_err(std::io::Error::other)?;
     println!(
-        "network: answering and echoing UDP on port 7 for {seconds} s, with {} workers.",
+        "network: answering, and echoing UDP and TCP on port 7, for {seconds} s, with {} workers.",
         scheduler.worker_count()
     );
     scheduler.block_on(async {
@@ -74,11 +122,13 @@ fn main() -> std::io::Result<()> {
             .expect("sleep");
         stop.cancel();
         let _ = echo.await;
+        let _ = accept.await;
     });
     println!(
-        "network: {} frames received, {} datagrams echoed, {} dropped.",
+        "network: {} frames received, {} datagrams echoed, {} connections echoed, {} dropped.",
         base_kernel_system::network::RECEIVED.load(Ordering::Relaxed),
         echoed.load(Ordering::Relaxed),
+        connections.load(Ordering::Relaxed),
         base_kernel_system::network::lock().stack().dropped,
     );
     scheduler.block_on(scheduler.shutdown());

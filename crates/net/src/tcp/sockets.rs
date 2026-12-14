@@ -12,14 +12,25 @@ use crate::siphash::siphash;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
+use core::any::Any;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::task::Waker;
 
 /// The ports from which unbound sockets that connect take one: IANA's dynamic range (RFC 6335), as for UDP.
 pub use crate::udp_sockets::EPHEMERAL_PORTS;
 
-/// Output handed over to a socket, owned until it has been copied.
-pub type Owner = Box<dyn AsRef<[u8]> + Send>;
+/// Output handed over to a socket, owned until it has been copied: any owner of bytes, which its caller can take back by downcasting.
+pub trait Output: Any + Send {
+    fn bytes(&self) -> &[u8];
+}
+
+impl<T: AsRef<[u8]> + Any + Send> Output for T {
+    fn bytes(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+pub type Owner = Box<dyn Output>;
 
 /// A TCP socket's identity: its slot, and the generation that tells a reused slot's new socket from a closed one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -208,13 +219,13 @@ fn fill(
     released: &mut Vec<Owner>,
 ) {
     while let Some(owner) = submissions.front() {
-        let bytes = &(**owner).as_ref()[*submitted..];
+        let bytes = &owner.bytes()[*submitted..];
         match connection.write([bytes]) {
             Ok(written) => *submitted += written,
             // No room, or the connection cannot send: the owners wait, for room or for the writer to learn so and close.
             Err(_) => return,
         }
-        if *submitted < (**owner).as_ref().len() {
+        if *submitted < owner.bytes().len() {
             return;
         }
         *submitted = 0;

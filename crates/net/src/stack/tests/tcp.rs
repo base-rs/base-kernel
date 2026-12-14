@@ -177,10 +177,7 @@ fn sends_owned_output_without_its_writer() {
     let (error, owner) = stack
         .tcp_submit(unconnected, Box::new(b"no".to_vec()), 0, &mut frames)
         .unwrap_err();
-    assert_eq!(
-        (error, (*owner).as_ref()),
-        (Error::NotConnected, &b"no"[..])
-    );
+    assert_eq!((error, owner.bytes()), (Error::NotConnected, &b"no"[..]));
     stack
         .tcp_shutdown(client, Shutdown::Write, 0, &mut frames)
         .unwrap();

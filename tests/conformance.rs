@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! `base-scheduler-conformance` datagram suites, run against `KernelSelector` in a base-kernel image over loopback, and `KernelSelector`'s own cases.
+//! `base-scheduler-conformance` datagram and stream suites, run against `KernelSelector` in a base-kernel image over loopback, and `KernelSelector`'s own cases.
 //!
 //! The target aborts on panic, so each case boots on its own; see `conformance.sh`.
 
@@ -61,6 +61,167 @@ mod packet_handles {
     base_scheduler_conformance::socket_packet_io_tests!(run: super::run_datagram_case);
 }
 
+/// A fresh connected pair over loopback: the client, and the server's accepted socket.
+fn run_stream_case(test: impl AsyncFnOnce(&Scheduler, &KernelSocket, &KernelSocket)) {
+    let scheduler = scheduler();
+    scheduler.block_on(async {
+        let (client, server) =
+            base_scheduler_conformance::socket::stream_pair(&scheduler, SocketDomain::Ipv4).await;
+        test(&scheduler, &client, &server).await;
+        scheduler.socket_close(client).await.unwrap();
+        scheduler.socket_close(server).await.unwrap();
+        scheduler.shutdown().await;
+    });
+}
+
+/// A case that makes its own sockets.
+fn run_scheduler_case(test: impl AsyncFnOnce(&Scheduler)) {
+    let scheduler = scheduler();
+    scheduler.block_on(async {
+        test(&scheduler).await;
+        scheduler.shutdown().await;
+    });
+}
+
+mod stream {
+    base_scheduler_conformance::socket_tests!(run: super::run_stream_case);
+}
+
+mod stream_poll {
+    base_scheduler_conformance::socket_poll_tests!(run: super::run_stream_case);
+}
+
+mod stream_messages {
+    base_scheduler_conformance::socket_message_tests!(run: super::run_stream_case);
+}
+
+mod stream_message_poll {
+    base_scheduler_conformance::socket_message_poll_tests!(run: super::run_stream_case);
+}
+
+/// The stream helpers that Native and the readiness selector run outside the generated suites.
+mod stream_helpers {
+    use super::*;
+    use base_scheduler_conformance::{
+        socket, socket_receiving, socket_resources, socket_stream_writing,
+    };
+
+    #[test]
+    fn pooled_receiver() {
+        run_stream_case(async |scheduler, sender, socket| {
+            socket_receiving::demand_driven(scheduler, sender, socket).await;
+            socket_receiving::stream(scheduler, sender, socket).await;
+        });
+    }
+
+    #[test]
+    fn pooled_end_of_stream() {
+        run_scheduler_case(async |scheduler| socket_receiving::stream_eof(scheduler).await);
+    }
+
+    #[test]
+    fn try_read() {
+        run_scheduler_case(async |scheduler| socket_receiving::stream_try_read(scheduler).await);
+    }
+
+    #[test]
+    fn try_read_vectored_spans_ranges() {
+        run_scheduler_case(async |scheduler| {
+            socket_receiving::stream_try_read_vectored_spans_ranges(scheduler).await
+        });
+    }
+
+    #[test]
+    fn aggregate_helpers() {
+        run_stream_case(async |scheduler, sender, receiver| {
+            socket::stream(scheduler, sender, receiver).await
+        });
+        run_stream_case(async |scheduler, sender, receiver| {
+            base_scheduler_conformance::socket_messages::stream(scheduler, sender, receiver).await
+        });
+    }
+
+    #[test]
+    fn failed_writes_return_the_original_buffer() {
+        run_scheduler_case(async |scheduler| {
+            let socket = scheduler
+                .socket_open(
+                    SocketDomain::Ipv4,
+                    SocketType::Stream,
+                    None,
+                    &Cancellation::never(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                base_scheduler::SocketStreamReading::socket_stream_reader(scheduler, &socket)
+                    .is_ok()
+            );
+            socket::write_error(scheduler, &socket).await;
+            scheduler.socket_close(socket).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn handles_reuse_storage() {
+        run_stream_case(async |scheduler, sender, receiver| {
+            socket_resources::stream(scheduler, sender, receiver).await
+        });
+    }
+
+    #[test]
+    fn ordering() {
+        run_stream_case(socket_stream_writing::ordering);
+    }
+
+    #[test]
+    fn independent_progress() {
+        run_stream_case(socket_stream_writing::independent_progress);
+    }
+
+    #[test]
+    fn overlapped_read_write() {
+        run_stream_case(socket_stream_writing::overlapped_read_write);
+    }
+
+    #[test]
+    fn abandoned_admission() {
+        run_stream_case(socket_stream_writing::abandoned_admission);
+    }
+
+    #[test]
+    fn close_pending() {
+        run_stream_case(async |scheduler, sender, _| {
+            socket_stream_writing::close_pending(scheduler, sender).await
+        });
+    }
+
+    #[test]
+    fn shutdown_write() {
+        run_stream_case(socket_stream_writing::shutdown_write);
+    }
+
+    #[test]
+    fn shutdown_write_awaits_output() {
+        run_stream_case(socket_stream_writing::shutdown_write_awaits_output);
+    }
+
+    #[test]
+    fn bound_io() {
+        run_stream_case(socket_stream_writing::bound_io);
+    }
+
+    #[test]
+    fn long_gathers() {
+        run_stream_case(socket_stream_writing::long_gathers);
+    }
+
+    #[test]
+    fn long_scatters() {
+        run_stream_case(socket_stream_writing::long_scatters);
+    }
+}
+
 /// `KernelSelector`'s own behavior beyond the shared suites.
 mod selector {
     use super::*;
@@ -72,7 +233,7 @@ mod selector {
     fn waiters(socket: &KernelSocket) -> usize {
         base_kernel_system::network::lock()
             .stack()
-            .waiters(socket.id())
+            .waiters(socket.udp().unwrap())
             .unwrap()
     }
 

@@ -126,7 +126,7 @@ A `no_std` crate with `alloc`, independent of the kernel and the hardware, so th
 
 - `ethernet.rs`, `arp.rs`, `ipv4.rs`, `icmp.rs`: parsing and building headers in place, a neighbor table, echo replies. IPv6 with neighbor discovery follows.
 - `udp.rs`: datagrams delivered as the received buffer with the payload's offset and source address; sends prepend headers in a separate small buffer so the payload is never copied.
-- `tcp/`: our own TCP. Connection state machine (RFC 9293), sequence-number checks and RST protection (RFC 5961), ISNs from a keyed hash (RFC 6528), MSS and window scaling with timestamps (RFC 7323), retransmission timeouts (RFC 6298), delayed ACKs, Nagle with `TCP_NODELAY`, keep-alive, NewReno then CUBIC (RFC 9438), SACK (RFC 2018). Receive keeps in-order data as a queue of buffer slices and out-of-order data as buffers by sequence range; send keeps a queue of owned buffers until acknowledged, segmented by the device.
+- `tcp/`: our own TCP. Connection state machine (RFC 9293), sequence-number checks and RST protection (RFC 5961), ISNs from a keyed hash (RFC 6528), MSS and window scaling (RFC 7323), retransmission timeouts (RFC 6298), delayed ACKs, Nagle in Minshall's variant with `TCP_NODELAY`, NewReno (RFC 5681, RFC 6582) with an initial window of ten segments, window probes, and bounded out-of-order reassembly. Milestone 5's connections copy: each has a 256 KiB send buffer and a 256 KiB receive buffer, and owned output waits in its socket until there is room to copy it. Later: timestamps (RFC 7323), SACK (RFC 2018), keep-alive, CUBIC (RFC 9438), and the zero-copy design: receive keeps in-order data as a queue of buffer slices and out-of-order data as buffers by sequence range; send keeps a queue of owned buffers until acknowledged, segmented by the device.
 
 The crate's interfaces are explicit: it receives a frame, the time and a buffer allocator, and returns the frames to send, the events for connections, and the next deadline. It owns no threads, clocks or devices.
 
@@ -170,7 +170,8 @@ base-kernel/
     src/network.rs      the stack and the device behind one lock (milestone 6:
                         per-CPU shards, mailboxes, steering)
   crates/net/           base-kernel-net: no_std: ethernet.rs, arp.rs, ipv4.rs, icmp.rs, udp.rs,
-                        neighbors.rs, udp_sockets.rs, stack.rs; tcp/ to come
+                        neighbors.rs, udp_sockets.rs, stack.rs, tcp/ (header.rs,
+                        connection.rs, sockets.rs), siphash.rs
   examples/             bench, smoke, network (ping and UDP echo), udp_send
   tests/                conformance suites, run in QEMU
   bench/                the Linux comparison

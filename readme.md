@@ -8,7 +8,7 @@ The workspace is released as three crates at one shared version, once base-sched
 - `base-kernel-system` (`crates/system`): the `no_std` kernel, compiled into the application.
 - `base-kernel-net` (`crates/net`): the network protocols, independent of the kernel and tested on the host.
 
-`base_kernel::scheduler(options)` returns `NativeScheduler<KernelSelector>`, with one Native worker per CPU, each driving one `KernelDriver`. It supports UDP over IPv4, through the scheduler's packet handles, over loopback and a virtio-net device; TCP comes next, following the milestones of [the architecture](context/architecture.md). A proof of concept on the [Hermit](https://github.com/hermit-os/kernel) kernel preceded it; [its findings](context/hermit.md) motivated the architecture.
+`base_kernel::scheduler(options)` returns `NativeScheduler<KernelSelector>`, with one Native worker per CPU, each driving one `KernelDriver`. It supports UDP and TCP over IPv4, through the scheduler's packet and stream handles, over loopback and a virtio-net device; per-CPU networking comes next, following the milestones of [the architecture](context/architecture.md). A proof of concept on the [Hermit](https://github.com/hermit-os/kernel) kernel preceded it; [its findings](context/hermit.md) motivated the architecture.
 
 It depends on the [`portable-native` branch of `base-scheduler`](https://github.com/base-rs/base-scheduler/tree/portable-native), which builds Native without the readiness selector, until that is released.
 
@@ -36,16 +36,17 @@ BASE_KERNEL_PARAMETERS="env=GREETING=hello" cargo boot --release -p base-kernel-
 - `threads` (`-p base-kernel-system`), on 1 to 8 CPUs: placement on every CPU, contended mutexes, channels, condition variables and their timeouts, concurrent sleeps, barriers, thread-locals, 2,000 sequential and 3,200 concurrent thread creations, and a large requested stack.
 - `overflow` (`-p base-kernel-system`): a thread overflowing its stack faults on its guard page.
 - `smoke`: Native's tasks, timers and shutdown, with tasks running on every CPU.
-- The `base-scheduler-conformance` datagram suites, and the selector's own cases (closing ends pending reads; abandoned reads leave no wakers behind), on 2 and 4 CPUs, through `./conformance.sh [--release] [FILTER]`, which boots each case on its own, since the target aborts on panic.
-- `network`, on 1 and 4 CPUs, when the `bktap0` tap device exists (see [Benchmark](#benchmark) to create it): the image answers ARP and 700 pings, small and full-size, and ignores fragmented ones, which it cannot reassemble, and echoes 1,000 UDP datagrams of up to 1,472 bytes intact (`bench/udp_echo.py`).
+- The `base-scheduler-conformance` datagram and stream suites (47 cases: the generated suites, and the stream helpers Native and the readiness selector run), and the selector's own cases (closing ends pending reads; abandoned reads leave no wakers behind), on 2 and 4 CPUs, through `./conformance.sh [--release] [FILTER]`, which boots each case on its own, since the target aborts on panic.
+- `network`, on 1 and 4 CPUs, when the `bktap0` tap device exists (see [Benchmark](#benchmark) to create it): the image answers ARP and 700 pings, small and full-size, and ignores fragmented ones, which it cannot reassemble, echoes 1,000 UDP datagrams of up to 1,472 bytes intact (`bench/udp_echo.py`), and echoes TCP intact: 500 exchanges of up to 9,000 bytes, 64 connections, and 64 MiB in bulk (`bench/tcp_echo.py`).
 - `udp_send`, on 1 and 4 CPUs, with the tap device: a thread outside the scheduler's workers sends a burst of 2,000 datagrams, more than the transmit queue holds, all of which must reach the host (`bench/udp_receive.py`), and a datagram to an absent host, which the stack must give up on after its ARP retries. The host's `net.core.rmem_max` must allow the receiver about 4 MiB of buffer.
 
-To answer pings and echo UDP by hand:
+To answer pings and echo UDP and TCP by hand:
 
 ```bash
 BASE_KERNEL_TAP=bktap0 BASE_KERNEL_PARAMETERS="ip=10.77.0.2/24" cargo boot --release --example network -- 60
 ping 10.77.0.2
 python3 -I bench/udp_echo.py 10.77.0.2
+python3 -I bench/tcp_echo.py 10.77.0.2
 ```
 
 ## Benchmark

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Measure the echo and HTTP servers (examples/bench.rs) in QEMU guests:
 
-- Linux: NativeScheduler<IoUringSelector> as /init of a minimal initramfs, on the host's installed kernel: the baseline.
-- Our kernel joins once it has TCP (milestone 5 of context/architecture.md). The Hermit guest of the proof of concept was removed after commit 89185e5; its results are in context/hermit.md.
+- linux: NativeScheduler<IoUringSelector> as /init of a minimal initramfs, on the host's installed kernel: the baseline.
+- base-kernel: NativeScheduler<KernelSelector> on our kernel, booted directly. The Hermit guest of the proof of concept was removed after commit 89185e5; its results are in context/hermit.md.
 
-Every guest gets the same QEMU configuration (KVM, vCPUs, memory, virtio-net over a tap device with vhost-net) and are measured from the host by the same clients: base-scheduler's echo benchmark client, and oha for HTTP.
+Every guest gets the same QEMU configuration (the q35 machine, KVM, vCPUs, memory, virtio-net over a tap device with vhost-net) and is measured from the host by the same clients: base-scheduler's echo benchmark client, and oha for HTTP.
 
 Create the tap device once, owned by the user running this script:
 
@@ -44,6 +44,7 @@ def build(kernel_release, scheduler):
         cwd=ROOT,
         env={**os.environ, "RUSTFLAGS": "-C target-feature=+crt-static"},
     )
+    run(["cargo", "build", "--release", "--target", "x86_64-unknown-hermit", "--example", "bench"], cwd=ROOT)
     run(["cargo", "build", "--release", "--locked", "-p", "base-scheduler-benchmark-echo"], cwd=scheduler)
     initramfs = OUTPUT / "linux-initramfs.cpio"
     modules = Path("/lib/modules") / kernel_release / "kernel"
@@ -58,6 +59,7 @@ def build(kernel_release, scheduler):
     )
     return {
         "initramfs": initramfs,
+        "image": ROOT / "target/x86_64-unknown-hermit/release/examples/bench",
         "client": scheduler / "target/release/base-scheduler-benchmark-echo",
     }
 
@@ -89,16 +91,23 @@ def boot(guest, mode, artifacts, options):
     log = OUTPUT / f"{guest}-{mode}.log"
     command = [
         "taskset", "-c", options.guest_cpus,
-        "qemu-system-x86_64", "-accel", "kvm", "-cpu", "host",
+        "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host",
         "-smp", str(options.vcpus), "-m", "1G",
         "-display", "none", "-serial", f"file:{log}",
         "-netdev", f"tap,id=net0,ifname={options.tap},script=no,downscript=no,vhost=on",
         "-device", "virtio-net-pci,netdev=net0,disable-legacy=on",
     ]
-    command += [
-        "-kernel", options.kernel, "-initrd", artifacts["initramfs"],
-        "-append", f"console=ttyS0 quiet -- {mode} {PORT} {GUEST_ADDRESS}/24",
-    ]
+    if guest == "linux":
+        command += [
+            "-kernel", options.kernel, "-initrd", artifacts["initramfs"],
+            "-append", f"console=ttyS0 quiet -- {mode} {PORT} {GUEST_ADDRESS}/24",
+        ]
+    else:
+        command += [
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-kernel", artifacts["image"],
+            "-append", f"ip={GUEST_ADDRESS}/24 -- {mode} {PORT}",
+        ]
     process = subprocess.Popen([str(part) for part in command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -158,7 +167,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--warmup", type=float, default=1)
     parser.add_argument("--seconds", type=float, default=5)
-    parser.add_argument("--guests", nargs="+", default=["linux"], choices=["linux"])
+    parser.add_argument("--guests", nargs="+", default=["linux", "base-kernel"], choices=["linux", "base-kernel"])
     parser.add_argument("--modes", nargs="+", default=["echo", "http"])
     options = parser.parse_args()
     options.kernel = Path("/lib/modules") / options.kernel_release / "vmlinuz"
