@@ -58,6 +58,11 @@ impl Cidr {
             .unwrap_or(0)
     }
 
+    /// Whether `address` is on this network.
+    pub fn contains(&self, address: Address) -> bool {
+        (u32::from_be_bytes(address.0) ^ u32::from_be_bytes(self.address.0)) & self.mask() == 0
+    }
+
     /// The network's broadcast address.
     pub fn broadcast(&self) -> Address {
         Address((u32::from_be_bytes(self.address.0) | !self.mask()).to_be_bytes())
@@ -150,6 +155,8 @@ mod tests {
         assert_eq!(Address::parse("10.77.0.256"), None);
         let cidr = Cidr::parse("10.77.0.2/24").unwrap();
         assert_eq!(cidr.broadcast(), Address([10, 77, 0, 255]));
+        assert!(cidr.contains(Address([10, 77, 0, 200])));
+        assert!(!cidr.contains(Address([10, 77, 1, 2])));
         assert_eq!(
             Cidr::parse("10.77.0.2/0").unwrap().broadcast(),
             Address::BROADCAST

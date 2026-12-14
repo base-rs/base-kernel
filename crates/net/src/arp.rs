@@ -37,6 +37,17 @@ impl Packet {
         })
     }
 
+    /// A request, from the interface with `mac` and `address`, for the link address of `target`.
+    pub fn request(mac: MacAddress, address: Address, target: Address) -> Self {
+        Self {
+            operation: REQUEST,
+            sender_mac: mac,
+            sender_address: address,
+            target_mac: MacAddress([0; 6]),
+            target_address: target,
+        }
+    }
+
     pub fn is_request(&self) -> bool {
         self.operation == REQUEST
     }

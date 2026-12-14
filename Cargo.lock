@@ -203,8 +203,10 @@ checksum = "029955f4d9aaab2cddb9d338ff89e1e28526dbefea61837c1326dccaa36e57fb"
 name = "base-kernel"
 version = "0.1.0"
 dependencies = [
+ "base-kernel-net",
  "base-kernel-system",
  "base-scheduler",
+ "base-scheduler-conformance",
  "base-scheduler-iouring",
  "base-scheduler-native",
  "libc",
@@ -265,6 +267,17 @@ version = "0.6.8"
 source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#275192c68ad73713698537a6c5f7433b424c21fc"
 dependencies = [
  "event-listener",
+]
+
+[[package]]
+name = "base-scheduler-conformance"
+version = "0.6.8"
+source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#275192c68ad73713698537a6c5f7433b424c21fc"
+dependencies = [
+ "base-scheduler",
+ "futures-channel",
+ "futures-lite",
+ "libc",
 ]
 
 [[package]]
@@ -418,7 +431,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -896,7 +909,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1117,7 +1130,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

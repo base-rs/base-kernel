@@ -8,7 +8,7 @@ The workspace is released as three crates at one shared version, once base-sched
 - `base-kernel-system` (`crates/system`): the `no_std` kernel, compiled into the application.
 - `base-kernel-net` (`crates/net`): the network protocols, independent of the kernel and tested on the host.
 
-`base_kernel::scheduler(options)` returns `NativeScheduler<KernelSelector>`, with one Native worker per CPU, each driving one `KernelDriver`. It has no sockets until the network milestones of [the architecture](context/architecture.md). A proof of concept on the [Hermit](https://github.com/hermit-os/kernel) kernel preceded it; [its findings](context/hermit.md) motivated the architecture.
+`base_kernel::scheduler(options)` returns `NativeScheduler<KernelSelector>`, with one Native worker per CPU, each driving one `KernelDriver`. It supports UDP over IPv4, through the scheduler's packet handles, over loopback and a virtio-net device; TCP comes next, following the milestones of [the architecture](context/architecture.md). A proof of concept on the [Hermit](https://github.com/hermit-os/kernel) kernel preceded it; [its findings](context/hermit.md) motivated the architecture.
 
 It depends on the [`portable-native` branch of `base-scheduler`](https://github.com/base-rs/base-scheduler/tree/portable-native), which builds Native without the readiness selector, until that is released.
 
@@ -28,7 +28,7 @@ BASE_KERNEL_CPUS=4 cargo boot --release --example smoke
 BASE_KERNEL_PARAMETERS="env=GREETING=hello" cargo boot --release -p base-kernel-system --example hello -- first second
 ```
 
-`BASE_KERNEL_CPUS` (default 1) and `BASE_KERNEL_MEMORY` (default `512M`) size the virtual machine, and `BASE_KERNEL_TAP` attaches a virtio-net device on a tap device, with vhost-net. The kernel command line holds kernel parameters, then `--`, then the program's arguments, split at whitespace without quoting. `env=KEY=VALUE` sets an environment variable, and `ip=ADDRESS/PREFIX` the network address. `run.sh` exits with the program's status; a CPU exception, including a thread overflowing its stack, reports 70, an abort or panic 71, and a QEMU failure 125. The target aborts on panic, so a panic in any thread ends the program.
+`BASE_KERNEL_CPUS` (default 1) and `BASE_KERNEL_MEMORY` (default `512M`) size the virtual machine, and `BASE_KERNEL_TAP` attaches a virtio-net device on a tap device, with vhost-net. The kernel command line holds kernel parameters, then `--`, then the program's arguments, split at whitespace without quoting. `env=KEY=VALUE` sets an environment variable, `ip=ADDRESS/PREFIX` the network address, and `gateway=ADDRESS` the router for destinations off the network. `run.sh` exits with the program's status; a CPU exception, including a thread overflowing its stack, reports 70, an abort or panic 71, and a QEMU failure 125. The target aborts on panic, so a panic in any thread ends the program.
 
 `./test.sh [--release]` runs the protocol tests on the host (`cargo test -p base-kernel-net`), then boots each example and checks its status:
 
@@ -36,13 +36,15 @@ BASE_KERNEL_PARAMETERS="env=GREETING=hello" cargo boot --release -p base-kernel-
 - `threads` (`-p base-kernel-system`), on 1 to 8 CPUs: placement on every CPU, contended mutexes, channels, condition variables and their timeouts, concurrent sleeps, barriers, thread-locals, 2,000 sequential and 3,200 concurrent thread creations, and a large requested stack.
 - `overflow` (`-p base-kernel-system`): a thread overflowing its stack faults on its guard page.
 - `smoke`: Native's tasks, timers and shutdown, with tasks running on every CPU.
-- `network`, on 1 and 4 CPUs, when the `bktap0` tap device exists (see [Benchmark](#benchmark) to create it): the image answers ARP and 700 pings, small and full-size, and ignores fragmented ones, which it cannot reassemble.
+- The `base-scheduler-conformance` datagram suites, on 2 and 4 CPUs, through `./conformance.sh [--release] [FILTER]`, which boots each case on its own, since the target aborts on panic.
+- `network`, on 1 and 4 CPUs, when the `bktap0` tap device exists (see [Benchmark](#benchmark) to create it): the image answers ARP and 700 pings, small and full-size, and ignores fragmented ones, which it cannot reassemble, and echoes 1,000 UDP datagrams of up to 1,472 bytes intact (`bench/udp_echo.py`).
 
-To answer pings by hand:
+To answer pings and echo UDP by hand:
 
 ```bash
 BASE_KERNEL_TAP=bktap0 BASE_KERNEL_PARAMETERS="ip=10.77.0.2/24" cargo boot --release --example network -- 60
 ping 10.77.0.2
+python3 -I bench/udp_echo.py 10.77.0.2
 ```
 
 ## Benchmark

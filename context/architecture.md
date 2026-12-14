@@ -2,7 +2,7 @@
 
 ## Status
 
-Milestones 1 and 2 are implemented; the rest is a proposal. The kernel replaces the Hermit kernel used by the proof of concept ([its record](hermit.md); the code was removed after commit `89185e5`), keeping what the proof of concept established: Native's executor and timers run unchanged over a selector supplied by this crate, and the `base-scheduler-conformance` suites and the Linux comparison in `bench/` measure the result. Requirements will move into `design/*.md` as each part is implemented.
+Milestones 1 to 4 are implemented; the rest is a proposal. The kernel replaces the Hermit kernel used by the proof of concept ([its record](hermit.md); the code was removed after commit `89185e5`), keeping what the proof of concept established: Native's executor and timers run unchanged over a selector supplied by this crate, and the `base-scheduler-conformance` suites and the Linux comparison in `bench/` measure the result. Requirements will move into `design/*.md` as each part is implemented.
 
 ## Why
 
@@ -175,7 +175,7 @@ Each milestone ends with something that runs in QEMU and a measurement or test t
 1. **Boot.** PVH entry, long mode, identity map, serial, heap, `runtime_entry`, TLS, exit: a standard-library "hello" runs. *Done*: `crates/system`, `cargo boot -p base-kernel-system --example hello`; a 107 KiB image runs from QEMU start to exit in about 110 ms, including a 20 ms sleep, and `sys_clock_gettime` inlines away entirely in release builds.
 2. **Threads and time.** SMP start-up, run queues, futexes, stacks, TSC clock and deadlines: Native's smoke example runs on all CPUs. *Done*: `KernelSelector` in `src/selector/`; `./test.sh` passes up to 8 CPUs, and soak runs pass at 16, 24 and 32.
 3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping. *Done*: `drivers/`, `interrupt.rs` and `shard.rs` in `crates/system`, and `crates/net` (Ethernet, ARP, IPv4, ICMP echo, with 100% coverage on the host); the `network` example answers pings in 35–40 µs at 2 ms intervals, and in 90 µs from a halted CPU, in line with a Linux 7.3.8 guest under the same QEMU configuration (38 µs and 112 µs).
-4. **UDP and IP.** Ethernet, ARP, IPv4, ICMP, UDP, the selector's packet handles: the datagram conformance suites pass.
+4. **UDP and IP.** Ethernet, ARP, IPv4, ICMP, UDP, the selector's packet handles: the datagram conformance suites pass. *Done*: the stack in `base-kernel-net` (UDP sockets, a neighbor table with ARP retries, routing through an optional gateway, and loopback, with 100% coverage on the host), `network.rs` in `base-kernel-system`, and the selector's sockets and packet handles; all 9 datagram conformance cases pass, including the peek and `dont_route` cases Hermit could not, and UDP echo over virtio-net returns datagrams of up to 1,472 bytes in 17 µs median. As a step towards shards, the stack and device share one lock, which any worker takes to use a socket; milestone 6 replaces it.
 5. **TCP, one shard.** Our TCP with copying buffers on a single queue: the stream conformance suites pass, and the echo and HTTP benchmarks run against Linux.
 6. **Shards.** Multiqueue, one shard per CPU, flow ownership and mailboxes: throughput scales with connections in the 32-connection benchmarks.
 7. **Zero-copy.** Receive leases, owned transmission, checksum and segmentation offload: measured against milestone 6 and Linux.

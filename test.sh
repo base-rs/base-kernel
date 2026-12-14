@@ -21,7 +21,7 @@ expect() {
 	fi
 }
 
-# network_check CPUS: boot the `network` example on the tap device, ping it, and check that every echo request is answered and fragments are ignored.
+# network_check CPUS: boot the `network` example on the tap device, ping it, and echo UDP datagrams through it: every echo request and datagram must be answered intact, and fragments ignored.
 network_check() {
 	local cpus="$1" log
 	log=$(mktemp)
@@ -35,6 +35,7 @@ network_check() {
 	local problems=()
 	ping -q -c 500 -i 0.002 -W 1 "$ADDRESS" | grep -q " 0% packet loss" || problems+=("small pings lost")
 	ping -q -c 200 -i 0.002 -W 1 -s 1472 "$ADDRESS" | grep -q " 0% packet loss" || problems+=("full-size pings lost")
+	python3 -I bench/udp_echo.py "$ADDRESS" 1000 >/dev/null || problems+=("UDP datagrams lost or corrupted")
 	# `ping` fails when nothing answers, so check its summary rather than its status.
 	local fragmented
 	fragmented=$(ping -q -c 2 -W 1 -s 3000 "$ADDRESS" || true)
@@ -73,6 +74,16 @@ expect 70 2 base-kernel-system overflow
 for cpus in 1 4 8; do
 	expect 0 "$cpus" base-kernel smoke
 done
+# The conformance suites, one boot per case.
+for cpus in 2 4; do
+	if BASE_KERNEL_CPUS="$cpus" ./conformance.sh ${PROFILE:-} >/dev/null 2>&1; then
+		echo "ok   conformance on $cpus CPUs"
+	else
+		echo "FAIL conformance on $cpus CPUs (BASE_KERNEL_CPUS=$cpus ./conformance.sh ${PROFILE:-})"
+		failures=$((failures + 1))
+	fi
+done
+
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"

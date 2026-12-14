@@ -1,0 +1,358 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! Packet readers and writers over the kernel's UDP sockets.
+//!
+//! A receive registers its task's waker with the socket while the socket's queue is empty, and copies from the queued datagram once one arrives, consuming it unless peeking; an owned read waits for a datagram before it takes a buffer from its pool, so an idle reader holds none. A send completes at once: the stack queues the frame on the device, or delivers to a socket on this host.
+
+use super::KernelSelector;
+use super::socket::{KernelSocket, io_error, ipv4};
+use base_kernel_net::{Datagram, SocketId};
+use base_kernel_system::network;
+use base_scheduler::{
+    BufferPool, Cancellation, HeapBufferPool, IoBuf, IoBufSequence, IoBufSequenceMut,
+    OperationResult, OwnedSocketRecvMessage, SocketAddress, SocketPacketReader,
+    SocketPacketReading, SocketPacketWriter, SocketPacketWriting, SocketRecvFlags,
+    SocketRecvResult, SocketSendFlags,
+};
+use std::future::{Future, poll_fn};
+use std::io::{self, IoSlice, IoSliceMut};
+use std::pin::pin;
+use std::task::Poll;
+
+fn closed_error() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the handle is closed")
+}
+
+/// Copy `source` into consecutive ranges, returning the bytes copied.
+fn scatter<'a>(source: &[u8], ranges: impl Iterator<Item = &'a mut [u8]>) -> usize {
+    let mut copied = 0;
+    for range in ranges {
+        let count = range.len().min(source.len() - copied);
+        range[..count].copy_from_slice(&source[copied..copied + count]);
+        copied += count;
+    }
+    copied
+}
+
+/// The result of receiving `datagram` into `bytes` of `capacity`.
+fn result(datagram: &Datagram, bytes: usize, capacity: usize) -> SocketRecvResult {
+    SocketRecvResult {
+        bytes,
+        address: Some(SocketAddress::V4(datagram.source)),
+        truncated: datagram.payload.len() > capacity,
+        ..SocketRecvResult::default()
+    }
+}
+
+/// A packet reader bound to the kernel selector.
+pub struct KernelPacketReader<'scheduler> {
+    selector: &'scheduler KernelSelector,
+    id: SocketId,
+    pool: Option<HeapBufferPool>,
+    closed: bool,
+}
+
+impl KernelPacketReader<'_> {
+    /// Wait for the socket's next datagram, then return what `take` makes of it, consuming the datagram if `take` says to.
+    async fn receive<T>(
+        &mut self,
+        cancellation: &Cancellation,
+        mut take: impl FnMut(&Datagram) -> (T, bool),
+    ) -> OperationResult<T> {
+        cancellation.check()?;
+        if self.closed {
+            return Err(closed_error().into());
+        }
+        self.selector.check_open()?;
+        let id = self.id;
+        let watched = !cancellation.is_never();
+        let mut cancelled = pin!(cancellation.cancelled());
+        poll_fn(|context| {
+            {
+                let mut network = network::lock();
+                let stack = network.stack();
+                match stack.poll_receive(id, context.waker()) {
+                    Ok(Some(datagram)) => {
+                        let (value, consume) = take(datagram);
+                        if consume {
+                            let _ = stack.take_received(id);
+                        }
+                        return Poll::Ready(Ok(value));
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Poll::Ready(Err(io_error(error).into())),
+                }
+            }
+            if watched
+                && cancelled.as_mut().poll(context).is_ready()
+                && let Err(error) = cancellation.check()
+            {
+                return Poll::Ready(Err(error.into()));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+impl SocketPacketReader for KernelPacketReader<'_> {
+    type Message = OwnedSocketRecvMessage<<HeapBufferPool as BufferPool>::Buffer>;
+
+    async fn read(
+        &mut self,
+        cancellation: &Cancellation,
+    ) -> OperationResult<Option<Self::Message>> {
+        cancellation.check()?;
+        if self.closed {
+            return Ok(None);
+        }
+        let pool = match &self.pool {
+            Some(pool) => pool.clone(),
+            None => {
+                let pool = self.selector.default_pool()?;
+                self.pool = Some(pool.clone());
+                pool
+            }
+        };
+        loop {
+            // Wait for a datagram first, so that a waiting reader holds no buffer from the shared pool.
+            self.receive(cancellation, |_| ((), false)).await?;
+            let mut buffer = match pool.try_acquire() {
+                Some(buffer) => buffer,
+                None => pool.acquire(cancellation).await?,
+            };
+            let taken = network::lock()
+                .stack()
+                .take_received(self.id)
+                .map_err(io_error)?;
+            // Another reader of the socket may have taken the datagram meanwhile.
+            let Some(datagram) = taken else { continue };
+            let capacity = buffer.as_mut().len();
+            let bytes = datagram.payload.len().min(capacity);
+            buffer.as_mut()[..bytes].copy_from_slice(&datagram.payload[..bytes]);
+            buffer.truncate(bytes);
+            return Ok(Some(OwnedSocketRecvMessage::new(
+                result(&datagram, bytes, capacity),
+                buffer,
+            )));
+        }
+    }
+
+    async fn read_into(
+        &mut self,
+        buffer: &mut [u8],
+        cancellation: &Cancellation,
+    ) -> OperationResult<SocketRecvResult> {
+        let capacity = buffer.len();
+        self.receive(cancellation, |datagram| {
+            let bytes = scatter(&datagram.payload, std::iter::once(&mut *buffer));
+            (result(datagram, bytes, capacity), true)
+        })
+        .await
+    }
+
+    async fn read_vectored(
+        &mut self,
+        buffers: &mut [IoSliceMut<'_>],
+        cancellation: &Cancellation,
+    ) -> OperationResult<SocketRecvResult> {
+        self.read_vectored_with_flags(buffers, SocketRecvFlags::default(), cancellation)
+            .await
+    }
+
+    async fn read_vectored_with_flags(
+        &mut self,
+        buffers: &mut [IoSliceMut<'_>],
+        flags: SocketRecvFlags,
+        cancellation: &Cancellation,
+    ) -> OperationResult<SocketRecvResult> {
+        let capacity = buffers.iter().map(|buffer| buffer.len()).sum();
+        self.receive(cancellation, |datagram| {
+            let bytes = scatter(
+                &datagram.payload,
+                buffers.iter_mut().map(|buffer| &mut **buffer),
+            );
+            (result(datagram, bytes, capacity), !flags.peek)
+        })
+        .await
+    }
+
+    async fn read_owned_vectored<Buffers: IoBufSequenceMut>(
+        &mut self,
+        mut buffers: Buffers,
+        flags: SocketRecvFlags,
+        cancellation: &Cancellation,
+    ) -> (OperationResult<SocketRecvResult>, Buffers) {
+        let count = buffers.buffer_count();
+        let capacity = (0..count).map(|index| buffers.buffer(index).len()).sum();
+        let received = self
+            .receive(cancellation, |datagram| {
+                // One range at a time: the sequence lends each range through its own mutable borrow.
+                let mut bytes = 0;
+                for index in 0..count {
+                    let range = buffers.buffer_mut(index);
+                    let copied = range.len().min(datagram.payload.len() - bytes);
+                    range[..copied].copy_from_slice(&datagram.payload[bytes..bytes + copied]);
+                    bytes += copied;
+                }
+                (result(datagram, bytes, capacity), !flags.peek)
+            })
+            .await;
+        (received, buffers)
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+/// A packet writer bound to the kernel selector.
+pub struct KernelPacketWriter<'scheduler> {
+    selector: &'scheduler KernelSelector,
+    id: SocketId,
+    closed: bool,
+}
+
+impl KernelPacketWriter<'_> {
+    /// Send `pieces` as one datagram to `address`.
+    fn transmit(
+        &mut self,
+        pieces: &[&[u8]],
+        address: Option<SocketAddress>,
+        flags: SocketSendFlags,
+        cancellation: &Cancellation,
+    ) -> OperationResult<usize> {
+        cancellation.check()?;
+        if self.closed {
+            return Err(closed_error().into());
+        }
+        self.selector.check_open()?;
+        let address = address.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a destination address is required: base-kernel's UDP sockets are never connected",
+            )
+        })?;
+        let destination = ipv4(address)?;
+        let mut wakers = Vec::new();
+        let sent =
+            network::lock().send_udp(self.id, destination, pieces, flags.dont_route, &mut wakers);
+        network::wake(&mut wakers);
+        Ok(sent.map_err(io_error)?)
+    }
+}
+
+impl SocketPacketWriter for KernelPacketWriter<'_> {
+    async fn write(
+        &mut self,
+        buffer: &[u8],
+        address: Option<SocketAddress>,
+        cancellation: &Cancellation,
+    ) -> OperationResult<usize> {
+        self.transmit(&[buffer], address, SocketSendFlags::default(), cancellation)
+    }
+
+    async fn write_vectored(
+        &mut self,
+        buffers: &[IoSlice<'_>],
+        address: Option<SocketAddress>,
+        cancellation: &Cancellation,
+    ) -> OperationResult<usize> {
+        self.write_vectored_with_flags(buffers, address, SocketSendFlags::default(), cancellation)
+            .await
+    }
+
+    async fn write_owned<B: IoBuf>(
+        &mut self,
+        buffer: B,
+        address: Option<SocketAddress>,
+        cancellation: &Cancellation,
+    ) -> (OperationResult<usize>, B) {
+        let result = self.transmit(
+            &[buffer.as_ref()],
+            address,
+            SocketSendFlags::default(),
+            cancellation,
+        );
+        (result, buffer)
+    }
+
+    async fn write_vectored_with_flags(
+        &mut self,
+        buffers: &[IoSlice<'_>],
+        address: Option<SocketAddress>,
+        flags: SocketSendFlags,
+        cancellation: &Cancellation,
+    ) -> OperationResult<usize> {
+        let pieces: Vec<&[u8]> = buffers.iter().map(|buffer| &**buffer).collect();
+        self.transmit(&pieces, address, flags, cancellation)
+    }
+
+    async fn write_owned_vectored<Buffers: IoBufSequence>(
+        &mut self,
+        buffers: Buffers,
+        address: Option<SocketAddress>,
+        flags: SocketSendFlags,
+        cancellation: &Cancellation,
+    ) -> (OperationResult<usize>, Buffers) {
+        let result = {
+            let pieces: Vec<&[u8]> = (0..buffers.buffer_count())
+                .map(|index| buffers.buffer(index))
+                .collect();
+            self.transmit(&pieces, address, flags, cancellation)
+        };
+        (result, buffers)
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl SocketPacketReading for KernelSelector {
+    fn socket_packet_reader<'scheduler>(
+        &'scheduler self,
+        socket: &KernelSocket,
+    ) -> io::Result<KernelPacketReader<'scheduler>> {
+        self.check_open()?;
+        Ok(KernelPacketReader {
+            selector: self,
+            id: socket.id,
+            pool: None,
+            closed: false,
+        })
+    }
+
+    fn socket_packet_reader_with_pool<'scheduler>(
+        &'scheduler self,
+        socket: &KernelSocket,
+        pool: HeapBufferPool,
+    ) -> io::Result<KernelPacketReader<'scheduler>> {
+        self.check_open()?;
+        Ok(KernelPacketReader {
+            selector: self,
+            id: socket.id,
+            pool: Some(pool),
+            closed: false,
+        })
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl SocketPacketWriting for KernelSelector {
+    fn socket_packet_writer<'scheduler>(
+        &'scheduler self,
+        socket: &KernelSocket,
+    ) -> io::Result<KernelPacketWriter<'scheduler>> {
+        self.check_open()?;
+        Ok(KernelPacketWriter {
+            selector: self,
+            id: socket.id,
+            closed: false,
+        })
+    }
+}

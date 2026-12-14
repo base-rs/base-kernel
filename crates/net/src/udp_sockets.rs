@@ -1,0 +1,416 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! The UDP socket table: bindings, receive queues, and the wakers of readers waiting on them.
+//!
+//! Wakers are returned to the caller rather than woken here, so that the caller can wake them after releasing whatever lock guards the table.
+
+use crate::error::Error;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+use core::net::{Ipv4Addr, SocketAddrV4};
+use core::ops::RangeInclusive;
+use core::task::Waker;
+
+/// Ports for binding to port zero, as IANA suggests for dynamic ports.
+pub const EPHEMERAL_PORTS: RangeInclusive<u16> = 49152..=65535;
+/// Payload bytes a socket queues before dropping arrivals.
+pub const QUEUE_LIMIT: usize = 256 * 1024;
+
+/// A socket in the table; stale after the socket closes, even if its slot is reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SocketId {
+    index: u32,
+    generation: u32,
+}
+
+/// A received datagram and its sender.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Datagram {
+    pub source: SocketAddrV4,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct Socket {
+    local: Option<SocketAddrV4>,
+    queue: VecDeque<Datagram>,
+    queued: usize,
+    waiters: Vec<Waker>,
+}
+
+#[derive(Debug)]
+struct Slot {
+    generation: u32,
+    socket: Option<Socket>,
+}
+
+#[derive(Debug, Default)]
+pub struct UdpSockets {
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    /// The slots of the sockets bound to each port.
+    by_port: BTreeMap<u16, Vec<u32>>,
+    next_ephemeral: u16,
+}
+
+/// Whether a binding of `a` would conflict with one of `b`, on the same port.
+fn overlaps(a: Ipv4Addr, b: Ipv4Addr) -> bool {
+    a == b || a.is_unspecified() || b.is_unspecified()
+}
+
+impl UdpSockets {
+    pub fn open(&mut self) -> SocketId {
+        let index = match self.free.pop() {
+            Some(index) => index,
+            None => {
+                self.slots.push(Slot {
+                    generation: 0,
+                    socket: None,
+                });
+                (self.slots.len() - 1) as u32
+            }
+        };
+        let slot = &mut self.slots[index as usize];
+        slot.socket = Some(Socket::default());
+        SocketId {
+            index,
+            generation: slot.generation,
+        }
+    }
+
+    fn socket(&self, id: SocketId) -> Result<&Socket, Error> {
+        self.slots
+            .get(id.index as usize)
+            .filter(|slot| slot.generation == id.generation)
+            .and_then(|slot| slot.socket.as_ref())
+            .ok_or(Error::InvalidSocket)
+    }
+
+    fn socket_mut(&mut self, id: SocketId) -> Result<&mut Socket, Error> {
+        self.slots
+            .get_mut(id.index as usize)
+            .filter(|slot| slot.generation == id.generation)
+            .and_then(|slot| slot.socket.as_mut())
+            .ok_or(Error::InvalidSocket)
+    }
+
+    /// Close the socket, returning the wakers of its waiting readers, which then find it closed.
+    pub fn close(&mut self, id: SocketId) -> Result<Vec<Waker>, Error> {
+        let socket = self.socket_mut(id).map(core::mem::take)?;
+        let slot = &mut self.slots[id.index as usize];
+        slot.socket = None;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free.push(id.index);
+        if let Some(local) = socket.local
+            && let Some(indices) = self.by_port.get_mut(&local.port())
+        {
+            indices.retain(|&index| index != id.index);
+            if indices.is_empty() {
+                self.by_port.remove(&local.port());
+            }
+        }
+        Ok(socket.waiters)
+    }
+
+    pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddrV4>, Error> {
+        Ok(self.socket(id)?.local)
+    }
+
+    fn port_is_free(&self, address: Ipv4Addr, port: u16) -> bool {
+        self.by_port.get(&port).is_none_or(|indices| {
+            indices.iter().all(|&index| {
+                let bound = self.slots[index as usize]
+                    .socket
+                    .as_ref()
+                    .and_then(|socket| socket.local);
+                bound.is_none_or(|bound| !overlaps(address, *bound.ip()))
+            })
+        })
+    }
+
+    /// Bind the socket to `address`, choosing an ephemeral port for port zero. The caller checks that the address is this host's.
+    pub fn bind(&mut self, id: SocketId, address: SocketAddrV4) -> Result<SocketAddrV4, Error> {
+        if self.socket(id)?.local.is_some() {
+            return Err(Error::AddressInUse);
+        }
+        let port = if address.port() == 0 {
+            self.ephemeral_port(*address.ip())?
+        } else if self.port_is_free(*address.ip(), address.port()) {
+            address.port()
+        } else {
+            return Err(Error::AddressInUse);
+        };
+        let local = SocketAddrV4::new(*address.ip(), port);
+        self.slots[id.index as usize]
+            .socket
+            .as_mut()
+            .expect("the socket was found open above")
+            .local = Some(local);
+        self.by_port.entry(port).or_default().push(id.index);
+        Ok(local)
+    }
+
+    fn ephemeral_port(&mut self, address: Ipv4Addr) -> Result<u16, Error> {
+        let count = usize::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
+        for _ in 0..count {
+            let port = EPHEMERAL_PORTS.start() + self.next_ephemeral % count as u16;
+            self.next_ephemeral = (self.next_ephemeral + 1) % count as u16;
+            if self.port_is_free(address, port) {
+                return Ok(port);
+            }
+        }
+        Err(Error::PortsExhausted)
+    }
+
+    /// Queue `datagram` on the socket bound to `destination`, preferring an exact address over a wildcard. Returns the wakers of its readers, or `None` if no socket receives it, or its queue is full.
+    pub fn deliver(&mut self, destination: SocketAddrV4, datagram: Datagram) -> Option<Vec<Waker>> {
+        let indices = self.by_port.get(&destination.port())?;
+        let bound = |index: &&u32| {
+            self.slots[**index as usize]
+                .socket
+                .as_ref()
+                .and_then(|socket| socket.local)
+        };
+        let index = *indices
+            .iter()
+            .find(|index| bound(index).is_some_and(|local| local.ip() == destination.ip()))
+            .or_else(|| {
+                indices
+                    .iter()
+                    .find(|index| bound(index).is_some_and(|local| local.ip().is_unspecified()))
+            })?;
+        let socket = self.slots[index as usize]
+            .socket
+            .as_mut()
+            .expect("`by_port` lists only open sockets");
+        if socket.queued + datagram.payload.len() > QUEUE_LIMIT {
+            return None;
+        }
+        socket.queued += datagram.payload.len();
+        socket.queue.push_back(datagram);
+        Some(core::mem::take(&mut socket.waiters))
+    }
+
+    /// The next queued datagram, or, when there is none, `None` after registering `waker` to be woken when one arrives or the socket closes.
+    pub fn poll_receive(
+        &mut self,
+        id: SocketId,
+        waker: &Waker,
+    ) -> Result<Option<&Datagram>, Error> {
+        let socket = self.socket_mut(id)?;
+        if socket.queue.is_empty() {
+            if !socket.waiters.iter().any(|waiter| waiter.will_wake(waker)) {
+                socket.waiters.push(waker.clone());
+            }
+            return Ok(None);
+        }
+        Ok(socket.queue.front())
+    }
+
+    /// Remove the next queued datagram.
+    pub fn take_received(&mut self, id: SocketId) -> Result<Option<Datagram>, Error> {
+        let socket = self.socket_mut(id)?;
+        let datagram = socket.queue.pop_front();
+        if let Some(datagram) = &datagram {
+            socket.queued -= datagram.payload.len();
+        }
+        Ok(datagram)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use alloc::vec;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counter(AtomicUsize);
+
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn waker() -> (Arc<Counter>, Waker) {
+        let counter = Arc::new(Counter(AtomicUsize::new(0)));
+        (counter.clone(), Waker::from(counter))
+    }
+
+    fn address(octets: [u8; 4], port: u16) -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::from(octets), port)
+    }
+
+    fn datagram(payload: &[u8]) -> Datagram {
+        Datagram {
+            source: address([10, 0, 0, 1], 9),
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn binds_ports_without_conflicts() {
+        let mut sockets = UdpSockets::default();
+        let (a, b, c) = (sockets.open(), sockets.open(), sockets.open());
+        assert_eq!(
+            sockets.bind(a, address([127, 0, 0, 1], 53)),
+            Ok(address([127, 0, 0, 1], 53))
+        );
+        assert_eq!(
+            sockets.bind(b, address([0, 0, 0, 0], 53)),
+            Err(Error::AddressInUse),
+            "the wildcard overlaps"
+        );
+        assert_eq!(
+            sockets.bind(b, address([10, 0, 0, 2], 53)),
+            Ok(address([10, 0, 0, 2], 53)),
+            "another address"
+        );
+        assert_eq!(
+            sockets.bind(b, address([10, 0, 0, 2], 54)),
+            Err(Error::AddressInUse),
+            "already bound"
+        );
+        let ephemeral = sockets.bind(c, address([0, 0, 0, 0], 0)).unwrap();
+        assert!(EPHEMERAL_PORTS.contains(&ephemeral.port()));
+        assert_eq!(sockets.local_address(c), Ok(Some(ephemeral)));
+        sockets.close(a).unwrap();
+        let d = sockets.open();
+        assert_eq!(
+            sockets.bind(d, address([127, 0, 0, 1], 53)),
+            Ok(address([127, 0, 0, 1], 53)),
+            "freed by close"
+        );
+    }
+
+    #[test]
+    fn stale_ids_are_rejected() {
+        let mut sockets = UdpSockets::default();
+        let first = sockets.open();
+        sockets.close(first).unwrap();
+        let second = sockets.open();
+        assert_ne!(first, second, "the reused slot has a new generation");
+        assert_eq!(sockets.local_address(first), Err(Error::InvalidSocket));
+        assert_eq!(sockets.close(first).err(), Some(Error::InvalidSocket));
+        assert_eq!(sockets.take_received(first), Err(Error::InvalidSocket));
+        let (_, waker) = waker();
+        assert_eq!(
+            sockets.poll_receive(first, &waker),
+            Err(Error::InvalidSocket)
+        );
+        assert_eq!(
+            sockets.bind(first, address([0, 0, 0, 0], 1)),
+            Err(Error::InvalidSocket)
+        );
+    }
+
+    #[test]
+    fn runs_out_of_ephemeral_ports() {
+        let mut sockets = UdpSockets::default();
+        for _ in EPHEMERAL_PORTS {
+            let id = sockets.open();
+            sockets.bind(id, address([0, 0, 0, 0], 0)).unwrap();
+        }
+        let id = sockets.open();
+        assert_eq!(
+            sockets.bind(id, address([0, 0, 0, 0], 0)),
+            Err(Error::PortsExhausted)
+        );
+    }
+
+    #[test]
+    fn delivers_to_the_most_specific_binding_and_wakes_readers() {
+        let mut sockets = UdpSockets::default();
+        let exact = sockets.open();
+        sockets.bind(exact, address([10, 0, 0, 2], 7)).unwrap();
+        let wildcard = sockets.open();
+        // A wildcard on a different port coexists, and catches what no exact binding takes.
+        sockets.bind(wildcard, address([0, 0, 0, 0], 8)).unwrap();
+        let (counter, waker) = waker();
+        assert_eq!(sockets.poll_receive(exact, &waker), Ok(None));
+        assert_eq!(
+            sockets.poll_receive(exact, &waker),
+            Ok(None),
+            "registered once"
+        );
+        let wakers = sockets
+            .deliver(address([10, 0, 0, 2], 7), datagram(b"one"))
+            .unwrap();
+        assert_eq!(wakers.len(), 1);
+        wakers.into_iter().for_each(Waker::wake);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sockets
+                .poll_receive(exact, &waker)
+                .unwrap()
+                .unwrap()
+                .payload,
+            b"one"
+        );
+        assert_eq!(
+            sockets.take_received(exact).unwrap().unwrap().payload,
+            b"one"
+        );
+        assert_eq!(sockets.take_received(exact), Ok(None));
+        assert!(
+            sockets
+                .deliver(address([10, 0, 0, 3], 8), datagram(b"two"))
+                .is_some(),
+            "to the wildcard"
+        );
+        assert!(
+            sockets
+                .deliver(address([10, 0, 0, 3], 7), datagram(b"three"))
+                .is_none(),
+            "no binding for that address"
+        );
+        assert!(
+            sockets
+                .deliver(address([10, 0, 0, 2], 9), datagram(b"four"))
+                .is_none(),
+            "no binding for that port"
+        );
+    }
+
+    #[test]
+    fn closing_wakes_readers_and_unbinds() {
+        let mut sockets = UdpSockets::default();
+        let id = sockets.open();
+        sockets.bind(id, address([0, 0, 0, 0], 7)).unwrap();
+        let (_, waker) = waker();
+        sockets.poll_receive(id, &waker).unwrap();
+        assert_eq!(sockets.close(id).unwrap().len(), 1);
+        assert!(
+            sockets
+                .deliver(address([10, 0, 0, 2], 7), datagram(b"late"))
+                .is_none()
+        );
+        let unbound = sockets.open();
+        assert!(sockets.close(unbound).unwrap().is_empty());
+    }
+
+    #[test]
+    fn drops_arrivals_beyond_the_queue_limit() {
+        let mut sockets = UdpSockets::default();
+        let id = sockets.open();
+        sockets.bind(id, address([0, 0, 0, 0], 7)).unwrap();
+        let destination = address([10, 0, 0, 2], 7);
+        let large = Datagram {
+            source: address([10, 0, 0, 1], 9),
+            payload: vec![0; QUEUE_LIMIT],
+        };
+        assert!(sockets.deliver(destination, large).is_some());
+        assert!(
+            sockets.deliver(destination, datagram(b"x")).is_none(),
+            "full"
+        );
+        sockets.take_received(id).unwrap();
+        assert!(
+            sockets.deliver(destination, datagram(b"x")).is_some(),
+            "room again"
+        );
+    }
+}

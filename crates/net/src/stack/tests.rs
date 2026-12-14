@@ -1,0 +1,755 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+use super::*;
+use crate::ipv4::Cidr;
+use crate::neighbors::{ATTEMPTS, RETRY_INTERVAL};
+use crate::udp_sockets::EPHEMERAL_PORTS;
+use alloc::sync::Arc;
+use alloc::task::Wake;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+const OURS: MacAddress = MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
+const PEER: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 1]);
+const ROUTER: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 0xFE]);
+const OUR_ADDRESS: Address = Address([10, 77, 0, 2]);
+const PEER_ADDRESS: Address = Address([10, 77, 0, 1]);
+const GATEWAY: Address = Address([10, 77, 0, 254]);
+
+/// Frames sent, or refused when `full`.
+#[derive(Default)]
+struct Frames {
+    sent: Vec<Vec<u8>>,
+    full: bool,
+}
+
+impl FrameSink for Frames {
+    fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
+        if self.full {
+            return false;
+        }
+        let mut frame = vec![0; FRAME_LIMIT];
+        if let Some(length) = write(&mut frame) {
+            frame.truncate(length);
+            self.sent.push(frame);
+        }
+        true
+    }
+}
+
+struct Counter(AtomicUsize);
+
+impl Wake for Counter {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn waker() -> (Arc<Counter>, Waker) {
+    let counter = Arc::new(Counter(AtomicUsize::new(0)));
+    (counter.clone(), Waker::from(counter))
+}
+
+fn interface(gateway: Option<Address>) -> Interface {
+    Interface {
+        mac: OURS,
+        address: Cidr {
+            address: OUR_ADDRESS,
+            prefix: 24,
+        },
+        gateway,
+    }
+}
+
+fn routed_stack() -> Stack {
+    Stack::new(Some(interface(Some(GATEWAY))))
+}
+
+fn socket_address(address: Address, port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(ip(address), port)
+}
+
+fn loopback(port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+}
+
+/// A bound socket, and its address.
+fn bound(stack: &mut Stack, address: SocketAddrV4) -> (SocketId, SocketAddrV4) {
+    let id = stack.open_udp();
+    let local = stack.bind_udp(id, address).unwrap();
+    (id, local)
+}
+
+fn arp_frame(
+    operation_request: bool,
+    sender: (MacAddress, Address),
+    target: Address,
+    destination: MacAddress,
+) -> Vec<u8> {
+    let mut frame = vec![0; ethernet::HEADER_LENGTH + arp::LENGTH];
+    ethernet::Header {
+        destination,
+        source: sender.0,
+        kind: ethernet::TYPE_ARP,
+    }
+    .write(&mut frame);
+    let request = arp::Packet::request(sender.0, sender.1, target);
+    let packet = if operation_request {
+        request
+    } else {
+        request.reply(sender.0, sender.1)
+    };
+    let packet = if operation_request {
+        packet
+    } else {
+        arp::Packet {
+            target_address: target,
+            ..packet
+        }
+    };
+    packet.write(&mut frame[ethernet::HEADER_LENGTH..]);
+    frame
+}
+
+/// A UDP frame from the peer to `destination`.
+fn udp_frame(destination: SocketAddrV4, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0; ethernet::HEADER_LENGTH + PAYLOAD_OFFSET + payload.len()];
+    ethernet::Header {
+        destination: OURS,
+        source: PEER,
+        kind: ethernet::TYPE_IPV4,
+    }
+    .write(&mut frame);
+    write_udp_packet(
+        &mut frame[ethernet::HEADER_LENGTH..],
+        socket_address(PEER_ADDRESS, 9),
+        destination,
+        &[payload],
+    );
+    frame
+}
+
+fn echo_request(destination: Address) -> Vec<u8> {
+    let mut frame = vec![0; 34 + 12];
+    ethernet::Header {
+        destination: OURS,
+        source: PEER,
+        kind: ethernet::TYPE_IPV4,
+    }
+    .write(&mut frame);
+    let message = &mut frame[34..];
+    message[0] = icmp::ECHO_REQUEST;
+    message[8..].copy_from_slice(b"ping");
+    let sum = crate::checksum::checksum(message);
+    message[2..4].copy_from_slice(&sum.to_be_bytes());
+    ipv4::Header::write(
+        &mut frame[14..],
+        ipv4::PROTOCOL_ICMP,
+        PEER_ADDRESS,
+        destination,
+        12,
+    );
+    frame
+}
+
+/// The destination MAC address, Ethernet type, and IPv4 header of a sent frame.
+fn sent_ipv4(frame: &[u8]) -> (MacAddress, ipv4::Header) {
+    let header = ethernet::Header::parse(frame).unwrap();
+    assert_eq!((header.source, header.kind), (OURS, ethernet::TYPE_IPV4));
+    (
+        header.destination,
+        ipv4::Header::parse(&frame[ethernet::HEADER_LENGTH..]).unwrap(),
+    )
+}
+
+fn sent_arp(frame: &[u8]) -> arp::Packet {
+    let header = ethernet::Header::parse(frame).unwrap();
+    assert_eq!((header.source, header.kind), (OURS, ethernet::TYPE_ARP));
+    arp::Packet::parse(&frame[ethernet::HEADER_LENGTH..]).unwrap()
+}
+
+#[test]
+fn answers_arp_for_its_address_and_learns_the_requester() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let mut wakers = Vec::new();
+    stack.receive(
+        &arp_frame(
+            true,
+            (PEER, PEER_ADDRESS),
+            OUR_ADDRESS,
+            MacAddress::BROADCAST,
+        ),
+        &mut frames,
+        &mut wakers,
+    );
+    let reply = sent_arp(&frames.sent[0]);
+    assert_eq!(
+        ethernet::Header::parse(&frames.sent[0])
+            .unwrap()
+            .destination,
+        PEER
+    );
+    assert!(!reply.is_request());
+    assert_eq!(
+        (reply.sender_mac, reply.sender_address),
+        (OURS, OUR_ADDRESS)
+    );
+    assert_eq!(
+        (reply.target_mac, reply.target_address),
+        (PEER, PEER_ADDRESS)
+    );
+    assert_eq!(stack.neighbors.lookup(PEER_ADDRESS), Some(PEER));
+    assert_eq!(stack.interface(), Some(&interface(Some(GATEWAY))));
+}
+
+#[test]
+fn ignores_what_is_not_for_it() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let mut wakers = Vec::new();
+    let other = Address([10, 77, 0, 3]);
+    stack.receive(
+        &arp_frame(true, (PEER, PEER_ADDRESS), other, MacAddress::BROADCAST),
+        &mut frames,
+        &mut wakers,
+    );
+    assert_eq!(
+        stack.neighbors.lookup(PEER_ADDRESS),
+        None,
+        "not learned from requests for others"
+    );
+    stack.receive(
+        &arp_frame(
+            true,
+            (PEER, PEER_ADDRESS),
+            OUR_ADDRESS,
+            MacAddress([2, 0, 0, 0, 0, 9]),
+        ),
+        &mut frames,
+        &mut wakers,
+    );
+    stack.receive(
+        &arp_frame(true, (PEER, PEER_ADDRESS), OUR_ADDRESS, OURS)[..30],
+        &mut frames,
+        &mut wakers,
+    );
+    stack.receive(&[0; 10], &mut frames, &mut wakers);
+    let mut ipv6 = echo_request(OUR_ADDRESS);
+    ipv6[12..14].copy_from_slice(&[0x86, 0xDD]);
+    stack.receive(&ipv6, &mut frames, &mut wakers);
+    stack.receive(&echo_request(other), &mut frames, &mut wakers);
+    stack.receive(&echo_request(OUR_ADDRESS)[..20], &mut frames, &mut wakers);
+    stack.receive(&echo_request(Address::BROADCAST), &mut frames, &mut wakers);
+    let mut tcp = echo_request(OUR_ADDRESS);
+    tcp[14 + 9] = ipv4::PROTOCOL_TCP;
+    tcp[14 + 10..14 + 12].copy_from_slice(&[0, 0]);
+    let sum = crate::checksum::checksum(&tcp[14..34]);
+    tcp[14 + 10..14 + 12].copy_from_slice(&sum.to_be_bytes());
+    stack.receive(&tcp, &mut frames, &mut wakers);
+    let mut corrupt_udp = udp_frame(socket_address(OUR_ADDRESS, 7), b"x");
+    *corrupt_udp.last_mut().unwrap() ^= 1;
+    stack.receive(&corrupt_udp, &mut frames, &mut wakers);
+    assert!(frames.sent.is_empty());
+    assert!(wakers.is_empty());
+    // Without an interface, nothing arrives.
+    let mut loopback_only = Stack::new(None);
+    loopback_only.receive(&echo_request(OUR_ADDRESS), &mut frames, &mut wakers);
+    loopback_only.poll(RETRY_INTERVAL, &mut frames);
+    assert!(frames.sent.is_empty());
+}
+
+#[test]
+fn answers_ping() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    stack.receive(&echo_request(OUR_ADDRESS), &mut frames, &mut Vec::new());
+    let (destination, header) = sent_ipv4(&frames.sent[0]);
+    assert_eq!(destination, PEER);
+    assert_eq!(
+        (header.source, header.destination, header.protocol),
+        (OUR_ADDRESS, PEER_ADDRESS, ipv4::PROTOCOL_ICMP)
+    );
+    let message = &frames.sent[0][34..];
+    assert_eq!(message[0], icmp::ECHO_REPLY);
+    assert_eq!(&message[8..], b"ping");
+    // A corrupt request is not answered.
+    let mut corrupt = echo_request(OUR_ADDRESS);
+    corrupt[40] ^= 1;
+    stack.receive(&corrupt, &mut frames, &mut Vec::new());
+    assert_eq!(frames.sent.len(), 1);
+}
+
+#[test]
+fn delivers_over_loopback() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (sender, sender_address) = bound(&mut stack, loopback(0));
+    let (receiver, receiver_address) = bound(&mut stack, loopback(0));
+    let (counter, waker) = waker();
+    assert_eq!(stack.poll_receive(receiver, &waker), Ok(None));
+    let mut wakers = Vec::new();
+    let sent = stack.send_udp(
+        sender,
+        receiver_address,
+        &[b"he", b"llo"],
+        false,
+        0,
+        &mut frames,
+        &mut wakers,
+    );
+    assert_eq!(sent, Ok(5));
+    assert!(frames.sent.is_empty(), "loopback needs no device");
+    wakers.into_iter().for_each(Waker::wake);
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    let datagram = stack.poll_receive(receiver, &waker).unwrap().unwrap();
+    assert_eq!(datagram.source, sender_address);
+    assert_eq!(datagram.payload, b"hello");
+    assert_eq!(
+        stack.take_received(receiver).unwrap().unwrap().payload,
+        b"hello"
+    );
+    assert_eq!(stack.take_received(receiver), Ok(None));
+    assert_eq!(stack.local_address(sender), Ok(Some(sender_address)));
+}
+
+#[test]
+fn chooses_source_addresses_for_wildcard_bindings() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let (sender, sender_address) = bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    let (receiver, receiver_address) =
+        bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    for destination in [
+        loopback(receiver_address.port()),
+        socket_address(OUR_ADDRESS, receiver_address.port()),
+    ] {
+        stack
+            .send_udp(
+                sender,
+                destination,
+                &[b"x"],
+                false,
+                0,
+                &mut frames,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let datagram = stack.take_received(receiver).unwrap().unwrap();
+        assert_eq!(
+            datagram.source,
+            SocketAddrV4::new(*destination.ip(), sender_address.port()),
+            "to {destination}"
+        );
+    }
+    assert!(frames.sent.is_empty());
+}
+
+#[test]
+fn binds_unbound_senders_and_counts_undelivered_datagrams() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let sender = stack.open_udp();
+    stack
+        .send_udp(
+            sender,
+            loopback(7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    let local = stack.local_address(sender).unwrap().unwrap();
+    assert!(local.ip().is_unspecified() && EPHEMERAL_PORTS.contains(&local.port()));
+    assert_eq!(stack.dropped, 1, "nothing listens on port 7");
+}
+
+#[test]
+fn rejects_unreachable_and_oversized_datagrams() {
+    let mut frames = Frames::default();
+    let mut loopback_only = Stack::new(None);
+    let sender = loopback_only.open_udp();
+    let large = vec![0; DATAGRAM_LIMIT + 1];
+    assert_eq!(
+        loopback_only.send_udp(
+            sender,
+            loopback(7),
+            &[&large],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::MessageTooLong)
+    );
+    assert_eq!(
+        loopback_only.send_udp(
+            sender,
+            socket_address(PEER_ADDRESS, 7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::Unreachable),
+        "no interface"
+    );
+    let unbound = loopback_only.open_udp();
+    assert_eq!(
+        loopback_only.bind_udp(unbound, socket_address(OUR_ADDRESS, 7)),
+        Err(Error::AddressNotAvailable)
+    );
+
+    let mut stack = Stack::new(Some(interface(None)));
+    let (local, _) = bound(&mut stack, loopback(0));
+    assert_eq!(
+        stack.send_udp(
+            local,
+            socket_address(PEER_ADDRESS, 7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::Unreachable),
+        "from a loopback address"
+    );
+    let sender = stack.open_udp();
+    let off_link = socket_address(Address([192, 0, 2, 1]), 7);
+    assert_eq!(
+        stack.send_udp(
+            sender,
+            off_link,
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::Unreachable),
+        "no gateway"
+    );
+    let mtu = vec![0; MTU - PAYLOAD_OFFSET + 1];
+    assert_eq!(
+        stack.send_udp(
+            sender,
+            socket_address(PEER_ADDRESS, 7),
+            &[&mtu],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::MessageTooLong)
+    );
+    let unrouted = stack.open_udp();
+    assert_eq!(
+        stack.send_udp(
+            unrouted,
+            off_link,
+            &[b"x"],
+            true,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::Unreachable)
+    );
+
+    let mut routed = routed_stack();
+    let sender = routed.open_udp();
+    assert_eq!(
+        routed.send_udp(
+            sender,
+            off_link,
+            &[b"x"],
+            true,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::Unreachable),
+        "dont_route ignores the gateway"
+    );
+    routed.close_udp(sender).unwrap();
+    assert_eq!(
+        routed.send_udp(
+            sender,
+            loopback(7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::InvalidSocket)
+    );
+    assert!(frames.sent.is_empty());
+}
+
+#[test]
+fn resolves_neighbors_before_sending() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let (sender, _) = bound(&mut stack, socket_address(OUR_ADDRESS, 4000));
+    let destination = socket_address(PEER_ADDRESS, 7);
+    for payload in [&b"first"[..], b"second"] {
+        assert_eq!(
+            stack.send_udp(
+                sender,
+                destination,
+                &[payload],
+                false,
+                0,
+                &mut frames,
+                &mut Vec::new()
+            ),
+            Ok(payload.len())
+        );
+    }
+    assert_eq!(frames.sent.len(), 1, "one request for both packets");
+    let request = sent_arp(&frames.sent[0]);
+    assert!(request.is_request());
+    assert_eq!(
+        (request.sender_address, request.target_address),
+        (OUR_ADDRESS, PEER_ADDRESS)
+    );
+    assert_eq!(stack.next_deadline(), Some(RETRY_INTERVAL));
+    // The reply releases the held packets, addressed to the peer.
+    stack.receive(
+        &arp_frame(false, (PEER, PEER_ADDRESS), OUR_ADDRESS, OURS),
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert_eq!(frames.sent.len(), 3);
+    for (frame, payload) in frames.sent[1..].iter().zip([&b"first"[..], b"second"]) {
+        let (mac, header) = sent_ipv4(frame);
+        assert_eq!(
+            (mac, header.source, header.destination),
+            (PEER, OUR_ADDRESS, PEER_ADDRESS)
+        );
+        let (udp, data) =
+            udp::Header::parse(header.source, header.destination, &frame[34..]).unwrap();
+        assert_eq!(
+            (udp.source_port, udp.destination_port, data),
+            (4000, 7, payload)
+        );
+    }
+    // Now known, the neighbor is sent to directly.
+    stack
+        .send_udp(
+            sender,
+            destination,
+            &[b"third"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(sent_ipv4(&frames.sent[3]).0, PEER);
+    assert_eq!(stack.next_deadline(), None);
+}
+
+#[test]
+fn routes_through_the_gateway_and_broadcasts_directly() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let sender = stack.open_udp();
+    stack
+        .send_udp(
+            sender,
+            socket_address(Address([192, 0, 2, 1]), 7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(sent_arp(&frames.sent[0]).target_address, GATEWAY);
+    // A reply from a neighbor being resolved is learned even though it is not addressed to this host's request.
+    stack.receive(
+        &arp_frame(false, (ROUTER, GATEWAY), OUR_ADDRESS, OURS),
+        &mut frames,
+        &mut Vec::new(),
+    );
+    let (mac, header) = sent_ipv4(&frames.sent[1]);
+    assert_eq!((mac, header.destination), (ROUTER, Address([192, 0, 2, 1])));
+    for broadcast in [Address::BROADCAST, Address([10, 77, 0, 255])] {
+        stack
+            .send_udp(
+                sender,
+                socket_address(broadcast, 7),
+                &[b"x"],
+                false,
+                0,
+                &mut frames,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let (mac, header) = sent_ipv4(frames.sent.last().unwrap());
+        assert_eq!(
+            (mac, header.destination, header.source),
+            (MacAddress::BROADCAST, broadcast, OUR_ADDRESS)
+        );
+    }
+}
+
+#[test]
+fn refreshes_known_neighbors_and_ignores_unknown_ones() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    // A gratuitous reply from a stranger, with nothing being resolved, is not learned.
+    stack.receive(
+        &arp_frame(
+            false,
+            (PEER, PEER_ADDRESS),
+            PEER_ADDRESS,
+            MacAddress::BROADCAST,
+        ),
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert_eq!(stack.neighbors.lookup(PEER_ADDRESS), None);
+    stack.neighbors.learn(PEER_ADDRESS, PEER);
+    let moved = MacAddress([2, 0, 0, 0, 0, 2]);
+    stack.receive(
+        &arp_frame(
+            false,
+            (moved, PEER_ADDRESS),
+            PEER_ADDRESS,
+            MacAddress::BROADCAST,
+        ),
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert_eq!(
+        stack.neighbors.lookup(PEER_ADDRESS),
+        Some(moved),
+        "a known neighbor's new address is learned"
+    );
+    assert!(frames.sent.is_empty());
+}
+
+#[test]
+fn asks_again_on_its_timer() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let sender = stack.open_udp();
+    stack
+        .send_udp(
+            sender,
+            socket_address(PEER_ADDRESS, 7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    stack.poll(RETRY_INTERVAL - 1, &mut frames);
+    assert_eq!(frames.sent.len(), 1);
+    for attempt in 1..ATTEMPTS {
+        stack.poll(u64::from(attempt) * RETRY_INTERVAL, &mut frames);
+    }
+    assert_eq!(frames.sent.len(), ATTEMPTS as usize);
+    assert!(
+        frames
+            .sent
+            .iter()
+            .all(|frame| sent_arp(frame).target_address == PEER_ADDRESS)
+    );
+}
+
+#[test]
+fn receives_datagrams_from_the_device() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let (receiver, _) = bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7));
+    let (_, waker) = waker();
+    stack.poll_receive(receiver, &waker).unwrap();
+    let mut wakers = Vec::new();
+    stack.receive(
+        &udp_frame(socket_address(OUR_ADDRESS, 7), b"to us"),
+        &mut frames,
+        &mut wakers,
+    );
+    stack.receive(
+        &udp_frame(socket_address(Address([10, 77, 0, 255]), 7), b"to all"),
+        &mut frames,
+        &mut wakers,
+    );
+    assert_eq!(wakers.len(), 1, "the reader was waiting for the first");
+    for payload in [&b"to us"[..], b"to all"] {
+        let datagram = stack.take_received(receiver).unwrap().unwrap();
+        assert_eq!(
+            (datagram.source, datagram.payload.as_slice()),
+            (socket_address(PEER_ADDRESS, 9), payload)
+        );
+    }
+    stack.receive(
+        &udp_frame(socket_address(OUR_ADDRESS, 8), b"nobody"),
+        &mut frames,
+        &mut wakers,
+    );
+    assert_eq!(stack.dropped, 1);
+    assert!(frames.sent.is_empty());
+}
+
+#[test]
+fn counts_frames_dropped_for_want_of_a_buffer() {
+    let mut stack = routed_stack();
+    let mut frames = Frames {
+        full: true,
+        ..Frames::default()
+    };
+    stack.neighbors.learn(PEER_ADDRESS, PEER);
+    let sender = stack.open_udp();
+    assert_eq!(
+        stack.send_udp(
+            sender,
+            socket_address(PEER_ADDRESS, 7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Ok(1)
+    );
+    assert_eq!(stack.dropped, 1);
+}
+
+#[test]
+fn closing_wakes_readers() {
+    let mut stack = Stack::new(None);
+    let (id, _) = bound(&mut stack, loopback(0));
+    let (_, waker) = waker();
+    stack.poll_receive(id, &waker).unwrap();
+    assert_eq!(stack.close_udp(id).unwrap().len(), 1);
+    assert_eq!(stack.poll_receive(id, &waker), Err(Error::InvalidSocket));
+}
+
+#[test]
+fn reports_exhausted_ports_when_binding_a_sender() {
+    let mut stack = Stack::new(None);
+    for _ in EPHEMERAL_PORTS {
+        bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    }
+    let sender = stack.open_udp();
+    let result = stack.send_udp(
+        sender,
+        loopback(7),
+        &[b"x"],
+        false,
+        0,
+        &mut Frames::default(),
+        &mut Vec::new(),
+    );
+    assert_eq!(result, Err(Error::PortsExhausted));
+}

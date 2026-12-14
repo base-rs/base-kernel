@@ -13,8 +13,8 @@ use crate::{console, cpu, exit, memory, thread, time};
 use core::alloc::Layout;
 use core::ffi::{c_char, c_void};
 use hermit_abi::{
-    CLOCK_MONOTONIC, CLOCK_REALTIME, FUTEX_RELATIVE_TIMEOUT, Tid, addrinfo, clockid_t, errno,
-    iovec, sockaddr, socklen_t, timespec,
+    CLOCK_MONOTONIC, CLOCK_REALTIME, FUTEX_RELATIVE_TIMEOUT, S_IFCHR, Tid, addrinfo, clockid_t,
+    errno, iovec, sockaddr, socklen_t, stat, timespec,
 };
 
 // Memory.
@@ -180,6 +180,55 @@ pub extern "C" fn sys_exit(status: i32) -> ! {
 pub extern "C" fn sys_abort() -> ! {
     console::write(b"base-kernel: abort\n");
     exit::exit(exit::ABORT_STATUS)
+}
+
+// Files: there is no filesystem yet. Standard input is empty, and the standard descriptors are character devices.
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sys_open(_name: *const c_char, _flags: i32, _mode: i32) -> i32 {
+    -errno::ENOENT
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sys_stat(_name: *const c_char, _stat: *mut stat) -> i32 {
+    -errno::ENOENT
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sys_fstat(fd: i32, status: *mut stat) -> i32 {
+    match fd {
+        0..=2 => {
+            // SAFETY: The caller provides a writable `stat`; it is plain data, so zero is a valid value.
+            unsafe {
+                core::ptr::write_bytes(status, 0, 1);
+                (*status).st_mode = S_IFCHR | 0o600;
+            }
+            0
+        }
+        _ => -errno::EBADF,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sys_read(fd: i32, _buffer: *mut u8, _length: usize) -> isize {
+    match fd {
+        0 => 0,
+        _ => -(errno::EBADF as isize),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sys_readv(fd: i32, _vectors: *const iovec, _count: usize) -> isize {
+    // SAFETY: Nothing is read.
+    unsafe { sys_read(fd, core::ptr::null_mut(), 0) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sys_lseek(fd: i32, _offset: isize, _whence: i32) -> isize {
+    match fd {
+        0..=2 => -(errno::ESPIPE as isize),
+        _ => -(errno::EBADF as isize),
+    }
 }
 
 // Time and entropy.

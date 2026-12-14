@@ -1,0 +1,159 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! The network: one IPv4 stack (`base_kernel_net::Stack`), with the virtio-net device if the image has one.
+//!
+//! Milestone 4 keeps the stack and the device behind one lock, which any thread takes to use its sockets; one owner, the selector's first worker, polls the device for received frames and timers, and is woken by its interrupt. Milestone 6 replaces the lock with a shard per CPU and messages between them (see the architecture). Readers' wakers are collected under the lock and woken after it is released.
+
+use crate::drivers::net::virtio::{Transmitter, VirtioNet};
+use crate::interrupt::{self, Registration};
+use crate::{thread, time};
+use alloc::vec::Vec;
+use base_kernel_net::{FrameSink, Interface, Stack};
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::task::Waker;
+use spin::{Mutex, MutexGuard, Once};
+
+/// The most frames one `poll` handles, so that a flood cannot starve the owner's other work.
+const BATCH: usize = 64;
+
+/// Frames received from the device.
+pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+pub struct Network {
+    stack: Stack,
+    device: Option<VirtioNet>,
+    registration: Option<Registration>,
+}
+
+/// Transmits through the device's queue, or drops frames without a device.
+struct Sink<'a, 'device>(Option<&'a mut Transmitter<'device>>);
+
+impl FrameSink for Sink<'_, '_> {
+    fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
+        self.0
+            .as_mut()
+            .is_some_and(|transmitter| transmitter.send(write))
+    }
+}
+
+static NETWORK: Once<Mutex<Network>> = Once::new();
+
+/// Set up the network, with `device` configured as `interface` if the image has one.
+pub(crate) fn init(device: Option<(VirtioNet, Interface)>) {
+    NETWORK.call_once(|| {
+        let (device, interface) = device.unzip();
+        Mutex::new(Network {
+            stack: Stack::new(interface),
+            device,
+            registration: None,
+        })
+    });
+}
+
+/// Lock the network. Hold it briefly: every socket operation and the device's owner share it.
+pub fn lock() -> MutexGuard<'static, Network> {
+    NETWORK.call_once(|| {
+        Mutex::new(Network {
+            stack: Stack::new(None),
+            device: None,
+            registration: None,
+        })
+    });
+    NETWORK.get().expect("initialized above").lock()
+}
+
+/// Wake readers whose datagrams arrived, after the network's lock is released.
+pub fn wake(wakers: &mut Vec<Waker>) {
+    wakers.drain(..).for_each(Waker::wake);
+}
+
+impl Network {
+    /// The stack, for socket operations that send nothing.
+    pub fn stack(&mut self) -> &mut Stack {
+        &mut self.stack
+    }
+
+    pub fn has_device(&self) -> bool {
+        self.device.is_some()
+    }
+
+    /// Send a UDP datagram (see `Stack::send_udp`), notifying the device of any frame.
+    pub fn send_udp(
+        &mut self,
+        id: base_kernel_net::SocketId,
+        destination: core::net::SocketAddrV4,
+        payload: &[&[u8]],
+        dont_route: bool,
+        wakers: &mut Vec<Waker>,
+    ) -> Result<usize, base_kernel_net::Error> {
+        let now = time::monotonic_nanoseconds();
+        let mut transmitter = self.device.as_mut().map(VirtioNet::transmitter);
+        let result = self.stack.send_udp(
+            id,
+            destination,
+            payload,
+            dont_route,
+            now,
+            &mut Sink(transmitter.as_mut()),
+            wakers,
+        );
+        if let Some(device) = &mut self.device {
+            device.flush();
+        }
+        result
+    }
+
+    /// Become the device's owner: its interrupts wake the running thread, on the running thread's CPU.
+    pub fn enter(&mut self) -> Result<(), &'static str> {
+        let Some(device) = &self.device else {
+            return Ok(());
+        };
+        let registration =
+            interrupt::register(thread::current()).ok_or("no free interrupt vector")?;
+        device.route_interrupts(registration.apic_id, registration.vector)?;
+        self.registration = Some(registration);
+        Ok(())
+    }
+
+    /// For the owner: handle a batch of received frames and the stack's due timers, and reclaim transmitted buffers. Returns whether frames arrived.
+    pub fn poll(&mut self, wakers: &mut Vec<Waker>) -> bool {
+        let Some(device) = &mut self.device else {
+            return false;
+        };
+        let stack = &mut self.stack;
+        device.reclaim();
+        let received = device.receive(BATCH, |frame, transmitter| {
+            stack.receive(frame, &mut Sink(Some(transmitter)), wakers);
+        });
+        let now = time::monotonic_nanoseconds();
+        if stack
+            .next_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            stack.poll(now, &mut Sink(Some(&mut device.transmitter())));
+        }
+        device.flush();
+        RECEIVED.fetch_add(received as u64, Ordering::Relaxed);
+        received > 0
+    }
+
+    /// When the stack's timers next need `poll`.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.stack.next_deadline()
+    }
+
+    /// For the owner, before it parks: ask for an interrupt when frames arrive. Returns `false` if frames arrived already, so that the owner must poll instead.
+    pub fn prepare_wait(&mut self) -> bool {
+        self.device
+            .as_mut()
+            .is_none_or(VirtioNet::enable_receive_interrupts)
+    }
+
+    /// For the owner, after it wakes: stop interrupts while it polls.
+    pub fn finish_wait(&mut self) {
+        if let Some(device) = &mut self.device {
+            device.disable_receive_interrupts();
+        }
+    }
+}
