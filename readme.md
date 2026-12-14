@@ -2,7 +2,7 @@
 
 A unikernel for Base's explicit scheduler capabilities: a Rust program built as a bootable image, running `base-scheduler-native`'s executor and timers over a selector supplied by this crate, on our own kernel.
 
-The workspace publishes three crates, released together at one version:
+The workspace is released as three crates at one shared version, once base-scheduler releases the selector split it depends on (crates.io rejects its current Git dependency):
 
 - `base-kernel`: the selector and `scheduler()`, which applications use.
 - `base-kernel-system` (`crates/system`): the `no_std` kernel, compiled into the application.

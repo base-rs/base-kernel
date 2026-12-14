@@ -58,9 +58,9 @@ ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
 
 # The protocols, on the host.
 if cargo test -q -p base-kernel-net >/dev/null 2>&1; then
-	echo "ok   net: protocol tests on the host"
+	echo "ok   base-kernel-net: protocol tests on the host"
 else
-	echo "FAIL net: protocol tests on the host (cargo test -p base-kernel-net)"
+	echo "FAIL base-kernel-net: protocol tests on the host (cargo test -p base-kernel-net)"
 	failures=$((failures + 1))
 fi
 

@@ -1,4 +1,4 @@
-# Our kernel's images build for `x86_64-unknown-hermit`, whose standard library our kernel implements, as static executables linked at 2 MiB, which PVH booting needs. `cargo boot` builds one and boots it in QEMU (`crates/system/run.sh`); other commands build for the host unless given `--target x86_64-unknown-hermit`, so that host tools and tests, such as `cargo bake` and the `net` crate's tests, run normally.
+# Our kernel's images build for `x86_64-unknown-hermit`, whose standard library our kernel implements, as static executables linked at 2 MiB, which PVH booting needs. `cargo boot` builds one and boots it in QEMU (`crates/system/run.sh`); other commands build for the host unless given `--target x86_64-unknown-hermit`, so that host tools and tests, such as `cargo bake` and the protocol tests of `base-kernel-net`, run normally.
 [alias]
 boot = "run --target x86_64-unknown-hermit"
 
