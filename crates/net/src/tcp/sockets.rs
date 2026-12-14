@@ -173,6 +173,8 @@ pub struct TcpSockets {
     key: [u64; 2],
     /// Connections that had segments to send when the device had no room: they try again when it has.
     blocked: Vec<u32>,
+    /// No later than the earliest of the connections' deadlines: kept as connections set them, and made exact by `poll`, so that asking costs nothing. It may be early, when a deadline is put off or a connection goes, which costs a `poll` with nothing due.
+    earliest: Option<u64>,
     wakers: Vec<Waker>,
     released: Vec<Owner>,
 }
@@ -940,6 +942,13 @@ impl TcpSockets {
             blocked |= !sent;
             sent
         });
+        // Every change to a connection's timers is followed by its transmission.
+        if let Some(deadline) = connection.next_deadline() {
+            self.earliest = Some(
+                self.earliest
+                    .map_or(deadline, |earliest| earliest.min(deadline)),
+            );
+        }
         if blocked && !self.blocked.contains(&index) {
             self.blocked.push(index);
         }
@@ -1037,13 +1046,23 @@ impl TcpSockets {
             connection.poll(now);
             self.transmit(index, now, emit);
         }
+        self.earliest = self
+            .connections()
+            .filter_map(|(_, connection)| connection.next_deadline())
+            .min();
     }
 
-    /// When `poll` next has work.
-    pub fn next_deadline(&self) -> Option<u64> {
+    /// The earliest of the connections' deadlines, found by looking at each.
+    #[cfg(test)]
+    pub(crate) fn exact_deadline(&self) -> Option<u64> {
         self.connections()
             .filter_map(|(_, connection)| connection.next_deadline())
             .min()
+    }
+
+    /// When `poll` next has work: perhaps nothing, if a deadline it knew of has been put off since.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.earliest
     }
 }
 

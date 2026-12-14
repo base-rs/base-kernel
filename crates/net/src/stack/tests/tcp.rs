@@ -118,7 +118,7 @@ fn connects_transfers_and_closes_over_loopback() {
         stack.tcp_read(client, &mut [], false, 0, &mut frames),
         Err(Error::InvalidSocket)
     );
-    assert_eq!(stack.next_deadline(), Some(TIME_WAIT));
+    assert_eq!(stack.tcp.exact_deadline(), Some(TIME_WAIT));
     stack.poll(TIME_WAIT, &mut frames);
     assert_eq!(stack.next_deadline(), None);
     assert!(frames.sent.is_empty(), "loopback sends no frames");
@@ -215,7 +215,11 @@ fn reports_a_failed_connection_to_flushing_writers_and_releases_closed_output() 
         1,
         "closing releases the output"
     );
-    assert_eq!(stack.next_deadline(), None, "both connections are gone");
+    assert_eq!(
+        stack.tcp.exact_deadline(),
+        None,
+        "both connections are gone"
+    );
 }
 
 #[test]
@@ -286,7 +290,7 @@ fn resets_the_connections_nobody_accepted_when_the_listener_closes() {
     network.receive(&tcp_frame(&syn(80), &[]), 0, &mut frames, &mut Vec::new());
     network.tcp_close(listening, 0, &mut frames).unwrap();
     assert_eq!(
-        network.tcp.next_deadline(),
+        network.tcp.exact_deadline(),
         None,
         "the half-open connection is gone"
     );
@@ -324,7 +328,7 @@ fn hands_on_a_connection_reset_before_it_is_accepted() {
     assert_eq!(read(&mut stack, server, 8).unwrap(), b"x");
     assert_eq!(read(&mut stack, server, 8), Err(Error::ConnectionReset));
     stack.tcp_close(server, 0, &mut frames).unwrap();
-    assert_eq!(stack.tcp.next_deadline(), None, "and is gone once closed");
+    assert_eq!(stack.tcp.exact_deadline(), None, "and is gone once closed");
 }
 
 #[test]
@@ -891,7 +895,7 @@ fn forgets_a_half_open_connection_the_peer_resets() {
         &mut frames,
         &mut Vec::new(),
     );
-    assert_eq!(stack.tcp.next_deadline(), None);
+    assert_eq!(stack.tcp.exact_deadline(), None);
     assert_eq!(stack.tcp_accept(listening), Err(Error::WouldBlock));
     // Its place in the backlog is free again.
     stack.tcp_listen(listening, 1).unwrap();
@@ -1288,6 +1292,15 @@ fn fuzz_late_timers(seed: u64, both: bool) -> Option<alloc::string::String> {
         }
         let direction = random.below(directions as u64) as usize;
         let (writer, reader) = ends[direction];
+        if let Some(exact) = stack.tcp.exact_deadline() {
+            assert!(
+                stack
+                    .tcp
+                    .next_deadline()
+                    .is_some_and(|known| known <= exact),
+                "seed {seed}: a deadline was missed"
+            );
+        }
         match random.below(6) {
             0 | 1 if sent[direction] < total => {
                 let length = (1 + random.below(200_000) as usize).min(total - sent[direction]);
