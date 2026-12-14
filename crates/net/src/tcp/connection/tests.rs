@@ -1,0 +1,1191 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+use super::*;
+use alloc::vec;
+
+const CLIENT: SocketAddrV4 = SocketAddrV4::new(core::net::Ipv4Addr::new(10, 77, 0, 1), 40_000);
+const SERVER: SocketAddrV4 = SocketAddrV4::new(core::net::Ipv4Addr::new(10, 77, 0, 2), 80);
+/// Initial sequence numbers near the wrap, so that every test crosses it.
+const CLIENT_ISS: Sequence = Sequence(u32::MAX - 100);
+const SERVER_ISS: Sequence = Sequence(u32::MAX - 5_000);
+const SEGMENT: usize = 1460;
+
+type Segment = (Header, Vec<u8>);
+
+/// The segments a connection emits now.
+fn emitted(connection: &mut Connection, now: u64) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    connection.transmit(now, &mut |header, payload| {
+        segments.push((*header, payload.concat()));
+        true
+    });
+    segments
+}
+
+fn deliver(connection: &mut Connection, segments: &[Segment], now: u64) {
+    for (header, payload) in segments {
+        connection.receive(header, payload, now);
+    }
+}
+
+/// Exchange segments until both sides are quiet, returning how many crossed.
+fn settle(a: &mut Connection, b: &mut Connection, now: u64) -> usize {
+    let mut crossed = 0;
+    loop {
+        let from_a = emitted(a, now);
+        deliver(b, &from_a, now);
+        let from_b = emitted(b, now);
+        deliver(a, &from_b, now);
+        if from_a.is_empty() && from_b.is_empty() {
+            return crossed;
+        }
+        crossed += from_a.len() + from_b.len();
+    }
+}
+
+/// A connected pair, after the three-way handshake at time zero.
+fn pair() -> (Connection, Connection) {
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    let syn = emitted(&mut client, 0);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT);
+    settle(&mut client, &mut server, 0);
+    assert_eq!(
+        (client.state(), server.state()),
+        (State::Established, State::Established)
+    );
+    // The SYN-ACK's window is unscaled: let each side learn the scaled one, as the first segment from the other would teach it.
+    client.ack_pending = true;
+    server.ack_pending = true;
+    settle(&mut client, &mut server, 0);
+    (client, server)
+}
+
+fn read_all(connection: &mut Connection) -> Vec<u8> {
+    let mut buffer = vec![0; BUFFER];
+    match connection.read([&mut buffer[..]], false) {
+        Ok(length) => buffer[..length].to_vec(),
+        Err(Error::WouldBlock) => Vec::new(),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+fn read_some(connection: &mut Connection, length: usize) -> Vec<u8> {
+    let mut buffer = vec![0; length];
+    let length = connection.read([&mut buffer[..]], false).unwrap();
+    buffer.truncate(length);
+    buffer
+}
+
+#[test]
+fn shakes_hands_and_negotiates_options() {
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    assert_eq!(client.connected(), Ok(false));
+    assert!(!client.writable());
+    assert_eq!(client.write([&b"early"[..]]), Err(Error::WouldBlock));
+    let syn = emitted(&mut client, 0);
+    let (header, _) = &syn[0];
+    assert_eq!(header.flags, Flags::SYN);
+    assert_eq!(header.sequence, CLIENT_ISS);
+    assert_eq!(header.options.maximum_segment_size, Some(SEGMENT as u16));
+    assert_eq!(header.options.window_scale, Some(shift_for(BUFFER)));
+    assert_eq!(header.window, u16::MAX, "a SYN's window is not scaled");
+    assert!(
+        emitted(&mut client, 0).is_empty(),
+        "one SYN until the timer expires"
+    );
+    let mut server = Connection::accept(SERVER, CLIENT, header, SERVER_ISS, 9000);
+    assert_eq!(server.connected(), Ok(false));
+    let syn_ack = emitted(&mut server, 0);
+    let (reply, _) = &syn_ack[0];
+    assert_eq!(reply.flags, Flags::SYN | Flags::ACK);
+    assert_eq!(reply.acknowledgment, CLIENT_ISS + 1);
+    assert_eq!(reply.options.maximum_segment_size, Some(9000));
+    deliver(&mut client, &syn_ack, 1_000);
+    assert_eq!(client.connected(), Ok(true));
+    assert_eq!(client.segment_size, SEGMENT, "the smaller of the two");
+    assert_eq!(server.segment_size, SEGMENT);
+    let ack = emitted(&mut client, 1_000);
+    assert_eq!(ack[0].0.flags, Flags::ACK);
+    deliver(&mut server, &ack, 2_000);
+    assert_eq!(server.connected(), Ok(true));
+    assert_eq!(client.smoothed, Some(1_000), "the SYN was timed");
+    assert_eq!(server.smoothed, Some(2_000), "and the SYN-ACK");
+    assert_eq!(
+        (client.send_shift, server.send_shift),
+        (shift_for(BUFFER), shift_for(BUFFER))
+    );
+    assert!(client.writable() && !client.readable());
+}
+
+#[test]
+fn scales_windows_only_if_both_offer_to() {
+    // A peer that offers no scaling: neither side scales, and the default segment size applies.
+    let mut server = Connection::accept(
+        SERVER,
+        CLIENT,
+        &Header {
+            sequence: Sequence(7),
+            flags: Flags::SYN,
+            window: 1000,
+            ..Header::default()
+        },
+        SERVER_ISS,
+        SEGMENT,
+    );
+    let syn_ack = emitted(&mut server, 0);
+    assert_eq!(syn_ack[0].0.options.window_scale, None);
+    assert_eq!((server.send_shift, server.receive_shift), (0, 0));
+    assert_eq!(server.segment_size, DEFAULT_SEGMENT_SIZE);
+    assert_eq!(server.window, 1000);
+    // A SYN-ACK without scaling turns the client's off.
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    emitted(&mut client, 0);
+    client.receive(
+        &Header {
+            sequence: Sequence(7),
+            acknowledgment: CLIENT_ISS + 1,
+            flags: Flags::SYN | Flags::ACK,
+            window: 1000,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!(client.receive_shift, 0);
+    let ack = emitted(&mut client, 0);
+    assert_eq!(ack[0].0.window, u16::MAX, "an unscaled window is capped");
+    // Shifts beyond 14 are taken as 14 (RFC 7323, section 2.3).
+    let mut wide = Connection::accept(
+        SERVER,
+        CLIENT,
+        &Header {
+            flags: Flags::SYN,
+            options: Options {
+                maximum_segment_size: Some(0),
+                window_scale: Some(20),
+            },
+            ..Header::default()
+        },
+        SERVER_ISS,
+        SEGMENT,
+    );
+    assert_eq!(wide.send_shift, 14);
+    assert_eq!(wide.segment_size, 1, "a zero segment size still sends");
+    wide.set_nodelay(true);
+    assert!(wide.nodelay());
+}
+
+#[test]
+fn transfers_data_both_ways_and_acknowledges_it() {
+    let (mut client, mut server) = pair();
+    assert_eq!(client.write([&b"hello, "[..], &b"server"[..]]), Ok(13));
+    assert_eq!(client.write([&b""[..]]), Ok(0));
+    let segments = emitted(&mut client, 10);
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].0.flags, Flags::ACK | Flags::PSH);
+    deliver(&mut server, &segments, 10);
+    assert!(server.readable());
+    // The acknowledgment is delayed, then sent when its timer expires, while nobody reads.
+    assert!(emitted(&mut server, 10).is_empty());
+    assert_eq!(server.next_deadline(), Some(10 + ACK_DELAY));
+    server.poll(10 + ACK_DELAY - 1);
+    assert!(emitted(&mut server, 10 + ACK_DELAY - 1).is_empty());
+    server.poll(10 + ACK_DELAY);
+    let ack = emitted(&mut server, 10 + ACK_DELAY);
+    assert_eq!(ack[0].0.acknowledgment, client.next);
+    deliver(&mut client, &ack, 10 + ACK_DELAY);
+    assert_eq!(client.unacknowledged, client.next);
+    assert_eq!(client.retransmit_deadline, None);
+    let mut peeked = [0; 5];
+    assert_eq!(server.read([&mut peeked[..]], true), Ok(5));
+    assert_eq!(&peeked, b"hello");
+    let (mut first, mut second) = ([0; 4], [0; 32]);
+    assert_eq!(
+        server.read([&mut first[..], &mut second[..]], false),
+        Ok(13)
+    );
+    assert_eq!(
+        (&first[..], &second[..9]),
+        (&b"hell"[..], &b"o, server"[..])
+    );
+    assert_eq!(server.read([&mut first[..]], false), Err(Error::WouldBlock));
+    // A reader that takes everything has its delayed acknowledgment sent at once.
+    client.write([&b"more"[..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, 20), 20);
+    assert!(emitted(&mut server, 20).is_empty());
+    assert_eq!(read_all(&mut server), b"more");
+    let ack = emitted(&mut server, 20);
+    assert_eq!(ack[0].0.acknowledgment, client.next);
+    deliver(&mut client, &ack, 20);
+    // A reply carries the acknowledgment instead.
+    client.write([&b"again"[..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, 25), 25);
+    server.write([&b"reply"[..]]).unwrap();
+    let reply = emitted(&mut server, 30);
+    assert_eq!(reply.len(), 1);
+    assert_eq!(reply[0].0.acknowledgment, client.next);
+    deliver(&mut client, &reply, 30);
+    assert_eq!(read_all(&mut client), b"reply");
+}
+
+#[test]
+fn acknowledges_every_second_full_segment_at_once() {
+    let (mut client, mut server) = pair();
+    client.write([&[7; 2 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 2);
+    deliver(&mut server, &segments[..1], 0);
+    assert!(emitted(&mut server, 0).is_empty(), "one segment waits");
+    deliver(&mut server, &segments[1..], 0);
+    assert_eq!(
+        emitted(&mut server, 0).len(),
+        1,
+        "the second is acknowledged at once"
+    );
+}
+
+#[test]
+fn moves_more_than_both_buffers_hold() {
+    let (mut client, mut server) = pair();
+    let total = 3 * BUFFER + 12_345;
+    let data: Vec<u8> = (0..total).map(|index| (index % 251) as u8).collect();
+    let (mut written, mut received) = (0, Vec::new());
+    let mut now = 0;
+    while received.len() < total {
+        if written < total {
+            match client.write([&data[written..]]) {
+                Ok(count) => written += count,
+                Err(Error::WouldBlock) => assert!(!client.writable()),
+                Err(error) => panic!("{error}"),
+            }
+        }
+        now += 1_000;
+        settle(&mut client, &mut server, now);
+        // Read in odd amounts, so that the buffers wrap at odd places.
+        received.extend(read_some(&mut server, 70_001));
+        // The opened window is advertised as the reader makes room; the delayed acknowledgments go out with their timers.
+        server.poll(now + ACK_DELAY);
+        client.poll(now + ACK_DELAY);
+    }
+    assert!(received == data);
+    assert!(client.send_buffer.is_empty());
+}
+
+#[test]
+fn probes_a_closed_window_until_it_opens() {
+    let (mut client, mut server) = pair();
+    // Fill the server's receive buffer without reading it.
+    let data = vec![1; BUFFER + 10_000];
+    let mut written = client.write([&data[..]]).unwrap();
+    let mut now = 0;
+    for _ in 0..50 {
+        // Time passes as delayed acknowledgments go out.
+        now += ACK_DELAY;
+        client.poll(now);
+        server.poll(now);
+        settle(&mut client, &mut server, now);
+        written += client.write([&data[written..]]).unwrap_or(0);
+    }
+    // The scaled window cannot describe the last few bytes of room, which stay empty.
+    assert!(server.receive_window() < 1 << server.receive_shift);
+    assert_eq!(client.window, 0);
+    assert!(
+        client.high - client.unacknowledged <= 1,
+        "at most a probe in flight"
+    );
+    let probe_at = client.next_deadline().expect("the persist timer");
+    // The probe is refused while the window stays closed, but its acknowledgment keeps the connection alive.
+    client.poll(probe_at);
+    let probe = emitted(&mut client, probe_at);
+    assert_eq!(probe.len(), 1);
+    assert_eq!(probe[0].1.len(), 1);
+    deliver(&mut server, &probe, probe_at);
+    let refusal = emitted(&mut server, probe_at);
+    assert_eq!(refusal[0].0.window, 0);
+    deliver(&mut client, &refusal, probe_at);
+    assert_eq!(client.retransmissions, 0);
+    // The reader makes room, and the window update lets the data flow again.
+    let opened = read_some(&mut server, 100_000);
+    assert_eq!(opened.len(), 100_000);
+    let update = emitted(&mut server, probe_at + 1);
+    assert!(update[0].0.window > 0);
+    deliver(&mut client, &update, probe_at + 1);
+    settle(&mut client, &mut server, probe_at + 2);
+    for step in 3..50 {
+        let now = probe_at + step * ACK_DELAY;
+        client.poll(now);
+        server.poll(now);
+        settle(&mut client, &mut server, now);
+    }
+    assert_eq!(read_all(&mut server).len(), BUFFER - 100_000 + 10_000);
+}
+
+#[test]
+fn takes_acknowledgments_while_its_own_window_is_closed() {
+    let (mut client, mut server) = pair();
+    // Fill the server's receive buffer exactly, which a scaled window cannot quite do.
+    let room = server.receive_window();
+    server.receive_buffer.extend(core::iter::repeat_n(0, room));
+    assert_eq!(server.receive_window(), 0);
+    // The server sends data; the client's acknowledgment of it arrives with data the server cannot take.
+    server.write([&b"reply"[..]]).unwrap();
+    let reply = emitted(&mut server, 50);
+    deliver(&mut client, &reply, 50);
+    // A peer that ignores the closed window: its data cannot be taken, but its acknowledgment can.
+    let carrying = Header {
+        sequence: server.receive_next,
+        acknowledgment: client.receive_next,
+        flags: Flags::ACK,
+        window: 100,
+        ..Header::default()
+    };
+    server.receive(&carrying, b"x", 50);
+    assert_eq!(
+        server.unacknowledged, server.high,
+        "the reply is acknowledged"
+    );
+    assert_eq!(server.receive_buffer.len(), BUFFER, "and the data refused");
+}
+
+#[test]
+fn delays_short_segments_while_data_is_in_flight_unless_told_not_to() {
+    let (mut client, _) = pair();
+    client.write([&b"a"[..]]).unwrap();
+    assert_eq!(emitted(&mut client, 0).len(), 1);
+    client.write([&b"b"[..]]).unwrap();
+    assert!(emitted(&mut client, 0).is_empty(), "Nagle holds the second");
+    client.set_nodelay(true);
+    let sent = emitted(&mut client, 0);
+    assert_eq!(sent[0].1, b"b");
+}
+
+#[test]
+fn reassembles_segments_that_arrive_out_of_order() {
+    let (mut client, mut server) = pair();
+    client
+        .write([
+            &[1; SEGMENT][..],
+            &[2; SEGMENT][..],
+            &[3; SEGMENT][..],
+            &[4; 10][..],
+        ])
+        .unwrap();
+    client.shutdown_write();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 4);
+    assert!(segments[3].0.flags.contains(Flags::FIN));
+    // The last two, then the first, then a duplicate of the last, then the second.
+    deliver(&mut server, &segments[2..], 0);
+    assert_eq!(server.out_of_order.len(), 2);
+    assert!(!server.fin_received, "the FIN waits for the data before it");
+    let duplicates = emitted(&mut server, 0);
+    assert_eq!(duplicates.len(), 1);
+    deliver(&mut server, &segments[..1], 0);
+    deliver(&mut server, &segments[3..], 0);
+    deliver(&mut server, &segments[1..2], 0);
+    assert!(server.out_of_order.is_empty());
+    assert!(server.fin_received);
+    assert_eq!(server.state(), State::CloseWait);
+    let data = read_all(&mut server);
+    assert_eq!(data.len(), 3 * SEGMENT + 10);
+    assert!(data[SEGMENT..2 * SEGMENT].iter().all(|&byte| byte == 2));
+    assert_eq!(
+        server.read([&mut [0; 1][..]], false),
+        Ok(0),
+        "the end of the data"
+    );
+    // Overlapping segments: a held one that the in-order data has partly covered.
+    let (mut client, mut server) = pair();
+    client.write([&[5; 30][..]]).unwrap();
+    client.set_nodelay(true);
+    let whole = emitted(&mut client, 0);
+    let (header, payload) = &whole[0];
+    let tail = Header {
+        sequence: header.sequence + 10,
+        ..*header
+    };
+    server.receive(&tail, &payload[10..], 0);
+    let middle = Header {
+        sequence: header.sequence + 5,
+        ..*header
+    };
+    server.receive(&middle, &payload[5..15], 0);
+    server.receive(header, &payload[..20], 0);
+    assert_eq!(read_all(&mut server).len(), 30);
+}
+
+#[test]
+fn holds_a_bounded_number_of_segments_out_of_order() {
+    let (_, mut server) = pair();
+    let start = server.receive_next;
+    for index in 0..OUT_OF_ORDER_LIMIT as u32 + 5 {
+        let header = Header {
+            sequence: start + 10 + index * 10,
+            acknowledgment: server.next,
+            flags: Flags::ACK,
+            window: 100,
+            ..Header::default()
+        };
+        server.receive(&header, &[0; 5], 0);
+    }
+    assert_eq!(server.out_of_order.len(), OUT_OF_ORDER_LIMIT);
+}
+
+#[test]
+fn retransmits_on_three_duplicate_acknowledgments_and_recovers() {
+    let (mut client, mut server) = pair();
+    client.write([&vec![9; 8 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 8);
+    // The first is lost; the others each draw a duplicate acknowledgment.
+    let mut duplicates = Vec::new();
+    for segment in &segments[1..] {
+        deliver(&mut server, core::slice::from_ref(segment), 0);
+        duplicates.extend(emitted(&mut server, 0));
+    }
+    assert_eq!(duplicates.len(), 7);
+    deliver(&mut client, &duplicates[..3], 0);
+    assert!(client.recovery.is_some());
+    let retransmitted = emitted(&mut client, 0);
+    assert_eq!(retransmitted[0].0.sequence, segments[0].0.sequence);
+    let window_in_recovery = client.congestion_window;
+    deliver(&mut client, &duplicates[3..], 0);
+    assert_eq!(
+        client.congestion_window,
+        window_in_recovery + 4 * SEGMENT,
+        "each further duplicate inflates the window"
+    );
+    deliver(&mut server, &retransmitted[..1], 0);
+    settle(&mut client, &mut server, 0);
+    assert_eq!(client.recovery, None, "a full acknowledgment ends recovery");
+    assert_eq!(client.congestion_window, client.threshold);
+    assert_eq!(read_all(&mut server).len(), 8 * SEGMENT);
+}
+
+#[test]
+fn retransmits_the_next_hole_on_a_partial_acknowledgment() {
+    let (mut client, mut server) = pair();
+    client.write([&vec![9; 8 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    // The first and third are lost.
+    let mut duplicates = Vec::new();
+    for segment in [&segments[1], &segments[3], &segments[4], &segments[5]] {
+        deliver(&mut server, core::slice::from_ref(segment), 0);
+        duplicates.extend(emitted(&mut server, 0));
+    }
+    deliver(&mut client, &duplicates[..3], 0);
+    let first = emitted(&mut client, 0);
+    deliver(&mut server, &first[..1], 0);
+    let partial = emitted(&mut server, 0);
+    assert_eq!(partial[0].0.acknowledgment, segments[2].0.sequence);
+    deliver(&mut client, &partial, 0);
+    assert!(client.recovery.is_some(), "still recovering");
+    let next_hole = emitted(&mut client, 0);
+    assert_eq!(next_hole[0].0.sequence, segments[2].0.sequence);
+    deliver(&mut server, &next_hole[..1], 0);
+    deliver(&mut server, &segments[6..], 0);
+    settle(&mut client, &mut server, 0);
+    assert_eq!(client.recovery, None);
+    assert_eq!(read_all(&mut server).len(), 8 * SEGMENT);
+}
+
+#[test]
+fn retransmits_when_the_timer_expires_and_backs_off() {
+    let (mut client, mut server) = pair();
+    client.write([&vec![3; 3 * SEGMENT][..]]).unwrap();
+    let lost = emitted(&mut client, 0);
+    assert_eq!(lost.len(), 3);
+    let deadline = client.next_deadline().unwrap();
+    let timeout = client.timeout;
+    client.poll(deadline - 1);
+    assert!(emitted(&mut client, deadline - 1).is_empty());
+    client.poll(deadline);
+    assert_eq!(client.congestion_window, SEGMENT, "one segment's window");
+    let again = emitted(&mut client, deadline);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].0.sequence, lost[0].0.sequence);
+    assert_eq!(client.timeout, 2 * timeout);
+    deliver(&mut server, &again, deadline);
+    // An acknowledgment of data sent before going back moves the next sequence number forward.
+    deliver(&mut server, &lost[1..], deadline);
+    settle(&mut client, &mut server, deadline);
+    assert_eq!(client.next, client.high);
+    assert_eq!(read_all(&mut server).len(), 3 * SEGMENT);
+}
+
+#[test]
+fn gives_up_after_too_many_retransmissions() {
+    let (mut client, _) = pair();
+    client.write([&b"lost"[..]]).unwrap();
+    emitted(&mut client, 0);
+    let mut now;
+    for _ in 0..RETRANSMISSIONS {
+        now = client.next_deadline().unwrap();
+        client.poll(now);
+        assert_eq!(emitted(&mut client, now).len(), 1);
+    }
+    assert_eq!(client.timeout, MAXIMUM_TIMEOUT, "backed off to the most");
+    now = client.next_deadline().unwrap();
+    client.poll(now);
+    assert_eq!(client.error(), Some(Error::TimedOut));
+    assert_eq!(client.connected(), Err(Error::TimedOut));
+    let reset = emitted(&mut client, now);
+    assert_eq!(reset[0].0.flags, Flags::RST);
+    assert!(client.is_finished());
+    assert_eq!(client.read([&mut [0; 4][..]], false), Err(Error::TimedOut));
+    assert_eq!(client.write([&b"x"[..]]), Err(Error::TimedOut));
+    assert!(client.readable() && client.writable());
+}
+
+#[test]
+fn retries_the_handshake_then_gives_up() {
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    emitted(&mut client, 0);
+    let mut now;
+    for attempt in 1..SYN_ATTEMPTS {
+        now = client.next_deadline().unwrap();
+        client.poll(now);
+        let syn = emitted(&mut client, now);
+        assert_eq!(syn[0].0.flags, Flags::SYN, "attempt {attempt}");
+    }
+    now = client.next_deadline().unwrap();
+    client.poll(now);
+    assert_eq!(client.connected(), Err(Error::TimedOut));
+    assert!(emitted(&mut client, now).is_empty());
+    // A server whose SYN-ACK goes unanswered gives up too.
+    let mut server = Connection::accept(
+        SERVER,
+        CLIENT,
+        &Header {
+            flags: Flags::SYN,
+            ..Header::default()
+        },
+        SERVER_ISS,
+        SEGMENT,
+    );
+    emitted(&mut server, 0);
+    for _ in 1..SYN_ATTEMPTS {
+        let now = server.next_deadline().unwrap();
+        server.poll(now);
+        assert_eq!(
+            emitted(&mut server, now)[0].0.flags,
+            Flags::SYN | Flags::ACK
+        );
+    }
+    let now = server.next_deadline().unwrap();
+    server.poll(now);
+    assert_eq!(server.state(), State::Closed);
+}
+
+#[test]
+fn sends_the_syn_ack_again_when_the_syn_repeats() {
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    let syn = emitted(&mut client, 0);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT);
+    emitted(&mut server, 0);
+    deliver(&mut server, &syn, 5);
+    let again = emitted(&mut server, 5);
+    assert_eq!(again[0].0.flags, Flags::SYN | Flags::ACK);
+    deliver(&mut client, &again, 5);
+    settle(&mut client, &mut server, 5);
+    assert_eq!(server.state(), State::Established);
+    assert_eq!(
+        server.smoothed, None,
+        "a retransmitted SYN-ACK is not timed"
+    );
+}
+
+#[test]
+fn opens_simultaneously() {
+    let mut a = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    let mut b = Connection::connect(SERVER, CLIENT, SERVER_ISS, SEGMENT);
+    let syn_a = emitted(&mut a, 0);
+    let syn_b = emitted(&mut b, 0);
+    deliver(&mut a, &syn_b, 0);
+    deliver(&mut b, &syn_a, 0);
+    assert_eq!(
+        (a.state(), b.state()),
+        (State::SynReceived, State::SynReceived)
+    );
+    // Each SYN-ACK is out of sequence for the other side, which answers it with an acknowledgment (RFC 9293, figure 8); one side's SYN-ACK crossed before the other had sent its own, so that side finishes when it sends its SYN-ACK again.
+    settle(&mut a, &mut b, 0);
+    assert_eq!(b.state(), State::Established);
+    let now = a.next_deadline().unwrap();
+    a.poll(now);
+    settle(&mut a, &mut b, now);
+    assert_eq!(
+        (a.state(), b.state()),
+        (State::Established, State::Established)
+    );
+}
+
+#[test]
+fn reports_a_refused_connection() {
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    emitted(&mut client, 0);
+    // A reset without an acknowledgment, or with an unacceptable one, is ignored.
+    client.receive(
+        &Header {
+            flags: Flags::RST,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    client.receive(
+        &Header {
+            acknowledgment: CLIENT_ISS + 5,
+            flags: Flags::RST | Flags::ACK,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!(client.connected(), Ok(false));
+    assert!(emitted(&mut client, 0).is_empty(), "and draws no reply");
+    // Neither a segment without SYN.
+    client.receive(
+        &Header {
+            acknowledgment: CLIENT_ISS + 1,
+            flags: Flags::ACK,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!(client.connected(), Ok(false));
+    client.receive(
+        &Header {
+            acknowledgment: CLIENT_ISS + 1,
+            flags: Flags::RST | Flags::ACK,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!(client.connected(), Err(Error::ConnectionRefused));
+    assert!(client.readable());
+}
+
+#[test]
+fn resets_in_reply_to_unacceptable_acknowledgments_while_connecting() {
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    emitted(&mut client, 0);
+    client.receive(
+        &Header {
+            acknowledgment: Sequence(12_345),
+            flags: Flags::SYN | Flags::ACK,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    let reset = emitted(&mut client, 0);
+    assert_eq!(
+        (reset[0].0.flags, reset[0].0.sequence),
+        (Flags::RST, Sequence(12_345))
+    );
+    assert_eq!(client.connected(), Ok(false), "still connecting");
+    let mut server = Connection::accept(
+        SERVER,
+        CLIENT,
+        &Header {
+            sequence: Sequence(10),
+            flags: Flags::SYN,
+            ..Header::default()
+        },
+        SERVER_ISS,
+        SEGMENT,
+    );
+    emitted(&mut server, 0);
+    server.receive(
+        &Header {
+            sequence: Sequence(11),
+            acknowledgment: Sequence(77),
+            flags: Flags::ACK,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    let reset = emitted(&mut server, 0);
+    assert_eq!(
+        (reset[0].0.flags, reset[0].0.sequence),
+        (Flags::RST, Sequence(77))
+    );
+    assert_eq!(server.state(), State::SynReceived);
+}
+
+#[test]
+fn believes_only_resets_at_the_next_sequence_number() {
+    let (mut client, _) = pair();
+    let next = client.receive_next;
+    client.receive(
+        &Header {
+            sequence: next + 100,
+            flags: Flags::RST,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!(client.state(), State::Established);
+    let challenge = emitted(&mut client, 0);
+    assert_eq!(challenge[0].0.flags, Flags::ACK);
+    // One outside the window draws nothing.
+    client.receive(
+        &Header {
+            sequence: next + BUFFER as u32 + 1,
+            flags: Flags::RST,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert!(emitted(&mut client, 0).is_empty());
+    client.receive(
+        &Header {
+            sequence: next,
+            flags: Flags::RST,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!(client.error(), Some(Error::ConnectionReset));
+    assert_eq!(
+        client.read([&mut [0; 1][..]], false),
+        Err(Error::ConnectionReset)
+    );
+    // A reset in LAST-ACK reports no error: the peer had finished.
+    let (mut client, mut server) = pair();
+    client.shutdown_write();
+    settle(&mut client, &mut server, 0);
+    server.shutdown_write();
+    assert_eq!(server.state(), State::LastAck);
+    let next = server.receive_next;
+    server.receive(
+        &Header {
+            sequence: next,
+            flags: Flags::RST,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!((server.state(), server.error()), (State::Closed, None));
+}
+
+#[test]
+fn challenges_syns_and_ignores_segments_without_acknowledgments() {
+    let (mut client, _) = pair();
+    let next = client.receive_next;
+    client.receive(
+        &Header {
+            sequence: next,
+            flags: Flags::SYN,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!(client.state(), State::Established);
+    assert_eq!(emitted(&mut client, 0)[0].0.flags, Flags::ACK);
+    client.receive(
+        &Header {
+            sequence: next,
+            ..Header::default()
+        },
+        b"data",
+        0,
+    );
+    assert!(client.receive_buffer.is_empty());
+    // An acknowledgment of what was never sent is answered, and its segment dropped.
+    client.receive(
+        &Header {
+            sequence: next,
+            acknowledgment: client.high + 10,
+            flags: Flags::ACK,
+            ..Header::default()
+        },
+        b"data",
+        0,
+    );
+    assert!(client.receive_buffer.is_empty());
+    assert_eq!(emitted(&mut client, 0).len(), 1);
+    // A segment outside the window is answered with an acknowledgment.
+    client.receive(
+        &Header {
+            sequence: next + 1_000_000,
+            acknowledgment: client.high,
+            flags: Flags::ACK,
+            ..Header::default()
+        },
+        b"far",
+        0,
+    );
+    assert_eq!(emitted(&mut client, 0).len(), 1);
+    // An old duplicate acknowledgment changes nothing.
+    client.receive(
+        &Header {
+            sequence: next,
+            acknowledgment: client.unacknowledged + u32::MAX,
+            flags: Flags::ACK,
+            window: 7,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!(client.unacknowledged, client.high);
+}
+
+#[test]
+fn acknowledges_retransmitted_data_again() {
+    let (mut client, mut server) = pair();
+    client.write([&b"once"[..]]).unwrap();
+    let data = emitted(&mut client, 0);
+    deliver(&mut server, &data, 0);
+    deliver(&mut server, &data, 0);
+    let ack = emitted(&mut server, 0);
+    assert_eq!(ack.len(), 1, "the duplicate is acknowledged at once");
+    assert_eq!(read_all(&mut server), b"once");
+}
+
+#[test]
+fn closes_actively_through_time_wait() {
+    let (mut client, mut server) = pair();
+    client.write([&b"bye"[..]]).unwrap();
+    client.shutdown_write();
+    assert_eq!(client.state(), State::FinWait1);
+    assert!(client.writable());
+    assert_eq!(client.write([&b"x"[..]]), Err(Error::BrokenPipe));
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments[0].0.flags, Flags::ACK | Flags::PSH | Flags::FIN);
+    deliver(&mut server, &segments, 0);
+    assert_eq!(server.state(), State::CloseWait);
+    assert_eq!(read_all(&mut server), b"bye");
+    assert_eq!(server.read([&mut [0; 1][..]], false), Ok(0));
+    deliver(&mut client, &emitted(&mut server, 0), 0);
+    assert_eq!(client.state(), State::FinWait2);
+    assert_eq!(
+        client.next_deadline(),
+        None,
+        "an open socket waits in FIN-WAIT-2 for as long as it takes"
+    );
+    // The server may still send before it closes.
+    server.write([&b"last words"[..]]).unwrap();
+    server.shutdown_write();
+    assert_eq!(server.state(), State::LastAck);
+    deliver(&mut client, &emitted(&mut server, 1), 1);
+    assert_eq!(client.state(), State::TimeWait);
+    assert_eq!(read_all(&mut client), b"last words");
+    let ack = emitted(&mut client, 1);
+    deliver(&mut server, &ack, 1);
+    assert!(server.is_finished());
+    // A retransmitted FIN restarts TIME-WAIT; its end closes the connection.
+    let fin = Header {
+        sequence: client.receive_next + u32::MAX,
+        acknowledgment: client.next,
+        flags: Flags::ACK | Flags::FIN,
+        ..Header::default()
+    };
+    client.receive(&fin, &[], 5);
+    assert_eq!(emitted(&mut client, 5).len(), 1);
+    client.close_deadline = Some(5 + TIME_WAIT);
+    client.poll(5 + TIME_WAIT);
+    assert!(client.is_finished());
+    assert_eq!(client.read([&mut [0; 1][..]], false), Ok(0));
+    assert_eq!(client.write([&b"x"[..]]), Err(Error::BrokenPipe));
+}
+
+#[test]
+fn closes_simultaneously_through_closing() {
+    let (mut client, mut server) = pair();
+    client.shutdown_write();
+    server.shutdown_write();
+    let from_client = emitted(&mut client, 0);
+    let from_server = emitted(&mut server, 0);
+    deliver(&mut client, &from_server, 0);
+    deliver(&mut server, &from_client, 0);
+    assert_eq!(
+        (client.state(), server.state()),
+        (State::Closing, State::Closing)
+    );
+    settle(&mut client, &mut server, 0);
+    assert_eq!(
+        (client.state(), server.state()),
+        (State::TimeWait, State::TimeWait)
+    );
+    // A segment with a FIN in TIME-WAIT restarts its timer.
+    let fin = Header {
+        sequence: client.receive_next,
+        acknowledgment: client.next,
+        flags: Flags::ACK | Flags::FIN,
+        ..Header::default()
+    };
+    client.receive(&fin, &[], 9);
+    assert_eq!(client.close_deadline, Some(9 + TIME_WAIT));
+}
+
+#[test]
+fn closes_an_abandoned_connection_whose_peer_never_finishes() {
+    let (mut client, mut server) = pair();
+    client.close(0);
+    assert!(client.is_orphaned());
+    settle(&mut client, &mut server, 0);
+    assert_eq!(client.state(), State::FinWait2);
+    assert_eq!(client.next_deadline(), Some(FIN_TIMEOUT));
+    client.poll(FIN_TIMEOUT);
+    assert!(client.is_finished());
+    // Closing in FIN-WAIT-2 starts the same timer.
+    let (mut client, mut server) = pair();
+    client.shutdown_write();
+    settle(&mut client, &mut server, 0);
+    client.close(3);
+    assert_eq!(client.next_deadline(), Some(3 + FIN_TIMEOUT));
+}
+
+#[test]
+fn closes_passively() {
+    let (mut client, mut server) = pair();
+    client.shutdown_write();
+    settle(&mut client, &mut server, 0);
+    server.close(0);
+    assert_eq!(server.state(), State::LastAck);
+    settle(&mut client, &mut server, 0);
+    assert!(server.is_finished());
+    assert_eq!(client.state(), State::TimeWait);
+}
+
+#[test]
+fn resets_when_closed_with_unread_data() {
+    let (mut client, mut server) = pair();
+    client.write([&b"unread"[..]]).unwrap();
+    settle(&mut client, &mut server, 0);
+    server.close(0);
+    let reset = emitted(&mut server, 0);
+    assert_eq!(reset[0].0.flags, Flags::RST);
+    assert!(server.is_finished());
+    deliver(&mut client, &reset, 0);
+    assert_eq!(client.error(), Some(Error::ConnectionReset));
+    // A reset that finds no room to go out waits for the next transmission.
+    let mut connecting = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    connecting.close(0);
+    assert!(connecting.is_finished(), "an unanswered SYN needs no reset");
+    let (mut client, _) = pair();
+    client.abort();
+    client.transmit(0, &mut |_, _| false);
+    assert!(!client.is_finished());
+    assert_eq!(emitted(&mut client, 0)[0].0.flags, Flags::RST);
+    assert!(client.is_finished());
+}
+
+#[test]
+fn shuts_down_reading_and_unfinished_connections() {
+    let (mut client, mut server) = pair();
+    client.write([&b"ignored"[..]]).unwrap();
+    settle(&mut client, &mut server, 0);
+    server.shutdown_read();
+    assert!(server.readable());
+    assert_eq!(server.read([&mut [0; 8][..]], false), Ok(0));
+    let mut connecting = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    connecting.shutdown_write();
+    assert_eq!(connecting.state(), State::Closed);
+    // Shutting down a half-open connection sends its FIN once the handshake completes.
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    let syn = emitted(&mut client, 0);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT);
+    server.shutdown_write();
+    assert_eq!(server.state(), State::SynReceived);
+    settle(&mut client, &mut server, 0);
+    assert_eq!(server.state(), State::FinWait2);
+    assert_eq!(client.state(), State::CloseWait);
+    server.shutdown_write();
+    assert_eq!(
+        server.state(),
+        State::FinWait2,
+        "shutting down twice changes nothing"
+    );
+}
+
+#[test]
+fn reports_a_full_send_buffer() {
+    let (mut client, _) = pair();
+    assert_eq!(client.write([&vec![0; BUFFER + 1][..]]), Ok(BUFFER));
+    assert_eq!(client.send_room(), 0);
+    assert!(!client.writable());
+    assert_eq!(client.write([&b"x"[..]]), Err(Error::WouldBlock));
+}
+
+#[test]
+fn keeps_what_it_cannot_send_for_later() {
+    let (mut client, mut server) = pair();
+    client.write([&b"queued"[..]]).unwrap();
+    client.transmit(0, &mut |_, _| false);
+    assert_eq!(client.next, client.unacknowledged, "nothing went");
+    // A pure acknowledgment that finds no room stays due.
+    client.ack_pending = true;
+    client.transmit(0, &mut |header, payload| {
+        payload.is_empty() && header.flags == Flags::ACK && false
+    });
+    assert!(client.ack_pending);
+    settle(&mut client, &mut server, 0);
+    assert_eq!(read_all(&mut server), b"queued");
+    // The SYN too.
+    let mut connecting = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    connecting.transmit(0, &mut |_, _| false);
+    assert_eq!(connecting.next_deadline(), None);
+    assert_eq!(emitted(&mut connecting, 0).len(), 1);
+}
+
+#[test]
+fn times_round_trips_and_ignores_retransmitted_segments() {
+    let (mut client, mut server) = pair();
+    client.write([&b"timed"[..]]).unwrap();
+    let data = emitted(&mut client, 100);
+    deliver(&mut server, &data, 100);
+    server.poll(100 + ACK_DELAY);
+    deliver(
+        &mut client,
+        &emitted(&mut server, 100 + ACK_DELAY),
+        300_000_100,
+    );
+    // The handshake, at time zero, took no time: the new sample weighs an eighth.
+    assert_eq!(client.smoothed, Some(300_000_000 / 8));
+    assert!(client.timeout >= MINIMUM_TIMEOUT && client.timeout < INITIAL_TIMEOUT);
+}
+
+#[test]
+fn forgets_a_half_open_connection_that_the_peer_resets() {
+    let mut server = Connection::accept(
+        SERVER,
+        CLIENT,
+        &Header {
+            sequence: Sequence(10),
+            flags: Flags::SYN,
+            ..Header::default()
+        },
+        SERVER_ISS,
+        SEGMENT,
+    );
+    emitted(&mut server, 0);
+    server.receive(
+        &Header {
+            sequence: Sequence(11),
+            flags: Flags::RST,
+            ..Header::default()
+        },
+        &[],
+        0,
+    );
+    assert_eq!(
+        (server.state(), server.connected()),
+        (State::Closed, Err(Error::ConnectionReset))
+    );
+    // A closed connection ignores whatever still arrives.
+    server.receive(
+        &Header {
+            sequence: Sequence(11),
+            flags: Flags::ACK,
+            ..Header::default()
+        },
+        b"late",
+        0,
+    );
+    assert!(emitted(&mut server, 0).is_empty());
+}
+
+#[test]
+fn takes_acknowledgments_at_the_edge_of_a_closed_window() {
+    let (mut client, mut server) = pair();
+    let room = server.receive_window();
+    server.receive_buffer.extend(core::iter::repeat_n(0, room));
+    server.write([&b"data"[..]]).unwrap();
+    deliver(&mut client, &emitted(&mut server, 0), 0);
+    let ack = Header {
+        sequence: server.receive_next,
+        acknowledgment: server.high,
+        flags: Flags::ACK,
+        window: 100,
+        ..Header::default()
+    };
+    server.receive(&ack, &[], 0);
+    assert_eq!(server.unacknowledged, server.high);
+}
+
+#[test]
+fn takes_the_new_part_of_overlapping_retransmissions() {
+    let (mut client, mut server) = pair();
+    client.set_nodelay(true);
+    client.write([&b"abcdef"[..]]).unwrap();
+    let whole = emitted(&mut client, 0);
+    let (header, payload) = &whole[0];
+    server.receive(header, &payload[..2], 0);
+    assert_eq!(server.next_deadline(), Some(ACK_DELAY));
+    // A second short segment does not delay the acknowledgment further.
+    server.receive(
+        &Header {
+            sequence: header.sequence + 2,
+            ..*header
+        },
+        &payload[2..3],
+        5,
+    );
+    assert_eq!(server.next_deadline(), Some(ACK_DELAY));
+    server.receive(header, payload, 6);
+    assert_eq!(read_all(&mut server), b"abcdef");
+    // A final segment retransmitted after its data arrived: only its FIN is new.
+    client.shutdown_write();
+    let fin = emitted(&mut client, 7);
+    let (fin_header, _) = &fin[0];
+    server.receive(
+        &Header {
+            sequence: fin_header.sequence + (u32::MAX - 2),
+            ..*fin_header
+        },
+        b"def",
+        8,
+    );
+    assert!(server.fin_received);
+    assert_eq!(read_all(&mut server), b"");
+}
+
+#[test]
+fn retransmits_a_final_segment_with_its_fin() {
+    let (mut client, _) = pair();
+    client.write([&b"end"[..]]).unwrap();
+    client.shutdown_write();
+    let sent = emitted(&mut client, 0);
+    assert!(sent[0].0.flags.contains(Flags::FIN));
+    client.retransmit_first = true;
+    client.transmit(0, &mut |_, _| false);
+    assert!(client.retransmit_first, "still due when there was no room");
+    let again = emitted(&mut client, 0);
+    assert_eq!(
+        (again[0].0.flags, again[0].1.as_slice()),
+        (Flags::ACK | Flags::FIN, &b"end"[..])
+    );
+}
+
+#[test]
+fn keeps_an_acknowledgment_due_in_syn_received() {
+    let mut a = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    let mut b = Connection::connect(SERVER, CLIENT, SERVER_ISS, SEGMENT);
+    let syn_b = emitted(&mut b, 0);
+    emitted(&mut a, 0);
+    deliver(&mut a, &syn_b, 0);
+    emitted(&mut a, 0);
+    a.ack_pending = true;
+    a.transmit(0, &mut |_, _| false);
+    assert!(a.ack_pending);
+}
+
+#[test]
+fn refuses_writes_once_aborted() {
+    let (mut client, _) = pair();
+    client.abort();
+    assert!(client.writable());
+    assert_eq!(client.write([&b"x"[..]]), Err(Error::BrokenPipe));
+}

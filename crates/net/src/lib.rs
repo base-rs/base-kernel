@@ -5,7 +5,7 @@
 //!
 //! Independent of the kernel and its devices, so that they build, test and fuzz on the host: a [`Stack`] takes received frames and the time, writes the frames to send through a [`FrameSink`], and says when its timers next need it. The kernel's network module (`base_kernel_system::network`) connects it to devices and sockets.
 //!
-//! So far: Ethernet, ARP with a neighbor table, IPv4 without fragmentation, ICMP echo, and UDP sockets, over an Ethernet interface and loopback.
+//! So far: Ethernet, ARP with a neighbor table, IPv4 without fragmentation, ICMP echo, UDP sockets, and TCP, over an Ethernet interface and loopback.
 
 #![no_std]
 
@@ -18,12 +18,16 @@ pub mod ethernet;
 pub mod icmp;
 pub mod ipv4;
 pub mod neighbors;
+pub mod siphash;
 mod stack;
+pub mod tcp;
 pub mod udp;
 mod udp_sockets;
 
 pub use error::Error;
-pub use stack::{DATAGRAM_LIMIT, FRAME_LIMIT, FrameSink, MTU, Stack};
+pub use stack::{
+    DATAGRAM_LIMIT, FRAME_LIMIT, FrameSink, LOOPBACK_SEGMENT_LIMIT, MTU, SEGMENT_LIMIT, Stack,
+};
 pub use udp_sockets::{Datagram, EPHEMERAL_PORTS, QUEUE_LIMIT, SocketId};
 
 use ethernet::MacAddress;

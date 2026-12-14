@@ -1,0 +1,983 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! TCP sockets: binding, listening and accepting, connecting, and the connections they own, found by their addresses when segments arrive.
+//!
+//! A socket's readers and writers register wakers, which are woken when it may be read or written again, and collected for the caller to wake once it has released the stack. Output that a writer hands over, owned, is copied into the connection's send buffer as room appears, so that it progresses without the writer; spent owners are collected likewise, to be dropped outside the stack. A socket that is closed while its connection is still open leaves the connection to finish on its own.
+
+use super::connection::Connection;
+use super::{Flags, Header, Sequence};
+use crate::Error;
+use crate::siphash::siphash;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+use core::net::{Ipv4Addr, SocketAddrV4};
+use core::task::Waker;
+
+/// The ports from which unbound sockets that connect take one: IANA's dynamic range (RFC 6335), as for UDP.
+pub use crate::udp_sockets::EPHEMERAL_PORTS;
+
+/// Output handed over to a socket, owned until it has been copied.
+pub type Owner = Box<dyn AsRef<[u8]> + Send>;
+
+/// A TCP socket's identity: its slot, and the generation that tells a reused slot's new socket from a closed one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SocketId {
+    index: u32,
+    generation: u32,
+}
+
+#[cfg(test)]
+impl SocketId {
+    /// An identity no socket has.
+    pub(crate) fn default_for_tests() -> Self {
+        Self {
+            index: u32::MAX,
+            generation: 0,
+        }
+    }
+}
+
+/// The direction of a shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+#[derive(Debug)]
+enum Kind {
+    Unconnected,
+    Listening {
+        backlog: usize,
+        /// Connections established and waiting for `accept`.
+        ready: VecDeque<u32>,
+        /// Connections still being established.
+        pending: usize,
+    },
+    Connection {
+        connection: Box<Connection>,
+        origin: Origin,
+    },
+}
+
+/// Where a connection stands with the listener that answered its SYN, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// Opened by `connect`, or accepted.
+    Owned,
+    /// Being established, for this listener.
+    Pending(u32),
+    /// Established, waiting in this listener's ready queue.
+    Ready(u32),
+}
+
+struct Socket {
+    kind: Kind,
+    /// The address the socket was bound to, by `bind`, `listen` or `connect`.
+    bound: Option<SocketAddrV4>,
+    /// Whether a handle still owns the socket; a connection without one finishes on its own.
+    open: bool,
+    nodelay: bool,
+    readers: Vec<Waker>,
+    writers: Vec<Waker>,
+    /// Owned output, and how much of the first has been copied already.
+    submissions: VecDeque<Owner>,
+    submitted: usize,
+}
+
+impl core::fmt::Debug for Socket {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Socket")
+            .field("kind", &self.kind)
+            .field("bound", &self.bound)
+            .field("open", &self.open)
+            .field("submissions", &self.submissions.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Socket {
+    fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            bound: None,
+            open: true,
+            nodelay: false,
+            readers: Vec::new(),
+            writers: Vec::new(),
+            submissions: VecDeque::new(),
+            submitted: 0,
+        }
+    }
+
+    fn connection(&self) -> Result<&Connection, Error> {
+        match &self.kind {
+            Kind::Connection { connection, .. } => Ok(connection),
+            _ => Err(Error::NotConnected),
+        }
+    }
+
+    fn connection_mut(&mut self) -> Result<&mut Connection, Error> {
+        match &mut self.kind {
+            Kind::Connection { connection, .. } => Ok(connection),
+            _ => Err(Error::NotConnected),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Slot {
+    generation: u32,
+    socket: Option<Socket>,
+}
+
+/// The address pair that names a connection.
+type Endpoints = (SocketAddrV4, SocketAddrV4);
+
+/// How the stack sends a segment: from the local address to the remote one, returning `false` when the device has no room for it.
+pub trait Emit: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]]) -> bool {}
+impl<F: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]]) -> bool + ?Sized> Emit for F {}
+
+#[derive(Default)]
+pub struct TcpSockets {
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    /// The slots of the sockets bound to each port, while their handles are open.
+    by_port: BTreeMap<u16, Vec<u32>>,
+    connections: BTreeMap<Endpoints, u32>,
+    /// The generator choosing ephemeral ports, and the key that makes initial sequence numbers unpredictable.
+    random: u64,
+    key: [u64; 2],
+    /// Connections that had segments to send when the device had no room: they try again when it has.
+    blocked: Vec<u32>,
+    wakers: Vec<Waker>,
+    released: Vec<Owner>,
+}
+
+impl core::fmt::Debug for TcpSockets {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("TcpSockets")
+            .field("slots", &self.slots)
+            .field("connections", &self.connections.len())
+            .field("blocked", &self.blocked)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether bindings of `a` and `b` to one port would conflict.
+fn overlaps(a: Ipv4Addr, b: Ipv4Addr) -> bool {
+    a == b || a.is_unspecified() || b.is_unspecified()
+}
+
+fn find(slots: &[Slot], id: SocketId) -> Result<&Socket, Error> {
+    slots
+        .get(id.index as usize)
+        .filter(|slot| slot.generation == id.generation)
+        .and_then(|slot| slot.socket.as_ref())
+        .filter(|socket| socket.open)
+        .ok_or(Error::InvalidSocket)
+}
+
+fn find_mut(slots: &mut [Slot], id: SocketId) -> Result<&mut Socket, Error> {
+    slots
+        .get_mut(id.index as usize)
+        .filter(|slot| slot.generation == id.generation)
+        .and_then(|slot| slot.socket.as_mut())
+        .filter(|socket| socket.open)
+        .ok_or(Error::InvalidSocket)
+}
+
+/// The socket in slot `index`, which a table names.
+fn at(slots: &mut [Slot], index: u32) -> &mut Socket {
+    slots[index as usize]
+        .socket
+        .as_mut()
+        .expect("an index in the tables names a socket")
+}
+
+/// Copy owned output into the connection's send buffer while it has room, releasing the owners copied in full.
+fn fill(
+    connection: &mut Connection,
+    submissions: &mut VecDeque<Owner>,
+    submitted: &mut usize,
+    released: &mut Vec<Owner>,
+) {
+    while let Some(owner) = submissions.front() {
+        let bytes = &(**owner).as_ref()[*submitted..];
+        match connection.write([bytes]) {
+            Ok(written) => *submitted += written,
+            // No room, or the connection cannot send: the owners wait, for room or for the writer to learn so and close.
+            Err(_) => return,
+        }
+        if *submitted < (**owner).as_ref().len() {
+            return;
+        }
+        *submitted = 0;
+        released.push(submissions.pop_front().expect("the front was found above"));
+    }
+}
+
+/// Add `waker` to `wakers`, unless it would wake the same task as one already there.
+fn register(wakers: &mut Vec<Waker>, waker: &Waker) {
+    if !wakers.iter().any(|waiting| waiting.will_wake(waker)) {
+        wakers.push(waker.clone());
+    }
+}
+
+impl TcpSockets {
+    /// Seed the ephemeral port generator and the initial sequence numbers' key, with random numbers.
+    pub fn seed(&mut self, seed: [u64; 3]) {
+        self.random = seed[0];
+        self.key = [seed[1], seed[2]];
+    }
+
+    pub fn open(&mut self) -> SocketId {
+        let index = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(Slot::default());
+            (self.slots.len() - 1) as u32
+        });
+        let slot = &mut self.slots[index as usize];
+        slot.socket = Some(Socket::new(Kind::Unconnected));
+        SocketId {
+            index,
+            generation: slot.generation,
+        }
+    }
+
+    fn release_slot(&mut self, index: u32) {
+        let slot = &mut self.slots[index as usize];
+        let socket = slot.socket.take().expect("a released slot holds a socket");
+        self.released.extend(socket.submissions);
+        self.wakers.extend(socket.readers);
+        self.wakers.extend(socket.writers);
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free.push(index);
+    }
+
+    // Binding.
+
+    fn port_is_free(&self, address: Ipv4Addr, port: u16) -> bool {
+        self.by_port.get(&port).is_none_or(|indices| {
+            indices.iter().all(|&index| {
+                let bound = self.slots[index as usize]
+                    .socket
+                    .as_ref()
+                    .and_then(|socket| socket.bound);
+                bound.is_none_or(|bound| !overlaps(address, *bound.ip()))
+            })
+        })
+    }
+
+    fn next_random(&mut self) -> u64 {
+        self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.random;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A free ephemeral port, searched for from a random one (RFC 6056, section 3.3.2).
+    fn ephemeral_port(&mut self, address: Ipv4Addr) -> Result<u16, Error> {
+        let count = u32::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
+        let offset = (self.next_random() % u64::from(count)) as u32;
+        (0..count)
+            .map(|step| EPHEMERAL_PORTS.start() + ((offset + step) % count) as u16)
+            .find(|&port| self.port_is_free(address, port))
+            .ok_or(Error::PortsExhausted)
+    }
+
+    /// Bind the socket to `address`, choosing an ephemeral port for port zero. The caller checks that the address is this host's.
+    pub fn bind(&mut self, id: SocketId, address: SocketAddrV4) -> Result<SocketAddrV4, Error> {
+        let socket = find(&self.slots, id)?;
+        if socket.bound.is_some() || !matches!(socket.kind, Kind::Unconnected) {
+            return Err(Error::AddressInUse);
+        }
+        let port = match address.port() {
+            0 => self.ephemeral_port(*address.ip())?,
+            port if self.port_is_free(*address.ip(), port) => port,
+            _ => return Err(Error::AddressInUse),
+        };
+        let local = SocketAddrV4::new(*address.ip(), port);
+        at(&mut self.slots, id.index).bound = Some(local);
+        self.by_port.entry(port).or_default().push(id.index);
+        Ok(local)
+    }
+
+    pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddrV4>, Error> {
+        let socket = find(&self.slots, id)?;
+        Ok(match &socket.kind {
+            Kind::Connection { connection, .. } => Some(connection.local),
+            _ => socket.bound,
+        })
+    }
+
+    pub fn peer_address(&self, id: SocketId) -> Result<SocketAddrV4, Error> {
+        Ok(find(&self.slots, id)?.connection()?.remote)
+    }
+
+    // Listening and accepting.
+
+    /// Listen for connections, binding to an ephemeral port on every address first if the socket is unbound. At most `backlog` connections wait to be accepted, or are being established.
+    pub fn listen(&mut self, id: SocketId, backlog: usize) -> Result<(), Error> {
+        let socket = find(&self.slots, id)?;
+        match socket.kind {
+            Kind::Connection { .. } => return Err(Error::AlreadyConnected),
+            Kind::Listening { .. } => {}
+            Kind::Unconnected if socket.bound.is_none() => {
+                self.bind(id, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
+            }
+            Kind::Unconnected => {}
+        }
+        let backlog = backlog.max(1);
+        let socket = at(&mut self.slots, id.index);
+        match &mut socket.kind {
+            Kind::Listening {
+                backlog: current, ..
+            } => *current = backlog,
+            kind => {
+                *kind = Kind::Listening {
+                    backlog,
+                    ready: VecDeque::new(),
+                    pending: 0,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Take an established connection from a listener, as a new socket, with its peer's address.
+    pub fn accept(&mut self, id: SocketId) -> Result<(SocketId, SocketAddrV4), Error> {
+        let Kind::Listening { ready, .. } = &mut find_mut(&mut self.slots, id)?.kind else {
+            return Err(Error::NotConnected);
+        };
+        let index = ready.pop_front().ok_or(Error::WouldBlock)?;
+        let generation = self.slots[index as usize].generation;
+        let socket = at(&mut self.slots, index);
+        socket.open = true;
+        let Kind::Connection { connection, origin } = &mut socket.kind else {
+            unreachable!("a listener's ready queue holds connections");
+        };
+        *origin = Origin::Owned;
+        Ok((SocketId { index, generation }, connection.remote))
+    }
+
+    // Connecting.
+
+    /// Start connecting to `remote` from `source`, this host's address on the route there, over which segments carry at most `segment_limit` bytes. The socket keeps its bound address, or is bound to an ephemeral port. The handshake proceeds as the stack transmits; `connected` tells when it finishes.
+    pub fn connect(
+        &mut self,
+        id: SocketId,
+        remote: SocketAddrV4,
+        source: Ipv4Addr,
+        segment_limit: usize,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) -> Result<(), Error> {
+        let socket = find(&self.slots, id)?;
+        match socket.kind {
+            Kind::Unconnected => {}
+            _ => return Err(Error::AlreadyConnected),
+        }
+        let bound = match socket.bound {
+            Some(bound) => bound,
+            None => self.bind(id, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?,
+        };
+        let local = SocketAddrV4::new(
+            if bound.ip().is_unspecified() {
+                source
+            } else {
+                *bound.ip()
+            },
+            bound.port(),
+        );
+        if self.connections.contains_key(&(local, remote)) {
+            return Err(Error::AddressInUse);
+        }
+        let initial = self.initial_sequence(local, remote, now);
+        let socket = at(&mut self.slots, id.index);
+        let mut connection = Connection::connect(local, remote, initial, segment_limit);
+        connection.set_nodelay(socket.nodelay);
+        socket.kind = Kind::Connection {
+            connection: Box::new(connection),
+            origin: Origin::Owned,
+        };
+        self.connections.insert((local, remote), id.index);
+        self.transmit(id.index, now, emit);
+        Ok(())
+    }
+
+    /// An initial sequence number: a clock ticking every four microseconds, plus a keyed hash of the connection's addresses (RFC 6528).
+    fn initial_sequence(&self, local: SocketAddrV4, remote: SocketAddrV4, now: u64) -> Sequence {
+        let mut message = [0; 12];
+        message[..4].copy_from_slice(&local.ip().octets());
+        message[4..6].copy_from_slice(&local.port().to_be_bytes());
+        message[6..10].copy_from_slice(&remote.ip().octets());
+        message[10..].copy_from_slice(&remote.port().to_be_bytes());
+        Sequence((now / 4_000) as u32) + siphash(self.key, &message) as u32
+    }
+
+    /// Whether the socket's connection has finished its handshake: `Ok(false)` while it continues, the error if it failed.
+    pub fn connected(&self, id: SocketId) -> Result<bool, Error> {
+        find(&self.slots, id)?.connection()?.connected()
+    }
+
+    // Reading and writing.
+
+    /// Read from the connection into `buffers` in turn (see `Connection::read`).
+    pub fn read<'a>(
+        &mut self,
+        id: SocketId,
+        buffers: impl IntoIterator<Item = &'a mut [u8]>,
+        peek: bool,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) -> Result<usize, Error> {
+        let read = find_mut(&mut self.slots, id)?
+            .connection_mut()?
+            .read(buffers, peek);
+        // Reading may open the window, which the peer must hear of.
+        if matches!(read, Ok(count) if count > 0 && !peek) {
+            self.transmit(id.index, now, emit);
+        }
+        read
+    }
+
+    /// Write what fits of the concatenation of `pieces` (see `Connection::write`), after any owned output before it.
+    pub fn write<'a>(
+        &mut self,
+        id: SocketId,
+        pieces: impl IntoIterator<Item = &'a [u8]>,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) -> Result<usize, Error> {
+        let socket = find_mut(&mut self.slots, id)?;
+        if !socket.submissions.is_empty() {
+            return Err(Error::WouldBlock);
+        }
+        let written = socket.connection_mut()?.write(pieces)?;
+        self.transmit(id.index, now, emit);
+        Ok(written)
+    }
+
+    /// Hand over owned output, to be sent after what was handed over before it. Fails, returning it, if the socket cannot send.
+    pub fn submit(
+        &mut self,
+        id: SocketId,
+        owner: Owner,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) -> Result<(), (Error, Owner)> {
+        let socket = match find_mut(&mut self.slots, id) {
+            Ok(socket) => socket,
+            Err(error) => return Err((error, owner)),
+        };
+        // A write of nothing shows whether the connection can send at all.
+        if let Err(
+            error @ (Error::NotConnected
+            | Error::BrokenPipe
+            | Error::ConnectionReset
+            | Error::ConnectionRefused
+            | Error::TimedOut),
+        ) = socket
+            .connection_mut()
+            .and_then(|connection| connection.write([]))
+        {
+            return Err((error, owner));
+        }
+        socket.submissions.push_back(owner);
+        self.transmit(id.index, now, emit);
+        Ok(())
+    }
+
+    /// Whether every owned output has been copied for sending: `Ok(true)` when it has, the connection's error if it failed first.
+    pub fn flushed(&self, id: SocketId) -> Result<bool, Error> {
+        let socket = find(&self.slots, id)?;
+        if socket.submissions.is_empty() {
+            return Ok(true);
+        }
+        // Only a connection takes owned output.
+        match socket.connection().map(Connection::error) {
+            Ok(Some(error)) => Err(error),
+            _ => Ok(false),
+        }
+    }
+
+    /// Abandon the owned output not yet copied, releasing its owners.
+    pub fn cancel_submissions(&mut self, id: SocketId) -> Result<(), Error> {
+        let socket = find_mut(&mut self.slots, id)?;
+        socket.submitted = 0;
+        let cancelled: Vec<Owner> = socket.submissions.drain(..).collect();
+        self.released.extend(cancelled);
+        Ok(())
+    }
+
+    pub fn readable(&self, id: SocketId) -> Result<bool, Error> {
+        let socket = find(&self.slots, id)?;
+        Ok(match &socket.kind {
+            Kind::Unconnected => true,
+            Kind::Listening { ready, .. } => !ready.is_empty(),
+            Kind::Connection { connection, .. } => connection.readable(),
+        })
+    }
+
+    /// Shut down reading, writing or both. Writing is shut down after the owned output already handed over.
+    pub fn shutdown(
+        &mut self,
+        id: SocketId,
+        how: Shutdown,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) -> Result<(), Error> {
+        let socket = find_mut(&mut self.slots, id)?;
+        let pending = !socket.submissions.is_empty();
+        let connection = socket.connection_mut()?;
+        if matches!(how, Shutdown::Read | Shutdown::Both) {
+            connection.shutdown_read();
+        }
+        if matches!(how, Shutdown::Write | Shutdown::Both) {
+            if pending {
+                return Err(Error::WouldBlock);
+            }
+            connection.shutdown_write();
+        }
+        self.transmit(id.index, now, emit);
+        self.wake(id.index);
+        Ok(())
+    }
+
+    pub fn set_nodelay(
+        &mut self,
+        id: SocketId,
+        nodelay: bool,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) -> Result<(), Error> {
+        let socket = find_mut(&mut self.slots, id)?;
+        socket.nodelay = nodelay;
+        if let Kind::Connection { connection, .. } = &mut socket.kind {
+            connection.set_nodelay(nodelay);
+            // Data that Nagle's algorithm held may go now.
+            self.transmit(id.index, now, emit);
+        }
+        Ok(())
+    }
+
+    pub fn nodelay(&self, id: SocketId) -> Result<bool, Error> {
+        Ok(find(&self.slots, id)?.nodelay)
+    }
+
+    // Waiting.
+
+    /// Wake `waker` when the socket may be readable: data, the end of it, or an error for a connection; a connection to accept for a listener.
+    pub fn wait_readable(&mut self, id: SocketId, waker: &Waker) -> Result<(), Error> {
+        register(&mut find_mut(&mut self.slots, id)?.readers, waker);
+        Ok(())
+    }
+
+    /// Wake `waker` when the socket may be writable, the owned output may have been copied, or the handshake may have finished.
+    pub fn wait_writable(&mut self, id: SocketId, waker: &Waker) -> Result<(), Error> {
+        register(&mut find_mut(&mut self.slots, id)?.writers, waker);
+        Ok(())
+    }
+
+    /// Forget a waker registered for an operation that has been abandoned.
+    pub fn forget_waiter(&mut self, id: SocketId, waker: &Waker) {
+        if let Ok(socket) = find_mut(&mut self.slots, id) {
+            socket.readers.retain(|waiting| !waiting.will_wake(waker));
+            socket.writers.retain(|waiting| !waiting.will_wake(waker));
+        }
+    }
+
+    /// How many operations wait on the socket.
+    pub fn waiters(&self, id: SocketId) -> Result<usize, Error> {
+        let socket = find(&self.slots, id)?;
+        Ok(socket.readers.len() + socket.writers.len())
+    }
+
+    /// Take the wakers of every waiting operation, so that they look again.
+    pub fn take_all_waiters(&mut self) -> Vec<Waker> {
+        let mut wakers = core::mem::take(&mut self.wakers);
+        for socket in self
+            .slots
+            .iter_mut()
+            .filter_map(|slot| slot.socket.as_mut())
+        {
+            wakers.append(&mut socket.readers);
+            wakers.append(&mut socket.writers);
+        }
+        wakers
+    }
+
+    /// Take the wakers of operations that may now proceed, and the owners of output that has been copied or abandoned, for the caller to wake and drop once it has released the stack.
+    pub fn take_effects(&mut self, wakers: &mut Vec<Waker>, released: &mut Vec<Owner>) {
+        wakers.append(&mut self.wakers);
+        released.append(&mut self.released);
+    }
+
+    /// Wake whoever waits on the socket and may proceed.
+    fn wake(&mut self, index: u32) {
+        let socket = at(&mut self.slots, index);
+        let (readable, writable) = match &socket.kind {
+            Kind::Connection { connection, .. } => (
+                connection.readable(),
+                socket.submissions.is_empty() && connection.writable()
+                    || connection.error().is_some(),
+            ),
+            Kind::Listening { ready, .. } => (!ready.is_empty(), false),
+            Kind::Unconnected => {
+                unreachable!("only connections and listeners have waiters to wake")
+            }
+        };
+        // Owned output that has all been copied satisfies those waiting to flush, writable or not.
+        let flushed = socket.submissions.is_empty();
+        if readable {
+            self.wakers.append(&mut socket.readers);
+        }
+        if writable || flushed {
+            self.wakers.append(&mut socket.writers);
+        }
+    }
+
+    // Closing.
+
+    /// Close the socket's handle. A connection finishes on its own (see `Connection::close`); a listener resets the connections nobody accepted.
+    pub fn close(
+        &mut self,
+        id: SocketId,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) -> Result<(), Error> {
+        let socket = find_mut(&mut self.slots, id)?;
+        socket.open = false;
+        let bound = socket.bound.take();
+        self.wakers.append(&mut socket.readers);
+        self.wakers.append(&mut socket.writers);
+        let submissions: Vec<Owner> = socket.submissions.drain(..).collect();
+        self.released.extend(submissions);
+        if let Some(bound) = bound
+            && let Some(indices) = self.by_port.get_mut(&bound.port())
+        {
+            indices.retain(|&index| index != id.index);
+            if indices.is_empty() {
+                self.by_port.remove(&bound.port());
+            }
+        }
+        match &mut at(&mut self.slots, id.index).kind {
+            Kind::Unconnected => self.release_slot(id.index),
+            Kind::Listening { .. } => {
+                // The connections nobody accepted are reset.
+                let orphans: Vec<u32> = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, slot)| {
+                        match slot.socket.as_ref().map(|socket| &socket.kind) {
+                            Some(Kind::Connection {
+                                origin: Origin::Pending(listener) | Origin::Ready(listener),
+                                ..
+                            }) if *listener == id.index => Some(index as u32),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                self.release_slot(id.index);
+                for orphan in orphans {
+                    let Kind::Connection { connection, origin } =
+                        &mut at(&mut self.slots, orphan).kind
+                    else {
+                        unreachable!("found among the listener's connections above");
+                    };
+                    connection.abort();
+                    *origin = Origin::Owned;
+                    self.transmit(orphan, now, emit);
+                }
+            }
+            Kind::Connection { connection, .. } => {
+                connection.close(now);
+                self.transmit(id.index, now, emit);
+            }
+        }
+        Ok(())
+    }
+
+    // Segments.
+
+    /// Handle a segment from `remote` to `local`, whose route back carries segments of at most `segment_limit` bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn receive(
+        &mut self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        segment: &Header,
+        payload: &[u8],
+        segment_limit: usize,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) {
+        if let Some(&index) = self.connections.get(&(local, remote)) {
+            let Kind::Connection { connection, .. } = &mut at(&mut self.slots, index).kind else {
+                unreachable!("the connection table names connections");
+            };
+            connection.receive(segment, payload, now);
+            self.transmit(index, now, emit);
+            return;
+        }
+        let flags = segment.flags;
+        if flags.contains(Flags::RST) {
+            return;
+        }
+        let listener = self.by_port.get(&local.port()).and_then(|indices| {
+            let listening = |&&index: &&u32| {
+                matches!(
+                    self.slots[index as usize]
+                        .socket
+                        .as_ref()
+                        .map(|socket| &socket.kind),
+                    Some(Kind::Listening { .. })
+                )
+            };
+            let bound = |index: u32| {
+                self.slots[index as usize]
+                    .socket
+                    .as_ref()
+                    .and_then(|socket| socket.bound)
+                    .map(|bound| *bound.ip())
+            };
+            let exact = indices
+                .iter()
+                .filter(listening)
+                .find(|&&index| bound(index) == Some(*local.ip()));
+            exact
+                .or_else(|| {
+                    indices
+                        .iter()
+                        .filter(listening)
+                        .find(|&&index| bound(index) == Some(Ipv4Addr::UNSPECIFIED))
+                })
+                .copied()
+        });
+        match listener {
+            Some(listener) if flags.contains(Flags::SYN) && !flags.contains(Flags::ACK) => {
+                self.answer_syn(listener, local, remote, segment, segment_limit, now, emit)
+            }
+            // A segment for no connection draws a reset (RFC 9293, section 3.10.7.1), except at a listener, where only an acknowledgment does (section 3.10.7.2).
+            Some(_) if !flags.contains(Flags::ACK) => {}
+            _ => {
+                let reset = if flags.contains(Flags::ACK) {
+                    Header {
+                        sequence: segment.acknowledgment,
+                        flags: Flags::RST,
+                        ..Header::default()
+                    }
+                } else {
+                    let length = payload.len()
+                        + usize::from(flags.contains(Flags::SYN))
+                        + usize::from(flags.contains(Flags::FIN));
+                    Header {
+                        acknowledgment: segment.sequence + length as u32,
+                        flags: Flags::RST | Flags::ACK,
+                        ..Header::default()
+                    }
+                };
+                let reset = Header {
+                    source_port: local.port(),
+                    destination_port: remote.port(),
+                    ..reset
+                };
+                emit(local, remote, &reset, &[]);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn answer_syn(
+        &mut self,
+        listener: u32,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        syn: &Header,
+        segment_limit: usize,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) {
+        let socket = at(&mut self.slots, listener);
+        let nodelay = socket.nodelay;
+        let Kind::Listening {
+            backlog,
+            ready,
+            pending,
+        } = &mut socket.kind
+        else {
+            unreachable!("the caller found a listener");
+        };
+        // A full backlog drops the SYN; the peer sends it again later.
+        if ready.len() + *pending >= *backlog {
+            return;
+        }
+        *pending += 1;
+        let initial = self.initial_sequence(local, remote, now);
+        let mut connection = Connection::accept(local, remote, syn, initial, segment_limit);
+        connection.set_nodelay(nodelay);
+        let index = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(Slot::default());
+            (self.slots.len() - 1) as u32
+        });
+        let mut socket = Socket::new(Kind::Connection {
+            connection: Box::new(connection),
+            origin: Origin::Pending(listener),
+        });
+        // Nobody owns it until it is accepted.
+        socket.open = false;
+        socket.nodelay = nodelay;
+        self.slots[index as usize].socket = Some(socket);
+        self.connections.insert((local, remote), index);
+        self.transmit(index, now, emit);
+    }
+
+    /// Transmit what the connection in slot `index` has to send, then act on its state: hand it to its listener once established, wake its waiters, and forget it once finished and unowned.
+    fn transmit(&mut self, index: u32, now: u64, emit: &mut (impl Emit + ?Sized)) {
+        let socket = at(&mut self.slots, index);
+        let Kind::Connection { connection, origin } = &mut socket.kind else {
+            unreachable!("only connections transmit");
+        };
+        fill(
+            connection,
+            &mut socket.submissions,
+            &mut socket.submitted,
+            &mut self.released,
+        );
+        let (local, remote) = (connection.local, connection.remote);
+        let mut blocked = false;
+        connection.transmit(now, &mut |header, payload| {
+            let sent = emit(local, remote, header, payload);
+            blocked |= !sent;
+            sent
+        });
+        if blocked && !self.blocked.contains(&index) {
+            self.blocked.push(index);
+        }
+        if let Origin::Pending(listener) = *origin {
+            match connection.connected() {
+                Ok(false) => {}
+                Ok(true) => {
+                    *origin = Origin::Ready(listener);
+                    let Kind::Listening { ready, pending, .. } =
+                        &mut at(&mut self.slots, listener).kind
+                    else {
+                        unreachable!(
+                            "a pending connection's listener is listening: closing it forgets its connections"
+                        );
+                    };
+                    *pending -= 1;
+                    ready.push_back(index);
+                    self.wake(listener);
+                }
+                Err(_) => {
+                    *origin = Origin::Owned;
+                    let Kind::Listening { pending, .. } = &mut at(&mut self.slots, listener).kind
+                    else {
+                        unreachable!(
+                            "a pending connection's listener is listening: closing it forgets its connections"
+                        );
+                    };
+                    *pending -= 1;
+                }
+            }
+        }
+        self.wake(index);
+        self.settle(index);
+    }
+
+    /// Forget the connection in slot `index` if it has finished, nobody owns it, and no listener holds it for `accept`.
+    fn settle(&mut self, index: u32) {
+        let socket = at(&mut self.slots, index);
+        let Kind::Connection {
+            connection,
+            origin: Origin::Owned,
+        } = &socket.kind
+        else {
+            return;
+        };
+        if socket.open || !connection.is_finished() {
+            return;
+        }
+        let endpoints = (connection.local, connection.remote);
+        self.connections.remove(&endpoints);
+        self.blocked.retain(|&blocked| blocked != index);
+        self.release_slot(index);
+    }
+
+    /// Transmit again for the connections that found the device full, now that it may have room.
+    pub fn retry_blocked(&mut self, now: u64, emit: &mut (impl Emit + ?Sized)) {
+        for index in core::mem::take(&mut self.blocked) {
+            self.transmit(index, now, emit);
+        }
+    }
+
+    /// Whether some connection waits for room on the device.
+    pub fn is_blocked(&self) -> bool {
+        !self.blocked.is_empty()
+    }
+
+    /// The connections, by slot.
+    fn connections(&self) -> impl Iterator<Item = (u32, &Connection)> {
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            match slot.socket.as_ref().map(|socket| &socket.kind) {
+                Some(Kind::Connection { connection, .. }) => Some((index as u32, &**connection)),
+                _ => None,
+            }
+        })
+    }
+
+    /// Run the timers due at `now`, and transmit what they call for.
+    pub fn poll(&mut self, now: u64, emit: &mut (impl Emit + ?Sized)) {
+        let due: Vec<u32> = self
+            .connections()
+            .filter(|(_, connection)| {
+                connection
+                    .next_deadline()
+                    .is_some_and(|deadline| deadline <= now)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in due {
+            let Kind::Connection { connection, .. } = &mut at(&mut self.slots, index).kind else {
+                unreachable!("found among the connections above");
+            };
+            connection.poll(now);
+            self.transmit(index, now, emit);
+        }
+    }
+
+    /// When `poll` next has work.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.connections()
+            .filter_map(|(_, connection)| connection.next_deadline())
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connects_only_open_sockets() {
+        let mut sockets = TcpSockets::default();
+        let remote = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80);
+        let result = sockets.connect(
+            SocketId::default_for_tests(),
+            remote,
+            Ipv4Addr::LOCALHOST,
+            1460,
+            0,
+            &mut |_, _, _: &Header, _: &[&[u8]]| true,
+        );
+        assert_eq!(result, Err(Error::InvalidSocket));
+    }
+}

@@ -1,0 +1,14 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! TCP (RFC 9293): segments, and the connections and sockets that exchange them.
+
+pub mod connection;
+pub mod header;
+mod sequence;
+mod sockets;
+
+pub use connection::{Connection, State};
+pub use header::{Flags, Header, Options};
+pub use sequence::Sequence;
+pub use sockets::{Emit, Owner, Shutdown, SocketId, TcpSockets};
