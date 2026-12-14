@@ -1,7 +1,11 @@
 //! x86-64 support: boot, CPU registers and instructions, exceptions.
 
+pub mod apic;
 mod boot;
 pub mod exceptions;
+pub mod gdt;
+pub mod smp;
+pub mod switch;
 
 use core::arch::asm;
 
@@ -116,12 +120,58 @@ pub fn halt() {
     unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
 }
 
+/// Enable the instructions that read and write the FS and GS bases directly, which make switching thread-locals cheap.
+pub fn enable_fsgsbase() -> Result<(), &'static str> {
+    if cpuid(7, 0).ebx & 1 == 0 {
+        return Err("the CPU lacks FSGSBASE");
+    }
+    // SAFETY: Setting CR4.FSGSBASE only enables instructions.
+    unsafe {
+        asm!(
+            "mov {tmp}, cr4",
+            "or {tmp}, {bit}",
+            "mov cr4, {tmp}",
+            tmp = out(reg) _,
+            bit = const 1 << 16,
+            options(nomem, nostack),
+        );
+    }
+    Ok(())
+}
+
 /// Set the FS base, which the standard library's thread-locals are addressed from.
 ///
 /// # Safety
 /// `base` must point at a valid thread control block for the running thread.
+#[inline]
 pub unsafe fn set_fs_base(base: u64) {
-    const IA32_FS_BASE: u32 = 0xC000_0100;
-    // SAFETY: Upheld by the caller.
-    unsafe { wrmsr(IA32_FS_BASE, base) };
+    // SAFETY: Upheld by the caller; `enable_fsgsbase` ran on this CPU.
+    unsafe { asm!("wrfsbase {}", in(reg) base, options(nostack, preserves_flags)) };
+}
+
+/// Set the GS base, which addresses this CPU's data.
+///
+/// # Safety
+/// `base` must point at this CPU's data, which must outlive its use.
+pub unsafe fn set_gs_base(base: u64) {
+    // SAFETY: Upheld by the caller; `enable_fsgsbase` ran on this CPU.
+    unsafe { asm!("wrgsbase {}", in(reg) base, options(nostack, preserves_flags)) };
+}
+
+#[inline]
+pub fn gs_base() -> u64 {
+    let base: u64;
+    // SAFETY: Reading the GS base has no side effects.
+    unsafe { asm!("rdgsbase {}", out(reg) base, options(nomem, nostack, preserves_flags)) };
+    base
+}
+
+/// Enable interrupts for exactly one `hlt`, then disable them again.
+///
+/// Threads always run with interrupts disabled: a CPU takes interrupts only here, while idle. `sti` takes effect after the following instruction, so an interrupt that became pending before this call still ends the halt. A separate function, so that no caller keeps data in the red zone that the interrupt frame would overwrite.
+#[inline(never)]
+pub fn wait_for_interrupt() {
+    // SAFETY: The interrupt handlers preserve every register they use and return here.
+    // Not `nomem`: other CPUs change memory while this one halts.
+    unsafe { asm!("sti", "hlt", "cli") };
 }

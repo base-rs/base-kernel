@@ -1,0 +1,276 @@
+//! Milestone 2's checks: threads on every CPU, blocking and waking across CPUs, timed waits, and thread lifetimes. Exits with status 1 if a check fails.
+//!
+//! The target aborts on panic, so a panic in any thread ends the program, as it does under Hermit.
+
+use kernel as _;
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// The x2APIC ID of the CPU running the caller.
+fn apic_id() -> u32 {
+    // CPUID leaf 0xB is available with an x2APIC, which the kernel requires.
+    std::arch::x86_64::__cpuid_count(0xB, 0).edx
+}
+
+fn check(name: &str, passed: bool, detail: String) -> bool {
+    println!("{} {name}: {detail}", if passed { "ok  " } else { "FAIL" });
+    passed
+}
+
+fn main() {
+    let cpus = thread::available_parallelism().unwrap().get();
+    let mut passed = true;
+    println!("{cpus} CPUs");
+
+    // Placement: one thread per CPU, each reporting where it ran.
+    let places: BTreeSet<u32> = (0..cpus)
+        .map(|_| thread::spawn(apic_id))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    passed &= check(
+        "placement",
+        places.len() == cpus,
+        format!("threads ran on {} distinct CPUs", places.len()),
+    );
+
+    // A contended mutex: futex waits and wake-ups across CPUs.
+    let threads = cpus * 2;
+    let increments = 50_000;
+    let counter = Arc::new(Mutex::new(0usize));
+    let start = Instant::now();
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let counter = counter.clone();
+            thread::spawn(move || {
+                for _ in 0..increments {
+                    *counter.lock().unwrap() += 1;
+                }
+            })
+        })
+        .collect();
+    handles
+        .into_iter()
+        .for_each(|handle| handle.join().unwrap());
+    let total = *counter.lock().unwrap();
+    passed &= check(
+        "mutex",
+        total == threads * increments,
+        format!(
+            "{total} increments from {threads} threads in {:?}",
+            start.elapsed()
+        ),
+    );
+
+    // A channel between two threads: every message blocks and wakes.
+    let (requests, receiver) = mpsc::channel::<u64>();
+    let (replies, replies_receiver) = mpsc::channel::<u64>();
+    let echo = thread::spawn(move || {
+        for value in receiver {
+            replies.send(value + 1).unwrap();
+        }
+    });
+    let round_trips = 20_000;
+    let start = Instant::now();
+    let mut correct = true;
+    for value in 0..round_trips {
+        requests.send(value).unwrap();
+        correct &= replies_receiver.recv().unwrap() == value + 1;
+    }
+    let elapsed = start.elapsed();
+    drop(requests);
+    echo.join().unwrap();
+    passed &= check(
+        "channel",
+        correct,
+        format!(
+            "{round_trips} round trips, {:?} each",
+            elapsed / round_trips as u32
+        ),
+    );
+
+    // A condition variable's timeout, with nothing to wake it.
+    let pair = (Mutex::new(false), Condvar::new());
+    let start = Instant::now();
+    let (_guard, result) = pair
+        .1
+        .wait_timeout(pair.0.lock().unwrap(), Duration::from_millis(15))
+        .unwrap();
+    let waited = start.elapsed();
+    passed &= check(
+        "condvar timeout",
+        result.timed_out()
+            && waited >= Duration::from_millis(15)
+            && waited < Duration::from_millis(50),
+        format!("timed out after {waited:?} (15 ms requested)"),
+    );
+
+    // A condition variable notified from another thread.
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let notifier = {
+        let pair = pair.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            *pair.0.lock().unwrap() = true;
+            pair.1.notify_one();
+        })
+    };
+    let start = Instant::now();
+    let (ready, result) = pair
+        .1
+        .wait_timeout_while(pair.0.lock().unwrap(), Duration::from_secs(5), |ready| {
+            !*ready
+        })
+        .unwrap();
+    let ready = *ready;
+    notifier.join().unwrap();
+    passed &= check(
+        "condvar notify",
+        ready && !result.timed_out(),
+        format!("woken after {:?} (notified at 5 ms)", start.elapsed()),
+    );
+
+    // Concurrent sleeps overlap rather than add up.
+    let sleepers = cpus * 4;
+    let start = Instant::now();
+    let handles: Vec<_> = (0..sleepers)
+        .map(|_| thread::spawn(|| thread::sleep(Duration::from_millis(10))))
+        .collect();
+    handles
+        .into_iter()
+        .for_each(|handle| handle.join().unwrap());
+    let elapsed = start.elapsed();
+    passed &= check(
+        "sleeps",
+        elapsed < Duration::from_millis(30),
+        format!("{sleepers} threads slept 10 ms each in {elapsed:?}"),
+    );
+
+    // A barrier across every CPU, used repeatedly.
+    let barrier = Arc::new(Barrier::new(cpus));
+    let leaders = Arc::new(AtomicUsize::new(0));
+    let rounds = 1_000;
+    let start = Instant::now();
+    let handles: Vec<_> = (0..cpus)
+        .map(|_| {
+            let (barrier, leaders) = (barrier.clone(), leaders.clone());
+            thread::spawn(move || {
+                for _ in 0..rounds {
+                    if barrier.wait().is_leader() {
+                        leaders.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        })
+        .collect();
+    handles
+        .into_iter()
+        .for_each(|handle| handle.join().unwrap());
+    let leaders = leaders.load(Ordering::Relaxed);
+    passed &= check(
+        "barrier",
+        leaders == rounds,
+        format!(
+            "{rounds} rounds across {cpus} threads in {:?}",
+            start.elapsed()
+        ),
+    );
+
+    // Each thread has its own thread-locals.
+    thread_local!(static VALUE: Cell<usize> = const { Cell::new(0) });
+    VALUE.set(1000);
+    let values: Vec<usize> = (0..cpus)
+        .map(|index| {
+            thread::spawn(move || {
+                VALUE.set(VALUE.get() + index);
+                VALUE.get()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    passed &= check(
+        "thread-locals",
+        values == (0..cpus).collect::<Vec<_>>() && VALUE.get() == 1000,
+        format!("{values:?}"),
+    );
+
+    // Many short threads, so stacks and thread-locals are reused.
+    let count = 2_000;
+    let start = Instant::now();
+    let sum: usize = (0..count)
+        .map(|index| thread::spawn(move || index).join().unwrap())
+        .sum();
+    let elapsed = start.elapsed();
+    passed &= check(
+        "lifetimes",
+        sum == count * (count - 1) / 2,
+        format!(
+            "{count} threads spawned and joined, {:?} each",
+            elapsed / count as u32
+        ),
+    );
+
+    // Threads on every CPU creating threads at once, the case that crashes Hermit's unlocked page-table updates.
+    let creators = cpus * 2;
+    let per_creator = 200;
+    let start = Instant::now();
+    let total: usize = (0..creators)
+        .map(|_| {
+            thread::spawn(move || {
+                (0..per_creator)
+                    .map(|index| thread::spawn(move || index).join().unwrap())
+                    .sum::<usize>()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .sum();
+    passed &= check(
+        "concurrent creation",
+        total == creators * per_creator * (per_creator - 1) / 2,
+        format!(
+            "{} threads created by {creators} threads at once in {:?}",
+            creators * per_creator,
+            start.elapsed()
+        ),
+    );
+
+    // A recursion deeper than the default 1 MiB stack allows runs on a requested 8 MiB stack.
+    fn depth(level: u64) -> u64 {
+        let padding = std::hint::black_box([level; 64]);
+        if level == 0 {
+            0
+        } else {
+            1 + depth(level - 1) + padding[63] - level
+        }
+    }
+    let deep = thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| depth(3_000))
+        .unwrap()
+        .join()
+        .unwrap();
+    passed &= check(
+        "large stack",
+        deep == 3_000,
+        format!("recursed {deep} levels"),
+    );
+
+    println!(
+        "{}",
+        if passed {
+            "all checks passed"
+        } else {
+            "some checks FAILED"
+        }
+    );
+    std::process::exit(if passed { 0 } else { 1 });
+}

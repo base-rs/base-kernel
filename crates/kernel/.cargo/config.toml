@@ -1,7 +1,0 @@
-# Applies when Cargo runs inside crates/kernel: build for the Hermit target as a static executable at 2 MiB, which PVH booting needs, and boot examples in QEMU.
-[build]
-target = "x86_64-unknown-hermit"
-
-[target.x86_64-unknown-hermit]
-rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--image-base=0x200000"]
-runner = "./run.sh"

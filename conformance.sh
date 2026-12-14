@@ -12,16 +12,20 @@ cd "$(dirname "$0")"
 FILTER="${1:-}"
 TIMEOUT="${CONFORMANCE_TIMEOUT:-60}"
 LOGS="target/conformance"
+
+# The suites run against `HermitSelector`: build with the `hermit` feature in a target directory of its own, with an empty `RUSTFLAGS`, which replaces `.cargo/config.toml`'s flags for our kernel, since Hermit's loader needs position-independent images.
+export RUSTFLAGS=""
+export CARGO_TARGET_DIR="target/hermit"
 mkdir -p "$LOGS"
 
 # The `hermit` build script shares one kernel build directory between kernel sources and does not watch `HERMIT_MANIFEST_DIR`, so a kernel built from other sources would be reused. Rebuild it whenever another source is selected.
 if [ -n "${HERMIT_MANIFEST_DIR:-}" ]; then
-	rm -rf target/x86_64-unknown-hermit/debug/hermit-kernel
+	rm -rf target/hermit/x86_64-unknown-hermit/debug/hermit-kernel
 	cargo clean -p hermit --target x86_64-unknown-hermit >/dev/null 2>&1
 fi
 
 # Hermit's loopback device, addressed by the kernel command line, carries the suites' loopback connections.
-TEST=$(cargo test --no-run --no-default-features --target x86_64-unknown-hermit --test conformance \
+TEST=$(cargo test --no-run --no-default-features --features hermit --target x86_64-unknown-hermit --test conformance \
 	--message-format=json 2>/dev/null |
 	python3 -I -c 'import json, sys
 for line in sys.stdin:

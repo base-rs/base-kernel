@@ -1,0 +1,81 @@
+//! Futexes: threads waiting for a 32-bit word to change, kept in a table of locked buckets hashed by address.
+
+use super::{Thread, current, scheduler};
+use crate::time;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+use hermit_abi::errno;
+use spin::Mutex;
+
+struct Waiter {
+    address: usize,
+    thread: Arc<Thread>,
+}
+
+const BUCKETS: usize = 64;
+
+static TABLE: [Mutex<Vec<Waiter>>; BUCKETS] = [const { Mutex::new(Vec::new()) }; BUCKETS];
+
+fn bucket(address: usize) -> &'static Mutex<Vec<Waiter>> {
+    // Fibonacci hashing of the word index.
+    let hash = ((address >> 2) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
+    &TABLE[hash as usize % BUCKETS]
+}
+
+/// Wait while `*address == expected`, until woken or until the monotonic clock reaches `deadline`. Returns 0 when woken (possibly spuriously), `-EAGAIN` if the value differed, or `-ETIMEDOUT`.
+///
+/// # Safety
+/// `address` must be a valid, aligned futex word.
+pub unsafe fn wait(address: *mut u32, expected: u32, deadline: Option<u64>) -> i32 {
+    let thread = current();
+    let key = address as usize;
+    {
+        let mut waiters = bucket(key).lock();
+        // SAFETY: Upheld by the caller.
+        if unsafe { AtomicU32::from_ptr(address) }.load(Ordering::SeqCst) != expected {
+            return -errno::EAGAIN;
+        }
+        waiters.push(Waiter {
+            address: key,
+            thread: thread.clone(),
+        });
+    }
+    scheduler::park(deadline);
+    let mut waiters = bucket(key).lock();
+    match waiters
+        .iter()
+        .position(|waiter| Arc::ptr_eq(&waiter.thread, &thread))
+    {
+        // Still waiting: the deadline passed, or the wake-up was spurious.
+        Some(index) => {
+            waiters.remove(index);
+            match deadline {
+                Some(deadline) if time::monotonic_nanoseconds() >= deadline => -errno::ETIMEDOUT,
+                _ => 0,
+            }
+        }
+        None => 0,
+    }
+}
+
+/// Wake up to `count` threads waiting on `address`, in the order they began waiting. Returns how many were woken.
+pub fn wake(address: *mut u32, count: usize) -> usize {
+    let key = address as usize;
+    let mut woken = Vec::new();
+    {
+        let mut waiters = bucket(key).lock();
+        let mut index = 0;
+        while index < waiters.len() && woken.len() < count {
+            if waiters[index].address == key {
+                woken.push(waiters.remove(index).thread);
+            } else {
+                index += 1;
+            }
+        }
+    }
+    for thread in &woken {
+        scheduler::unpark(thread);
+    }
+    woken.len()
+}

@@ -84,13 +84,19 @@ The image is the application's static PIE ELF with a PVH note, booted directly b
 
 ### CPUs, interrupts and time (`kernel::arch`, `kernel::time`)
 
-- SMP start-up through the x2APIC with INIT-SIPI; per-CPU data reached through `gs`.
-- Interrupts: per-CPU IDT entries on IST stacks; MSI-X vectors routed to the CPU that owns each device queue; IPIs to wake a halted CPU or to forward work.
+- SMP start-up through the x2APIC with INIT-SIPI, from the CPUs in ACPI's MADT, through a real-mode trampoline copied to `0x8000`; per-CPU data reached through `gs`.
+- Interrupts: threads run with interrupts disabled, and a CPU enables them only in its idle loop, for one `sti; hlt`. An interrupt therefore never lands in application code, so its red zone and vector registers never need saving, kernel locks need no interrupt masking, and the handlers only acknowledge the interrupt. Faults that may come from a broken stack (NMI, double fault, page fault, machine check) run on a per-CPU IST stack. Later: MSI-X vectors routed to the CPU that owns each device queue; IPIs to wake a halted CPU or to forward work.
 - Time: the invariant TSC as the monotonic clock, calibrated from the hypervisor (kvmclock or CPUID); the TSC-deadline timer for per-CPU wake-ups; wall-clock time from kvmclock. Timers stay in Native's per-worker queues; the kernel only needs "wake this CPU at time T".
 
 ### Threads (`kernel::thread`)
 
-Few threads: one Native worker per CPU, plus blocking-pool threads. Each thread is placed on a CPU when created, round-robin unless the creator names one, and stays there. Each CPU has a run queue and switches only when its running thread blocks, on a futex or a driver wait, or when a tick preempts it, which is armed only while more than one thread is runnable on that CPU. Futexes are a hash of wait queues keyed by address. An idle CPU halts with interrupts enabled.
+Few threads: one Native worker per CPU, plus blocking-pool threads. Each thread is placed on a CPU when created, round-robin unless the creator names one, and stays there. Each CPU has a run queue and switches only when its running thread blocks, on a futex, a sleep, a join or a driver wait. Later, a tick will preempt, armed only while more than one thread is runnable on that CPU; until then a thread that never blocks delays the others on its CPU. Futexes are a hash of wait queues keyed by address.
+
+Blocking is `park` and `unpark`, with `std::thread::park`'s semantics. A blocked thread switches to its CPU's idle loop, which runs the next ready thread, fires due timers, or waits. Because only a thread's own CPU runs it, a parking thread has always finished switching away before it can be resumed, so a wake-up needs no handshake with the switch. Making a thread ready on a halted CPU sends that CPU an IPI.
+
+An idle CPU polls its queue for 50 µs before halting, since waking a halted virtual CPU costs a VM exit on both sides; while it polls, other CPUs give it work without an IPI. This brought a cross-CPU channel round trip from 18 µs to 1.7 µs, in line with a round trip between threads on one CPU.
+
+Thread stacks are fixed 64 MiB slots in a virtual region above RAM, mapped from the top down with 4 KiB pages and an unmapped guard below. A finished thread's slot, with its memory, goes to the next thread, and mappings are only added, never removed, so no CPU needs a TLB shootdown; Hermit's equivalent race, unlocked page-table updates during concurrent thread creation, cannot occur.
 
 ### Devices (`kernel::drivers`)
 
@@ -155,7 +161,7 @@ Device drivers live under `kernel/src/drivers/`; protocol implementations live i
 Each milestone ends with something that runs in QEMU and a measurement or test that shows it.
 
 1. **Boot.** PVH entry, long mode, identity map, serial, heap, `runtime_entry`, TLS, exit: a standard-library "hello" runs. *Done*: `crates/kernel`, `cargo run --example hello` there; a 107 KiB image runs from QEMU start to exit in about 110 ms, including a 20 ms sleep, and `sys_clock_gettime` inlines away entirely in release builds.
-2. **Threads and time.** SMP start-up, run queues, futexes, stacks, TSC clock and deadlines: Native's smoke example runs on all CPUs.
+2. **Threads and time.** SMP start-up, run queues, futexes, stacks, TSC clock and deadlines: Native's smoke example runs on all CPUs. *Done*: `KernelSelector` in `src/selector/`; `./test.sh` passes up to 8 CPUs, and soak runs pass at 16, 24 and 32.
 3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping.
 4. **UDP and IP.** Ethernet, ARP, IPv4, ICMP, UDP, the selector's packet handles: the datagram conformance suites pass.
 5. **TCP, one shard.** Our TCP with copying buffers on a single queue: the stream conformance suites pass, and the echo and HTTP benchmarks run against Linux.

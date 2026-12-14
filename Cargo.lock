@@ -55,6 +55,7 @@ dependencies = [
  "futures-lite",
  "hermit",
  "hermit-abi",
+ "kernel",
  "libc",
 ]
 

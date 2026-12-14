@@ -1,0 +1,82 @@
+//! Per-CPU data, addressed through each CPU's GS base.
+
+use crate::arch;
+use crate::thread::Thread;
+use crate::thread::scheduler::Queue;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::cell::{Cell, UnsafeCell};
+use core::sync::atomic::{AtomicU8, AtomicU64};
+use spin::{Mutex, Once};
+
+pub struct Cpu {
+    pub index: usize,
+    pub apic_id: u32,
+    /// Runnable threads and timed waits, for the threads placed on this CPU.
+    pub(crate) queue: Mutex<Queue>,
+    /// `scheduler::BUSY`, `POLLING` or `HALTED`: whether giving this CPU work needs an interrupt. Changed to `POLLING` and `HALTED` only under `queue`.
+    pub(crate) idle: AtomicU8,
+    /// Counts threads made ready, so that a polling idle loop sees new work without taking `queue`.
+    pub(crate) enqueued: AtomicU64,
+    /// The idle loop's saved stack pointer, while a thread runs.
+    pub(crate) idle_stack_pointer: UnsafeCell<u64>,
+    /// The running thread, which the idle loop keeps alive; null in the idle loop.
+    pub(crate) current: Cell<*const Thread>,
+}
+
+// SAFETY: `idle_stack_pointer` and `current` are accessed only by their own CPU; everything else is synchronized.
+unsafe impl Sync for Cpu {}
+
+// SAFETY: As for `Sync`: the table is built on the boot CPU, and each CPU uses its own cells.
+unsafe impl Send for Cpu {}
+
+static CPUS: Once<Box<[Cpu]>> = Once::new();
+
+/// Record the CPUs by x2APIC ID, the boot CPU first.
+pub fn init(apic_ids: Vec<u32>) {
+    CPUS.call_once(|| {
+        apic_ids
+            .into_iter()
+            .enumerate()
+            .map(|(index, apic_id)| Cpu {
+                index,
+                apic_id,
+                queue: Mutex::new(Queue::new()),
+                idle: AtomicU8::new(0),
+                enqueued: AtomicU64::new(0),
+                idle_stack_pointer: UnsafeCell::new(0),
+                current: Cell::new(core::ptr::null()),
+            })
+            .collect()
+    });
+}
+
+pub fn all() -> &'static [Cpu] {
+    CPUS.get().map_or(&[], |cpus| cpus)
+}
+
+pub fn count() -> usize {
+    all().len().max(1)
+}
+
+/// Make `cpu` the running CPU's data.
+///
+/// # Safety
+/// Call once on each CPU, with that CPU's entry, after `arch::enable_fsgsbase`.
+pub unsafe fn enter(cpu: &'static Cpu) {
+    // SAFETY: The CPU table lives for the rest of the run.
+    unsafe { arch::set_gs_base(cpu as *const Cpu as u64) };
+}
+
+/// The running CPU's data.
+#[inline]
+pub fn current() -> &'static Cpu {
+    // SAFETY: `enter` set the GS base to this CPU's entry, which lives for the rest of the run.
+    unsafe { &*(arch::gs_base() as *const Cpu) }
+}
+
+/// The running CPU's index.
+#[inline]
+pub fn current_index() -> usize {
+    current().index
+}

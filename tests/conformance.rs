@@ -2,7 +2,7 @@
 //!
 //! Build without the `virtio-net` feature, so that Hermit uses its loopback device, and boot with `ip=127.0.0.1/8`. Hermit aborts on panic, so run one case per boot; see `conformance.sh`.
 
-#![cfg(target_os = "hermit")]
+#![cfg(all(target_os = "hermit", feature = "hermit"))]
 
 use base_kernel::{HermitSocket, NativeExecutorOptions, Scheduler};
 use base_scheduler::{

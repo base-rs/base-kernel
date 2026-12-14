@@ -30,7 +30,7 @@ fn main() {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
     );
     println!(
-        "thread spawn before milestone 2: {:?}",
-        std::thread::Builder::new().spawn(|| ()).map(|_| ())
+        "a thread returned {:?}",
+        std::thread::spawn(|| 6 * 7).join()
     );
 }

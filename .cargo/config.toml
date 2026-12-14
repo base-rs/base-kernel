@@ -1,0 +1,7 @@
+# Our kernel's images: built for the Hermit target as static executables linked at 2 MiB, which PVH booting needs, and booted in QEMU by `cargo run`. Builds for the Hermit kernel (the `hermit` feature) set an empty `RUSTFLAGS`, which replaces these flags, since Hermit's loader needs position-independent images; see `conformance.sh`.
+[build]
+target = "x86_64-unknown-hermit"
+
+[target.x86_64-unknown-hermit]
+rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--image-base=0x200000"]
+runner = "crates/kernel/run.sh"

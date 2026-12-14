@@ -143,3 +143,29 @@ pub fn monotonic_nanoseconds() -> u64 {
 pub fn realtime_nanoseconds() -> u64 {
     WALL_BASE.load(Ordering::Relaxed) + monotonic_nanoseconds()
 }
+
+/// The TSC value at which the monotonic clock reads `nanoseconds`, for the TSC-deadline timer.
+pub fn tsc_at(nanoseconds: u64) -> u64 {
+    let base = NANOSECONDS_BASE.load(Ordering::Relaxed);
+    let multiplier = MULTIPLIER.load(Ordering::Relaxed).max(1);
+    let delta = u128::from(nanoseconds.saturating_sub(base));
+    // Invert `nanoseconds = ((tsc << shift) * multiplier) >> 32`, rounding up so the deadline is never early.
+    let shifted = ((delta << 32) + u128::from(multiplier) - 1) / u128::from(multiplier);
+    let shift = SHIFT.load(Ordering::Relaxed) as u8 as i8;
+    let ticks = if shift >= 0 {
+        shifted >> shift
+    } else {
+        shifted << -shift
+    };
+    TSC_BASE
+        .load(Ordering::Relaxed)
+        .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
+}
+
+/// Busy-wait for `nanoseconds`, for start-up delays before threads run.
+pub fn spin_for(nanoseconds: u64) {
+    let deadline = monotonic_nanoseconds().saturating_add(nanoseconds);
+    while monotonic_nanoseconds() < deadline {
+        core::hint::spin_loop();
+    }
+}

@@ -7,6 +7,12 @@
 //!
 //! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response.
 
+// The shared code serves the Hermit and Linux guests; our kernel has no sockets until the network milestones.
+#![cfg_attr(
+    not(any(feature = "hermit", target_os = "linux")),
+    allow(dead_code, unused_imports)
+)]
+
 use base_scheduler::{
     Cancellation, SocketAccept, SocketBind, SocketClose, SocketDomain, SocketListen, SocketOpen,
     SocketSetOption, SocketStreamReader, SocketStreamReading, SocketStreamWriter,
@@ -174,7 +180,7 @@ where
     }
 }
 
-#[cfg(target_os = "hermit")]
+#[cfg(all(target_os = "hermit", feature = "hermit"))]
 fn main() -> io::Result<()> {
     let arguments = arguments()?;
     let scheduler = Arc::new(base_kernel::scheduler(
@@ -218,9 +224,11 @@ fn main() -> io::Result<()> {
     scheduler.block_on(serve(scheduler.clone(), arguments.mode, arguments.port))
 }
 
-#[cfg(not(any(target_os = "hermit", target_os = "linux")))]
+#[cfg(not(any(all(target_os = "hermit", feature = "hermit"), target_os = "linux")))]
 fn main() {
-    eprintln!("Build this example for x86_64-unknown-hermit or Linux.");
+    eprintln!(
+        "Build this example for Linux, or for x86_64-unknown-hermit with the `hermit` feature: it uses Hermit's sockets."
+    );
 }
 
 /// The work of an init system that the benchmark guest needs: device nodes, the virtio network driver and an address.

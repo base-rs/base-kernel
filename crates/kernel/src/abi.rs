@@ -2,12 +2,11 @@
 //!
 //! Each is defined with the types `hermit-abi` declares, so that the standard library's calls match exactly and inline under LTO. Failures return negative errno values, which the standard library turns into `io::Error`.
 //!
-//! Milestone 1 runs one thread: thread creation fails, and a wait that no other thread could end stops the machine.
 
 // Each function's safety contract is that of the C function or `hermit-abi` declaration it implements.
 #![allow(clippy::missing_safety_doc)]
 
-use crate::{console, exit, memory, time};
+use crate::{console, cpu, exit, memory, thread, time};
 use core::alloc::Layout;
 use core::ffi::{c_char, c_void};
 use hermit_abi::{
@@ -225,23 +224,18 @@ pub unsafe extern "C" fn sys_read_entropy(buffer: *mut u8, length: usize, _flags
     length as isize
 }
 
-/// Wait until the monotonic clock reaches `deadline`.
-fn wait_until(deadline: u64) {
-    while time::monotonic_nanoseconds() < deadline {
-        core::hint::spin_loop();
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn sys_usleep(microseconds: u64) {
-    wait_until(time::monotonic_nanoseconds().saturating_add(microseconds.saturating_mul(1000)));
+    thread::sleep_until(
+        time::monotonic_nanoseconds().saturating_add(microseconds.saturating_mul(1000)),
+    );
 }
 
 // Threads.
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sys_available_parallelism() -> usize {
-    1
+    cpu::count()
 }
 
 #[unsafe(no_mangle)]
@@ -251,48 +245,48 @@ pub unsafe extern "C" fn sys_futex_wait(
     timeout: *const timespec,
     flags: u32,
 ) -> i32 {
+    let deadline = (!timeout.is_null()).then(|| {
+        // SAFETY: The caller provides a valid timeout.
+        let timeout = from_timespec(unsafe { &*timeout });
+        if flags & FUTEX_RELATIVE_TIMEOUT != 0 {
+            time::monotonic_nanoseconds().saturating_add(timeout)
+        } else {
+            timeout
+        }
+    });
     // SAFETY: The caller provides a valid futex word.
-    if unsafe { core::ptr::read_volatile(address) } != expected {
-        return -errno::EAGAIN;
-    }
-    if timeout.is_null() {
-        // With one thread, nothing can wake this wait.
-        console::write(
-            b"base-kernel: deadlock: the only thread waits on a futex without a timeout\n",
-        );
-        exit::exit(exit::ABORT_STATUS);
-    }
-    // SAFETY: The caller provides a valid timeout.
-    let timeout = from_timespec(unsafe { &*timeout });
-    let deadline = if flags & FUTEX_RELATIVE_TIMEOUT != 0 {
-        time::monotonic_nanoseconds().saturating_add(timeout)
-    } else {
-        timeout
-    };
-    wait_until(deadline);
-    -errno::ETIMEDOUT
+    unsafe { thread::futex::wait(address, expected, deadline) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sys_futex_wake(_address: *mut u32, _count: i32) -> i32 {
-    0
+pub extern "C" fn sys_futex_wake(address: *mut u32, count: i32) -> i32 {
+    thread::futex::wake(address, usize::try_from(count).unwrap_or(0)) as i32
 }
 
-/// Thread creation fails until threads arrive with milestone 2; the standard library reports it as an error.
+/// Returns the new thread's ID, or 0 if it could not be created, which the standard library reports as an error.
 #[unsafe(no_mangle)]
 pub extern "C" fn sys_spawn2(
-    _function: extern "C" fn(usize),
-    _argument: usize,
+    function: extern "C" fn(usize),
+    argument: usize,
     _priority: u8,
-    _stack_size: usize,
-    _core: isize,
+    stack_size: usize,
+    core: isize,
 ) -> Tid {
-    0
+    thread::spawn(function, argument, stack_size, core).unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sys_join(_thread: Tid) -> i32 {
-    -errno::ESRCH
+pub extern "C" fn sys_join(thread: Tid) -> i32 {
+    if thread::join(thread) {
+        0
+    } else {
+        -errno::ESRCH
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sys_yield() {
+    thread::scheduler::yield_now();
 }
 
 // Networking through `std::net` is not provided: servers use the scheduler capabilities.

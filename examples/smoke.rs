@@ -1,4 +1,4 @@
-//! Check that Native's executor, timers and shutdown run on Hermit.
+//! Check that Native's executor, timers and shutdown run, with tasks on every CPU.
 
 #[cfg(target_os = "hermit")]
 fn main() -> std::io::Result<()> {
@@ -23,6 +23,30 @@ fn main() -> std::io::Result<()> {
         "smoke: task returned {sum} after {:?}.",
         scheduler.now() - started
     );
+
+    // Tasks that each occupy a worker for a millisecond spread across the workers, and so across the CPUs.
+    let tasks: Vec<_> = (0..scheduler.worker_count() * 8)
+        .map(|_| {
+            scheduler
+                .spawn(async {
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_millis(1) {
+                        std::hint::spin_loop();
+                    }
+                    // The x2APIC ID of the CPU running this task.
+                    std::arch::x86_64::__cpuid_count(0xB, 0).edx
+                })
+                .expect("spawn")
+        })
+        .collect();
+    let cpus: std::collections::BTreeSet<u32> = scheduler.block_on(async {
+        let mut cpus = std::collections::BTreeSet::new();
+        for task in tasks {
+            cpus.insert(task.await.expect("task"));
+        }
+        cpus
+    });
+    println!("smoke: tasks ran on {} CPUs.", cpus.len());
 
     scheduler.block_on(scheduler.shutdown());
     println!("smoke: shut down.");

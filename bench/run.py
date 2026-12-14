@@ -40,7 +40,13 @@ def run(command, **options):
 
 
 def build(kernel_release):
-    run(["cargo", "build", "--release", "--target", "x86_64-unknown-hermit", "--example", "bench"], cwd=ROOT)
+    # Hermit's build: its feature, its own target directory, and an empty RUSTFLAGS, which replaces .cargo/config.toml's flags for our kernel, since Hermit's loader needs position-independent images.
+    run(
+        ["cargo", "build", "--release", "--target", "x86_64-unknown-hermit", "--example", "bench",
+         "--no-default-features", "--features", "virtio-net"],
+        cwd=ROOT,
+        env={**os.environ, "RUSTFLAGS": "", "CARGO_TARGET_DIR": str(ROOT / "target/hermit")},
+    )
     run(
         ["cargo", "build", "--release", "--target", "x86_64-unknown-linux-gnu", "--example", "bench"],
         cwd=ROOT,
@@ -59,7 +65,7 @@ def build(kernel_release):
         ],
     )
     return {
-        "hermit": ROOT / "target/x86_64-unknown-hermit/release/examples/bench",
+        "hermit": ROOT / "target/hermit/x86_64-unknown-hermit/release/examples/bench",
         "initramfs": initramfs,
         "client": SCHEDULER / "target/release/base-scheduler-benchmark-echo",
     }

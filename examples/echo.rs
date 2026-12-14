@@ -1,6 +1,6 @@
 //! A TCP echo server: each connection's task returns what it reads until the peer ends its output.
 
-#[cfg(target_os = "hermit")]
+#[cfg(all(target_os = "hermit", feature = "hermit"))]
 fn main() -> std::io::Result<()> {
     use base_scheduler::{
         Cancellation, SocketAccept, SocketBind, SocketClose, SocketDomain, SocketListen,
@@ -71,7 +71,9 @@ fn main() -> std::io::Result<()> {
     })
 }
 
-#[cfg(not(target_os = "hermit"))]
+#[cfg(not(all(target_os = "hermit", feature = "hermit")))]
 fn main() {
-    eprintln!("Build this example for x86_64-unknown-hermit.");
+    eprintln!(
+        "Build this example for x86_64-unknown-hermit with the `hermit` feature: it uses Hermit's sockets."
+    );
 }

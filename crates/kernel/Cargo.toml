@@ -10,4 +10,4 @@ description = "The base-kernel kernel: boot, memory, threads, time and devices, 
 # The types of the functions the standard library calls, at the version it was built with.
 hermit-abi = "=0.5.2"
 talc = { version = "5.2", default-features = false }
-spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
+spin = { version = "0.12", default-features = false, features = ["spin_mutex", "once"] }

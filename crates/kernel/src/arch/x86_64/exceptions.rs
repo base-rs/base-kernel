@@ -1,4 +1,4 @@
-//! The exception table: every CPU exception prints the fault and stops the virtual machine. Interrupts and recoverable faults come with later milestones.
+//! The interrupt descriptor table: every CPU exception prints the fault and stops the virtual machine, and the APIC's vectors (`apic`) acknowledge their interrupt and return to the idle loop.
 
 use super::read_cr2;
 use core::mem::size_of;
@@ -144,6 +144,25 @@ exception_common:
     mov rdi, rsp
     call exception_handler
     ud2
+
+    # Taken only at `wait_for_interrupt`'s `hlt`: acknowledge and return.
+    .global apic_interrupt
+apic_interrupt:
+    push rax
+    push rcx
+    push rdx
+    mov ecx, 0x80B
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+
+    .global spurious_interrupt
+spurious_interrupt:
+    iretq
     .popsection
 
     .pushsection .rodata.exceptions, "a"
@@ -251,16 +270,32 @@ const NAMES: [&str; 32] = [
 #[unsafe(no_mangle)]
 extern "C" fn exception_handler(frame: &Frame) -> ! {
     let vector = frame.vector as usize;
+    let address = read_cr2();
+    // The GS base addresses this CPU's data once `cpu::enter` has run.
+    let cpu = if super::gs_base() != 0 {
+        crate::cpu::current_index() as isize
+    } else {
+        -1
+    };
+    let stacks =
+        crate::memory::STACK_REGION..crate::memory::STACK_REGION + crate::memory::STACK_REGION_SIZE;
+    let note = if vector == 14 && stacks.contains(&address) {
+        ": a thread overflowed its stack"
+    } else {
+        ""
+    };
     crate::console::print_fmt(format_args!(
-        "\nbase-kernel: {} (vector {}, error {:#x}) at rip {:#x}, rsp {:#x}, cr2 {:#x}\n\
+        "\nbase-kernel: cpu {}: {}{} (vector {}, error {:#x}) at rip {:#x}, rsp {:#x}, cr2 {:#x}\n\
          rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rbp {:#x}\n\
          r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}\n",
+        cpu,
         NAMES.get(vector).copied().unwrap_or("interrupt"),
+        note,
         vector,
         frame.error,
         frame.rip,
         frame.rsp,
-        read_cr2(),
+        address,
         frame.rax,
         frame.rbx,
         frame.rcx,
@@ -297,39 +332,64 @@ struct Gate {
     reserved: u32,
 }
 
-static IDT: crate::BootCell<[Gate; 32]> = crate::BootCell::new(
-    [Gate {
-        offset_low: 0,
-        selector: 0,
-        options: 0,
-        offset_middle: 0,
-        offset_high: 0,
-        reserved: 0,
-    }; 32],
-);
+const EMPTY_GATE: Gate = Gate {
+    offset_low: 0,
+    selector: 0,
+    options: 0,
+    offset_middle: 0,
+    offset_high: 0,
+    reserved: 0,
+};
 
-/// Install the exception table on this CPU.
+static IDT: crate::BootCell<[Gate; 256]> = crate::BootCell::new([EMPTY_GATE; 256]);
+
+/// An interrupt gate (interrupts stay disabled) to `handler`, on interrupt stack `stack` if nonzero.
+fn gate(handler: u64, stack: u16) -> Gate {
+    Gate {
+        offset_low: handler as u16,
+        selector: super::gdt::CODE_SELECTOR,
+        options: 0x8E00 | stack, // present, ring 0, interrupt gate
+        offset_middle: (handler >> 16) as u16,
+        offset_high: (handler >> 32) as u32,
+        reserved: 0,
+    }
+}
+
+/// Build the table on the boot CPU and load it.
 pub fn init() {
     unsafe extern "C" {
         static exception_stubs: [u64; 32];
+        fn apic_interrupt();
+        fn spurious_interrupt();
     }
     // SAFETY: Called once on the boot CPU before other CPUs start; the stubs are defined above.
     unsafe {
         let idt = &mut *IDT.get();
-        for (gate, &stub) in idt.iter_mut().zip(exception_stubs.iter()) {
-            *gate = Gate {
-                offset_low: stub as u16,
-                selector: 0x08,
-                options: 0x8E00, // present, ring 0, interrupt gate
-                offset_middle: (stub >> 16) as u16,
-                offset_high: (stub >> 32) as u32,
-                reserved: 0,
+        for (vector, (entry, &stub)) in idt.iter_mut().zip(exception_stubs.iter()).enumerate() {
+            // Faults that may come from a broken stack run on the CPU's fault stack: non-maskable interrupt, double fault, page fault, machine check.
+            let stack = if matches!(vector, 2 | 8 | 14 | 18) {
+                super::gdt::FAULT_STACK
+            } else {
+                0
             };
+            *entry = gate(stub, stack);
         }
-        let pointer = Pointer {
-            limit: (size_of::<[Gate; 32]>() - 1) as u16,
-            base: idt.as_ptr() as u64,
-        };
-        core::arch::asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
+        idt[usize::from(super::apic::TIMER_VECTOR)] = gate(apic_interrupt as *const () as u64, 0);
+        idt[usize::from(super::apic::WAKE_VECTOR)] = gate(apic_interrupt as *const () as u64, 0);
+        idt[usize::from(super::apic::SPURIOUS_VECTOR)] =
+            gate(spurious_interrupt as *const () as u64, 0);
     }
+    load();
+}
+
+/// Load the table on this CPU.
+pub fn load() {
+    let pointer = Pointer {
+        limit: (size_of::<[Gate; 256]>() - 1) as u16,
+        base: IDT.get() as u64,
+    };
+    // SAFETY: The table is static and complete before any CPU loads it.
+    unsafe {
+        core::arch::asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags))
+    };
 }

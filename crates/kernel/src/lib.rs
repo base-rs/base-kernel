@@ -1,16 +1,21 @@
 //! The base-kernel kernel: boot, memory, threads, time and devices, compiled into the application for `x86_64-unknown-hermit`.
 //!
-//! The image boots through PVH (`arch::x86_64::boot`), builds the identity map and heap, sets up the main thread's thread-locals, and enters the standard library, which runs `main`. The standard library reaches the kernel through the functions in `abi`. See `context/architecture.md`.
+//! The image boots through PVH (`arch::x86_64::boot`), builds the identity map and heap, makes the boot code the main thread (`thread`), starts the other CPUs into their idle loops, and enters the standard library, which runs `main`. The standard library reaches the kernel through the functions in `abi`. See `context/architecture.md`.
 
 #![no_std]
 
+extern crate alloc;
+
 pub mod abi;
+pub mod acpi;
 #[path = "arch/x86_64/mod.rs"]
 pub mod arch;
 pub mod boot_info;
 pub mod console;
+pub mod cpu;
 pub mod exit;
 pub mod memory;
+pub mod thread;
 pub mod time;
 pub mod tls;
 
@@ -70,11 +75,27 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
     array
 }
 
+/// Called by the startup trampoline on each application processor, in 64-bit mode on its idle stack.
+extern "C" fn application_processor_main(index: usize) -> ! {
+    let setup = || -> Result<(), &'static str> {
+        arch::enable_fsgsbase()?;
+        // SAFETY: `index` is this CPU's entry, and FSGSBASE is enabled.
+        unsafe { cpu::enter(&cpu::all()[index]) };
+        arch::exceptions::load();
+        arch::gdt::init()?;
+        arch::apic::init()
+    };
+    setup().unwrap_or_else(|message| fail(message));
+    arch::smp::STARTED.store(true, core::sync::atomic::Ordering::Release);
+    thread::scheduler::idle_entry(index)
+}
+
 /// Called by the boot code in 64-bit mode, on the boot stack, with the physical address of the PVH start information.
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(start_info: usize) -> ! {
     console::init();
     kprintln!("base-kernel: booting");
+    arch::enable_fsgsbase().unwrap_or_else(|message| fail(message));
     arch::exceptions::init();
     // SAFETY: The boot code passed the PVH start information.
     let info = unsafe { boot_info::read(start_info) }.unwrap_or_else(|message| fail(message));
@@ -84,6 +105,19 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
         time::init().unwrap_or_else(|message| fail(message));
         tls::init();
     }
+    arch::gdt::init().unwrap_or_else(|message| fail(message));
+    arch::apic::disable_legacy_pic();
+    arch::apic::init().unwrap_or_else(|message| fail(message));
+    // SAFETY: The ACPI tables are below 4 GiB, which is identity-mapped.
+    let mut apic_ids = unsafe { acpi::cpus(info.rsdp) }.unwrap_or_else(|message| fail(message));
+    let boot_apic_id = arch::apic::id();
+    let Some(boot_position) = apic_ids.iter().position(|&id| id == boot_apic_id) else {
+        fail("the MADT does not list the boot CPU");
+    };
+    apic_ids.swap(0, boot_position);
+    cpu::init(apic_ids);
+    // SAFETY: Entry 0 is the boot CPU's, and FSGSBASE is enabled.
+    unsafe { cpu::enter(&cpu::all()[0]) };
 
     // Kernel parameters come before `--`, and the program's arguments after it. `env=KEY=VALUE` sets an environment variable.
     let command_line = info.command_line;
@@ -103,12 +137,35 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
     let env = c_strings(parameters.filter_map(|word| word.strip_prefix(b"env=")));
     let argc = 1 + arguments.count() as i32;
 
-    let Some(main_thread) = tls::ThreadLocals::new() else {
+    let Some(main_tls) = tls::ThreadLocals::new() else {
         fail("out of memory for the main thread's thread-locals");
     };
-    // SAFETY: The main thread's thread-locals live for the rest of the run.
-    unsafe { main_thread.activate() };
-    core::mem::forget(main_thread);
+    // SAFETY: On the boot CPU, after `cpu::enter`.
+    unsafe { thread::start_main(main_tls) }.unwrap_or_else(|message| fail(message));
+
+    // The boot information has been consumed, so the trampoline may overwrite low memory.
+    for cpu in &cpu::all()[1..] {
+        let Some(stack) = thread::idle_stack() else {
+            fail("out of memory for an idle stack");
+        };
+        // SAFETY: On the boot CPU, one CPU at a time, with the kernel's page table.
+        if !unsafe {
+            arch::smp::start(
+                cpu.apic_id,
+                cpu.index,
+                stack,
+                memory::page_table(),
+                application_processor_main,
+            )
+        } {
+            kprintln!(
+                "base-kernel: cpu {} (APIC {}) did not start",
+                cpu.index,
+                cpu.apic_id
+            );
+            exit::exit(exit::FAULT_STATUS);
+        }
+    }
 
     // SAFETY: The standard library's entry runs `main` and never returns.
     unsafe { runtime_entry(argc, argv, env) }

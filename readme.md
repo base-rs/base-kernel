@@ -1,8 +1,10 @@
 # `base-kernel`
 
-A unikernel for Base's explicit scheduler capabilities: a Rust program built as a bootable image, running `base-scheduler-native`'s executor and timers over a selector supplied by this crate. Stage 1 runs on [Hermit](https://github.com/hermit-os/kernel).
+A unikernel for Base's explicit scheduler capabilities: a Rust program built as a bootable image, running `base-scheduler-native`'s executor and timers over a selector supplied by this crate.
 
-`base_kernel::scheduler(options)` returns a `Scheduler`, which is `NativeScheduler<HermitSelector>`: one Native worker per CPU, each driving one `HermitDriver`. A driver's turn waits in Hermit's `poll` on the descriptors its waiting operations registered, plus an eventfd for wakeups. Operations make the nonblocking call first and wait for readiness only after `WouldBlock`.
+By default the image runs on our own kernel, `crates/kernel` (see [Kernel](#kernel)), and `base_kernel::scheduler(options)` returns `NativeScheduler<KernelSelector>`, with one Native worker per CPU. It has no sockets until the network milestones of [the architecture](context/architecture.md).
+
+The proof of concept that preceded it runs on [Hermit](https://github.com/hermit-os/kernel), with the `hermit` feature. There `Scheduler` is `NativeScheduler<HermitSelector>`: one Native worker per CPU, each driving one `HermitDriver`. A driver's turn waits in Hermit's `poll` on the descriptors its waiting operations registered, plus an eventfd for wakeups. Operations make the nonblocking call first and wait for readiness only after `WouldBlock`.
 
 The selector supports TCP and UDP socket opening, binding, listening, connecting, accepting, shutdown, closing and endpoint addresses, the default heap buffer pool, and bound stream and packet readers and writers. Data passes through Hermit's smoltcp socket buffers, so every transfer is copied; zero-copy needs a selector that owns the network device.
 
@@ -17,12 +19,13 @@ It depends on the `portable-native` branch of `base-scheduler` (`../base-schedul
 
 The kernel is Hermit's main branch at a pinned commit. Released `hermit` crates (0.13.2 and earlier) panic with loaders from v0.5.7, which map RAM with huge pages that those kernels try to remap; use loader v0.5.6 with them.
 
-## Build and run
+## Build and run on Hermit
 
-Build with `rustup`'s `cargo` on the `PATH`, so that the kernel's build honors its own toolchain file:
+Build with `rustup`'s `cargo` on the `PATH`, so that the kernel's build honors its own toolchain file. Hermit builds select the `hermit` feature (`virtio-net` includes it), and set an empty `RUSTFLAGS`, which replaces `.cargo/config.toml`'s flags for our kernel, since Hermit's loader needs position-independent images; a target directory of their own avoids rebuilding everything when switching:
 
 ```bash
-cargo build --release --target x86_64-unknown-hermit --examples
+export RUSTFLAGS="" CARGO_TARGET_DIR=target/hermit
+cargo build --release --examples --no-default-features --features virtio-net
 ```
 
 `smoke` checks tasks, timers and shutdown:
@@ -32,7 +35,7 @@ qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 512M \
     -display none -serial stdio \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -kernel hermit-loader-x86_64-multiboot \
-    -initrd target/x86_64-unknown-hermit/release/examples/smoke
+    -initrd target/hermit/x86_64-unknown-hermit/release/examples/smoke
 ```
 
 QEMU exits with status 3 when the program succeeds, because of the `isa-debug-exit` device.
@@ -45,21 +48,28 @@ qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 1G \
     -netdev user,id=net0,hostfwd=tcp:127.0.0.1:9975-:9975 \
     -device virtio-net-pci,netdev=net0,disable-legacy=on \
     -kernel hermit-loader-x86_64-multiboot \
-    -initrd target/x86_64-unknown-hermit/release/examples/echo
+    -initrd target/hermit/x86_64-unknown-hermit/release/examples/echo
 ```
 
 A client must read while it writes: echoed data that the client does not read fills the buffers along the path, which stops the server reading, which blocks the client's writes.
 
 ## Kernel
 
-`crates/kernel` is the kernel that replaces Hermit; see [the architecture](context/architecture.md). It is compiled into the application for `x86_64-unknown-hermit`, linked as a static executable at 2 MiB, and booted by QEMU directly through PVH. Inside `crates/kernel`, Cargo uses those settings and boots examples with `run.sh`:
+`crates/kernel` is the kernel that replaces Hermit; see [the architecture](context/architecture.md). It is compiled into the application for `x86_64-unknown-hermit`, linked as a static executable at 2 MiB, and booted by QEMU directly through PVH. `.cargo/config.toml` holds those settings and boots examples with `crates/kernel/run.sh`:
 
 ```bash
-cd crates/kernel
-BASE_KERNEL_PARAMETERS="env=GREETING=hello" cargo run --release --example hello -- first second
+BASE_KERNEL_CPUS=4 cargo run --release --example smoke
+BASE_KERNEL_PARAMETERS="env=GREETING=hello" cargo run --release -p kernel --example hello -- first second
 ```
 
-The kernel command line holds kernel parameters, then `--`, then the program's arguments, split at whitespace without quoting. `env=KEY=VALUE` sets an environment variable. `run.sh` exits with the program's status; a CPU exception reports 70, and an abort or panic 71.
+`BASE_KERNEL_CPUS` (default 1) and `BASE_KERNEL_MEMORY` (default `512M`) size the virtual machine. The kernel command line holds kernel parameters, then `--`, then the program's arguments, split at whitespace without quoting. `env=KEY=VALUE` sets an environment variable. `run.sh` exits with the program's status; a CPU exception, including a thread overflowing its stack, reports 70, and an abort or panic 71. The target aborts on panic, so a panic in any thread ends the program.
+
+`./test.sh [--release]` boots each example and checks its status:
+
+- `hello` (`-p kernel`): arguments, environment, allocation, entropy, sleeping and clocks.
+- `threads` (`-p kernel`), on 1 to 8 CPUs: placement on every CPU, contended mutexes, channels, condition variables and their timeouts, concurrent sleeps, barriers, thread-locals, 2,000 sequential and 3,200 concurrent thread creations, and a large requested stack.
+- `overflow` (`-p kernel`): a thread overflowing its stack faults on its guard page.
+- `smoke`: Native's tasks, timers and shutdown, with tasks running on every CPU.
 
 ## Benchmark: Hermit against Linux with io_uring
 

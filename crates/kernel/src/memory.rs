@@ -1,6 +1,8 @@
 //! Physical memory: one identity map, built once on the boot CPU, and the heap.
 //!
 //! Every address below the end of RAM (and at least 4 GiB, which covers the devices below 4 GiB) maps to itself, so a pointer is also the address a device uses. The heap is all RAM above 1 MiB outside the image.
+//!
+//! The only mappings made after boot are in `STACK_REGION`, for thread stacks. They are added under one lock and never removed, so no CPU holds a stale translation and no TLB shootdown is needed.
 
 use crate::arch;
 use crate::boot_info::{BootInfo, MemoryRegion};
@@ -15,6 +17,15 @@ const HUGE_PAGE: u64 = 1 << 30;
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
 const PAGE_SIZE_BIT: u64 = 1 << 7;
+const NO_EXECUTE: u64 = 1 << 63;
+const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Virtual addresses for thread stacks, above any identity-mapped RAM: one 512 GiB level-4 entry.
+pub const STACK_REGION: u64 = 0x1000_0000_0000;
+pub const STACK_REGION_SIZE: u64 = 1 << 39;
+
+/// Serializes changes to the stack region's page tables.
+static MAPPING: Mutex<()> = Mutex::new(());
 
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
@@ -141,8 +152,57 @@ unsafe fn map_identity(end: u64) -> Result<(), &'static str> {
             address += HUGE_PAGE;
         }
     }
+    // The stack region's level-3 table, installed now so that every CPU shares the tables below it.
+    let stacks = allocate()?;
+    // SAFETY: As above.
+    unsafe { (*pml4).0[(STACK_REGION >> 39) as usize & 511] = stacks as u64 | PRESENT | WRITABLE };
     // SAFETY: The new tables map everything the boot tables did, identically.
     unsafe { arch::load_page_table(pml4 as u64) };
+    Ok(())
+}
+
+/// The level-4 page table, which every CPU loads.
+pub fn page_table() -> u64 {
+    TABLES.get() as u64
+}
+
+/// A zeroed page from the heap, for a page table.
+fn table_page() -> Option<*mut u64> {
+    let page = allocate(Layout::from_size_align(PAGE_SIZE as usize, PAGE_SIZE as usize).ok()?);
+    if page.is_null() {
+        return None;
+    }
+    // SAFETY: A fresh page-sized allocation.
+    unsafe { ptr::write_bytes(page, 0, PAGE_SIZE as usize) };
+    Some(page.cast())
+}
+
+/// Map the 4 KiB page at `virtual_address` in the stack region to `physical`, writable and not executable. A page already mapped is left as it is.
+pub fn map_stack_page(virtual_address: u64, physical: u64) -> Result<(), &'static str> {
+    if !(STACK_REGION..STACK_REGION + STACK_REGION_SIZE).contains(&virtual_address) {
+        return Err("not a stack address");
+    }
+    let _guard = MAPPING.lock();
+    let mut table = page_table() as *mut u64;
+    for level in [39, 30, 21] {
+        let index = (virtual_address >> level) as usize & 511;
+        // SAFETY: Page tables are identity-mapped pages; only this lock's holder changes the stack region's entries.
+        unsafe {
+            let entry = table.add(index);
+            if *entry & PRESENT == 0 {
+                let next = table_page().ok_or("out of memory for page tables")?;
+                *entry = next as u64 | PRESENT | WRITABLE;
+            }
+            table = (*entry & ADDRESS_MASK) as *mut u64;
+        }
+    }
+    // SAFETY: As above.
+    unsafe {
+        let entry = table.add((virtual_address >> 12) as usize & 511);
+        if *entry & PRESENT == 0 {
+            *entry = physical | PRESENT | WRITABLE | NO_EXECUTE;
+        }
+    }
     Ok(())
 }
 
@@ -189,4 +249,27 @@ pub unsafe fn reallocate(pointer: *mut u8, layout: Layout, new_size: usize) -> *
         }
     }
     new
+}
+
+/// The kernel heap as Rust's global allocator, for the application to install with `#[global_allocator]`.
+pub struct Allocator;
+
+// SAFETY: Delegates to the heap, which upholds `GlobalAlloc`'s contract.
+unsafe impl core::alloc::GlobalAlloc for Allocator {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        allocate(layout)
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: Upheld by the caller.
+        unsafe { deallocate(pointer, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: Upheld by the caller.
+        unsafe { reallocate(pointer, layout, new_size) }
+    }
 }
