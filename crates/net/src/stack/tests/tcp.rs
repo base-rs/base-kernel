@@ -1443,3 +1443,39 @@ fn takes_the_acknowledgment_of_data_sent_before_a_window_closed() {
         }
     }
 }
+
+#[test]
+fn keeps_a_new_connection_when_an_old_socket_on_its_addresses_closes() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (listening, local) = listener(&mut stack, loopback(0));
+    let first = stack.tcp_open();
+    stack.tcp_bind(first, loopback(45_000)).unwrap();
+    stack.tcp_connect(first, local, 0, &mut frames).unwrap();
+    let (old, _) = stack.tcp_accept(listening).unwrap();
+    // The client leaves with data unread: a reset ends the server's connection, whose socket stays open.
+    stack.tcp_write(old, &[b"unread"], 0, &mut frames).unwrap();
+    stack.tcp_close(first, 0, &mut frames).unwrap();
+    assert_eq!(stack.tcp_connected(old), Err(Error::ConnectionReset));
+    // A new client from the same port takes the same addresses; then the server closes the old socket.
+    let second = stack.tcp_open();
+    stack.tcp_bind(second, loopback(45_000)).unwrap();
+    stack.tcp_connect(second, local, 0, &mut frames).unwrap();
+    let (new, _) = stack.tcp_accept(listening).unwrap();
+    stack.tcp_close(old, 0, &mut frames).unwrap();
+    stack
+        .tcp_write(second, &[b"hello"], 0, &mut frames)
+        .unwrap();
+    assert_eq!(read(&mut stack, new, 16).unwrap(), b"hello");
+    // Another connection to the listener's port comes and goes, while the first goes on.
+    let third = stack.tcp_open();
+    stack.tcp_connect(third, local, 0, &mut frames).unwrap();
+    let (accepted, _) = stack.tcp_accept(listening).unwrap();
+    stack.tcp_close(accepted, 0, &mut frames).unwrap();
+    stack.tcp_close(third, 0, &mut frames).unwrap();
+    stack.poll(TIME_WAIT, &mut frames);
+    stack
+        .tcp_write(second, &[b"still"], 0, &mut frames)
+        .unwrap();
+    assert_eq!(read(&mut stack, new, 16).unwrap(), b"still");
+}

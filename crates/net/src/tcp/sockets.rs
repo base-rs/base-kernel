@@ -166,6 +166,8 @@ pub struct TcpSockets {
     /// The slots of the sockets bound to each port, while their handles are open.
     by_port: BTreeMap<u16, Vec<u32>>,
     connections: BTreeMap<Endpoints, u32>,
+    /// How many connections in `connections` use each local port, so that binding to port zero can avoid them at once.
+    connection_ports: BTreeMap<u16, usize>,
     /// The generator choosing ephemeral ports, and the key that makes initial sequence numbers unpredictable.
     random: u64,
     key: [u64; 2],
@@ -318,13 +320,33 @@ impl TcpSockets {
                             .connections
                             .contains_key(&(SocketAddrV4::new(source, port), remote)),
                         // A port bound now may connect anywhere later: none that a connection uses, such as one waiting out TIME-WAIT, as Linux's bind table holds them.
-                        None => !self
-                            .connections
-                            .keys()
-                            .any(|(local, _)| local.port() == port),
+                        None => !self.connection_ports.contains_key(&port),
                     }
             })
             .ok_or(Error::PortsExhausted)
+    }
+
+    /// Enter a connection in the connection table.
+    fn link(&mut self, endpoints: Endpoints, index: u32) {
+        self.connections.insert(endpoints, index);
+        *self.connection_ports.entry(endpoints.0.port()).or_default() += 1;
+    }
+
+    /// Remove the connection in slot `index` from the connection table, if the table still names it there: a newer connection may have taken its addresses since it finished.
+    fn unlink(&mut self, endpoints: Endpoints, index: u32) {
+        if self.connections.get(&endpoints) != Some(&index) {
+            return;
+        }
+        self.connections.remove(&endpoints);
+        let port = endpoints.0.port();
+        let count = self
+            .connection_ports
+            .get_mut(&port)
+            .expect("a linked connection's port is counted");
+        *count -= 1;
+        if *count == 0 {
+            self.connection_ports.remove(&port);
+        }
     }
 
     /// Record the socket's binding.
@@ -452,7 +474,7 @@ impl TcpSockets {
             connection: Box::new(connection),
             origin: Origin::Owned,
         };
-        self.connections.insert((local, remote), id.index);
+        self.link((local, remote), id.index);
         self.transmit(id.index, now, emit);
         Ok(())
     }
@@ -780,7 +802,7 @@ impl TcpSockets {
                 return;
             }
             // A new connection takes the addresses of one that a closed socket left waiting out TIME-WAIT (RFC 6191): the old one is forgotten, and the SYN goes to the listener.
-            self.connections.remove(&(local, remote));
+            self.unlink((local, remote), index);
             self.release_slot(index);
         }
         let flags = segment.flags;
@@ -891,7 +913,7 @@ impl TcpSockets {
         socket.open = false;
         socket.nodelay = nodelay;
         self.slots[index as usize].socket = Some(socket);
-        self.connections.insert((local, remote), index);
+        self.link((local, remote), index);
         self.transmit(index, now, emit);
     }
 
@@ -968,8 +990,9 @@ impl TcpSockets {
         }
         // A finished connection's addresses are free for new connections, even while its socket stays open to report how it ended.
         let endpoints = (connection.local, connection.remote);
-        self.connections.remove(&endpoints);
-        if !socket.open {
+        let open = socket.open;
+        self.unlink(endpoints, index);
+        if !open {
             self.release_slot(index);
         }
     }

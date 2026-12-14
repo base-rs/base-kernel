@@ -1161,6 +1161,11 @@ impl Connection {
                 }
                 self.next = self.initial_send;
             }
+            // A closed window that a closed socket's peer keeps closed: give up, whether or not data was in flight when it closed.
+            _ if self.orphaned && self.window == 0 && self.probes >= ORPHAN_PROBES => {
+                self.error = Some(Error::TimedOut);
+                self.abort();
+            }
             _ if self.high != self.unacknowledged => {
                 self.retransmissions += 1;
                 if self.retransmissions > RETRANSMISSIONS {
@@ -1181,10 +1186,6 @@ impl Connection {
                 self.probe = self.window == 0;
             }
             // The persist timer: probe the closed window, for as long as the peer answers, unless nobody waits on the connection any more.
-            _ if self.orphaned && self.probes >= ORPHAN_PROBES => {
-                self.error = Some(Error::TimedOut);
-                self.abort();
-            }
             _ => self.probe = true,
         }
     }

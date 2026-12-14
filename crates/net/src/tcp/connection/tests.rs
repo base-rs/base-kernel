@@ -1470,3 +1470,33 @@ fn starts_fast_recovery_again_once_past_the_last() {
     deliver(&mut client, &duplicates[..4], timeout);
     assert!(client.recovery.is_some());
 }
+
+#[test]
+fn gives_up_on_a_closed_window_with_data_in_flight_for_a_closed_socket() {
+    let (mut client, _) = pair();
+    client.write([&[1; 100][..]]).unwrap();
+    emitted(&mut client, 0);
+    // The peer shrinks its window to nothing over the data, and answers probes, but never opens it.
+    let closed = Header {
+        sequence: client.receive_next,
+        acknowledgment: client.unacknowledged,
+        flags: Flags::ACK,
+        window: 0,
+        ..Header::default()
+    };
+    client.receive(&closed, &[], 0);
+    client.orphan();
+    let mut polls = 0;
+    while client.error().is_none() {
+        let now = client.next_deadline().unwrap();
+        client.poll(now);
+        emitted(&mut client, now);
+        client.receive(&closed, &[], now);
+        polls += 1;
+    }
+    assert_eq!(client.error(), Some(Error::TimedOut));
+    assert!(
+        polls <= ORPHAN_PROBES as usize + 1,
+        "after its probes, not its retransmissions: {polls} polls"
+    );
+}
