@@ -14,6 +14,11 @@ pub struct MacAddress(pub [u8; 6]);
 
 impl MacAddress {
     pub const BROADCAST: Self = Self([0xFF; 6]);
+
+    /// Whether this names one interface: not a group (multicast or broadcast) address, nor all zeros.
+    pub fn is_unicast(&self) -> bool {
+        self.0[0] & 1 == 0 && self.0 != [0; 6]
+    }
 }
 
 impl core::fmt::Display for MacAddress {
@@ -61,6 +66,17 @@ mod tests {
             MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0xAB]).to_string(),
             "52:54:00:12:34:ab"
         );
+    }
+
+    #[test]
+    fn tells_unicast_addresses() {
+        assert!(MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]).is_unicast());
+        assert!(!MacAddress::BROADCAST.is_unicast());
+        assert!(
+            !MacAddress([0x01, 0, 0x5E, 0, 0, 1]).is_unicast(),
+            "multicast"
+        );
+        assert!(!MacAddress([0; 6]).is_unicast());
     }
 
     #[test]

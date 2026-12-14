@@ -154,14 +154,16 @@ impl Network {
 
     /// Become the device's owner: its interrupts wake the running thread, on the running thread's CPU.
     pub fn enter(&mut self) -> Result<(), &'static str> {
-        self.owner = Some(thread::current());
+        // Only an owner that takes the device's interrupts is one: senders wait for transmit interrupts only when there is one.
         let Some(device) = &self.device else {
+            self.owner = Some(thread::current());
             return Ok(());
         };
         let registration =
             interrupt::register(thread::current()).ok_or("no free interrupt vector")?;
         device.route_interrupts(registration.apic_id, registration.vector)?;
         self.registration = Some(registration);
+        self.owner = Some(thread::current());
         Ok(())
     }
 

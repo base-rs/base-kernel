@@ -1030,7 +1030,7 @@ fn manages_waiting_readers() {
     let mut stack = Stack::new(None);
     stack.seed_ephemeral_ports(7);
     let (first, local) = bound(&mut stack, loopback(0));
-    assert_eq!(local.port(), EPHEMERAL_PORTS.start() + 7);
+    assert!(EPHEMERAL_PORTS.contains(&local.port()));
     let (_, waker) = waker();
     stack.poll_receive(first, &waker).unwrap();
     assert_eq!(stack.waiters(first), Ok(1));
@@ -1038,4 +1038,38 @@ fn manages_waiting_readers() {
     assert_eq!(stack.waiters(first), Ok(0));
     stack.poll_receive(first, &waker).unwrap();
     assert_eq!(stack.take_all_waiters().len(), 1);
+}
+
+#[test]
+fn learns_only_unicast_link_addresses_not_its_own() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    for mac in [
+        MacAddress::BROADCAST,
+        MacAddress([1, 0, 0x5E, 0, 0, 1]),
+        MacAddress([0; 6]),
+        OURS,
+    ] {
+        stack.receive(
+            &arp_frame(
+                true,
+                (mac, PEER_ADDRESS),
+                OUR_ADDRESS,
+                MacAddress::BROADCAST,
+            ),
+            0,
+            &mut frames,
+            &mut Vec::new(),
+        );
+        assert!(!stack.neighbors().contains(PEER_ADDRESS), "{mac}");
+    }
+    assert!(frames.sent.is_empty(), "and nothing is answered");
+    // An unsolicited reply addressed to this host teaches, as RFC 826 allows.
+    stack.receive(
+        &arp_frame(false, (PEER, PEER_ADDRESS), OUR_ADDRESS, OURS),
+        0,
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert_eq!(stack.neighbors().lookup(PEER_ADDRESS), Some(PEER));
 }

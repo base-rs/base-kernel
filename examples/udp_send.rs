@@ -3,7 +3,7 @@
 
 //! Send UDP from a thread outside the scheduler's workers, which never polls the network device: `udp_send DESTINATION COUNT ABSENT`.
 //!
-//! It sends `COUNT` datagrams to `DESTINATION`, numbered from zero, back to back: more than the device's transmit ring holds, faster than anything else would wake the device's owner, so every datagram leaves only if the sending thread reclaims transmitted buffers itself. Then, once the link has been quiet for a while, it sends to `ABSENT`, an address on the network with no host: the stack must give up on it after its ARP retries, which only the owner can keep, so the send must wake the owner to take on the new timer. `bench/udp_receive.py` counts the datagrams on the host.
+//! It sends `COUNT` datagrams to `DESTINATION`, numbered from zero, back to back: more than the device's transmit ring holds, faster than anything else would wake the device's owner, so every datagram leaves only if the sending thread reclaims transmitted buffers itself. Then, once the link has been quiet for a while, it sends to `ABSENT`, an address on the network with no host: the stack must give up on it after its ARP retries, which only the owner can keep, so the send must wake the owner to take on the new timer. (Other frames arriving meanwhile would wake the owner too, letting this pass without the send's wake-up, but they cannot make it fail.) `bench/udp_receive.py` counts the datagrams on the host.
 
 #[cfg(target_os = "hermit")]
 fn main() -> std::io::Result<()> {

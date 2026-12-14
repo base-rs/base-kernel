@@ -134,7 +134,7 @@ The crate's interfaces are explicit: it receives a frame, the time and a buffer 
 
 Until milestone 6, `network.rs` keeps the stack and the device behind one spin lock, which any thread takes to use a socket. The selector's first worker owns the device: its interrupts wake that worker, which receives frames and keeps the stack's timers; a send that gives the stack an earlier timer, such as an ARP retry, wakes it too. Senders reclaim transmitted buffers themselves, and when the transmit queue is full they wait for its interrupt rather than drop the datagram. Readers' wakers are collected under the lock and woken after it is released.
 
-Frames from the network are not trusted: packets from impossible sources (loopback, multicast, broadcast, unspecified, or this host's own address) are dropped, and ARP adds a neighbor only from a request for this host, refreshing known neighbors otherwise (RFC 826). The neighbor table is bounded, entries expire, and the ephemeral port search starts from a random point (RFC 6056).
+Frames from the network are not trusted: packets from impossible sources (loopback, multicast, broadcast, unspecified, or this host's own address) are dropped, and ARP adds a neighbor only from ARP addressed to this host, at a unicast link address, refreshing known neighbors otherwise (RFC 826). The neighbor table is bounded; entries expire, though one still in use keeps its address while it is asked again; and each ephemeral port is chosen at random (RFC 6056).
 
 ### Network shards (milestone 6)
 

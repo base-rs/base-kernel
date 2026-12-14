@@ -3,7 +3,7 @@
 
 //! The neighbor table: the link addresses of next hops, learned through ARP, and the packets waiting for one.
 //!
-//! The table is bounded: learned entries expire after `LIFETIME` unless refreshed, and at `CAPACITY` entries the oldest gives way to a new one, so a busy or hostile link cannot grow it without limit.
+//! The table is bounded: learned entries expire after `LIFETIME` unless refreshed, and at `CAPACITY` entries the oldest gives way to a new one, so a busy or hostile link cannot grow it without limit. A neighbor still in use when it expires keeps its link address while it is asked again, as Linux's probe state does, so that traffic to it does not stall; it is forgotten only if it does not answer.
 
 use crate::ethernet::MacAddress;
 use crate::ipv4::Address;
@@ -29,14 +29,16 @@ struct Entry {
     /// When `mac` was learned or the last request was sent, and how many requests have been.
     updated: u64,
     attempts: u32,
+    /// Whether `mac` has been used since it was learned.
+    used: bool,
 }
 
 impl Entry {
     /// When the entry next needs attention: a retry, or expiry.
     fn deadline(&self) -> u64 {
-        match self.mac {
-            Some(_) => self.updated.saturating_add(LIFETIME),
-            None => self.updated.saturating_add(RETRY_INTERVAL),
+        match (self.mac, self.attempts) {
+            (Some(_), 0) => self.updated.saturating_add(LIFETIME),
+            _ => self.updated.saturating_add(RETRY_INTERVAL),
         }
     }
 }
@@ -100,12 +102,16 @@ impl Neighbors {
         entry.mac = Some(mac);
         entry.updated = now;
         entry.attempts = 0;
+        entry.used = false;
         (entry.pending.drain(..).collect(), dropped)
     }
 
     /// Resolve `address` for `packet`: its link address if known, or else hold the packet until it is.
     pub fn resolve(&mut self, address: Address, packet: Vec<u8>, now: u64) -> Resolution {
-        if let Some(mac) = self.lookup(address) {
+        if let Some(entry) = self.entries.get_mut(&address)
+            && let Some(mac) = entry.mac
+        {
+            entry.used = true;
             return Resolution::Known(mac);
         }
         let mut dropped = if self.entries.contains_key(&address) {
@@ -127,14 +133,15 @@ impl Neighbors {
         Resolution::Pending { request, dropped }
     }
 
-    /// The work due at `now`: neighbors to ask again, and those forgotten, either asked `ATTEMPTS` times without a reply, with their packets, or learned more than `LIFETIME` ago.
+    /// The work due at `now`: neighbors to ask again, either unresolved or in use and learned more than `LIFETIME` ago, and those forgotten, either asked `ATTEMPTS` times without a reply, with their packets, or unused and learned more than `LIFETIME` ago.
     pub fn expire(&mut self, now: u64) -> Expiry {
         let mut expiry = Expiry::default();
         self.entries.retain(|&address, entry| {
             if now < entry.deadline() {
                 return true;
             }
-            if entry.mac.is_some() || entry.attempts == ATTEMPTS {
+            let unused = entry.mac.is_some() && entry.attempts == 0 && !entry.used;
+            if unused || entry.attempts == ATTEMPTS {
                 expiry.dropped += entry.pending.len();
                 return false;
             }
@@ -250,6 +257,34 @@ mod tests {
             "forgotten without retries or drops"
         );
         assert_eq!(neighbors.lookup(PEER), None);
+    }
+
+    #[test]
+    fn asks_again_for_neighbors_in_use_keeping_their_address() {
+        let mut neighbors = Neighbors::default();
+        neighbors.learn(PEER, MAC, 0);
+        assert_eq!(neighbors.resolve(PEER, vec![1], 1), Resolution::Known(MAC));
+        assert_eq!(neighbors.expire(LIFETIME).retry, vec![PEER]);
+        assert_eq!(neighbors.next_deadline(), Some(LIFETIME + RETRY_INTERVAL));
+        assert_eq!(
+            neighbors.resolve(PEER, vec![2], LIFETIME),
+            Resolution::Known(MAC),
+            "still sent while asking"
+        );
+        // An answer ends the asking.
+        neighbors.learn(PEER, MAC, LIFETIME + 1);
+        assert_eq!(neighbors.next_deadline(), Some(2 * LIFETIME + 1));
+        // Without one, the neighbor is forgotten after the last attempt.
+        neighbors.resolve(PEER, vec![3], LIFETIME + 2);
+        let mut now = 2 * LIFETIME + 1;
+        assert_eq!(neighbors.expire(now).retry, vec![PEER]);
+        for _ in 1..ATTEMPTS {
+            now += RETRY_INTERVAL;
+            assert_eq!(neighbors.expire(now).retry, vec![PEER]);
+        }
+        now += RETRY_INTERVAL;
+        assert_eq!(neighbors.expire(now), Expiry::default());
+        assert!(!neighbors.contains(PEER));
     }
 
     #[test]

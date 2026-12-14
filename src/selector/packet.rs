@@ -100,7 +100,14 @@ impl KernelPacketReader<'_> {
                         waiting.waker = None;
                         return Poll::Ready(Ok(value));
                     }
-                    Ok(None) => waiting.waker = Some(context.waker().clone()),
+                    Ok(None) => {
+                        // `close` marks the selector closed before taking the lock to wake waiting receives: a close that came after the check above, but before this registration, took the waiters without this one, so look again while holding the lock.
+                        if let Err(error) = selector.check_open() {
+                            stack.forget_waiter(id, context.waker());
+                            return Poll::Ready(Err(error.into()));
+                        }
+                        waiting.waker = Some(context.waker().clone());
+                    }
                     Err(error) => {
                         waiting.waker = None;
                         return Poll::Ready(Err(io_error(error).into()));
@@ -361,7 +368,7 @@ impl SocketPacketWriter for KernelPacketWriter<'_> {
         flags: SocketSendFlags,
         cancellation: &Cancellation,
     ) -> (OperationResult<usize>, Buffers) {
-        // Sequences are `Send` but need not be `Sync`, so no borrow of one may be held while waiting for room; the ranges are gathered into one payload instead.
+        // Sequences are `Send` but need not be `Sync`, so no borrow of one may be held while waiting for room; the ranges are gathered into one payload instead. This copy goes when owned sends pass their buffers to the device (see the architecture's zero-copy contracts).
         let payload: Vec<u8> = (0..buffers.buffer_count())
             .flat_map(|index| buffers.buffer(index).iter().copied())
             .collect();

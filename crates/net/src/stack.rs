@@ -5,7 +5,7 @@
 //!
 //! The stack does no I/O of its own. Received frames are given to `receive`; frames to transmit are written through a `FrameSink`; time is passed in as monotonic nanoseconds, with `next_deadline` saying when `poll` next has work. Readers' wakers are collected for the caller to wake once it has released the stack.
 //!
-//! Frames from the network are not trusted: packets claiming an impossible source, such as a loopback address or this host's own, are dropped (RFC 1122, section 3.2.1.3), and ARP adds a neighbor only from a request for this host, by a sender that could be a neighbor; otherwise it only refreshes neighbors already in the table (RFC 826).
+//! Frames from the network are not trusted: packets claiming an impossible source, such as a loopback address or this host's own, are dropped (RFC 1122, section 3.2.1.3), and ARP adds a neighbor only from ARP addressed to this host, by a sender that could be a neighbor, at a unicast link address not this host's; otherwise it only refreshes neighbors already in the table (RFC 826).
 
 use crate::error::Error;
 use crate::ethernet::{self, MacAddress};
@@ -325,9 +325,12 @@ impl Stack {
             return;
         };
         let for_us = packet.target_address == interface.address.address;
-        // RFC 826's merge rule: refresh a neighbor already in the table, including one being resolved, and add one only from a request for this host. Either way, the sender must be a possible neighbor.
+        // RFC 826's merge rule: refresh a neighbor already in the table, including one being resolved, and add one only from ARP addressed to this host, a request or an unsolicited reply. Either way, the sender must be a possible neighbor.
         let known = self.neighbors.contains(packet.sender_address);
-        if (known || for_us) && interface.could_be_neighbor(packet.sender_address) {
+        // A group or all-zero link address, or this host's own, cannot be a neighbor's.
+        let plausible_mac = packet.sender_mac.is_unicast() && packet.sender_mac != interface.mac;
+        if (known || for_us) && plausible_mac && interface.could_be_neighbor(packet.sender_address)
+        {
             let (held, evicted) =
                 self.neighbors
                     .learn(packet.sender_address, packet.sender_mac, now);
@@ -349,7 +352,7 @@ impl Stack {
                 }
             }
         }
-        if for_us && packet.is_request() {
+        if for_us && plausible_mac && packet.is_request() {
             sink.send(|frame| {
                 ethernet::Header {
                     destination: packet.sender_mac,

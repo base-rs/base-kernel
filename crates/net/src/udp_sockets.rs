@@ -53,7 +53,8 @@ pub struct UdpSockets {
     free: Vec<u32>,
     /// The slots of the sockets bound to each port.
     by_port: BTreeMap<u16, Vec<u32>>,
-    next_ephemeral: u16,
+    /// The state of the generator choosing ephemeral ports.
+    random: u64,
 }
 
 /// Whether a binding of `a` would conflict with one of `b`, on the same port.
@@ -153,16 +154,26 @@ impl UdpSockets {
         Ok(local)
     }
 
+    /// Choose a free ephemeral port, searching from a random one each time, so that one port does not predict the next (RFC 6056, section 3.3.2).
     fn ephemeral_port(&mut self, address: Ipv4Addr) -> Result<u16, Error> {
-        let count = usize::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
-        for _ in 0..count {
-            let port = EPHEMERAL_PORTS.start() + self.next_ephemeral % count as u16;
-            self.next_ephemeral = (self.next_ephemeral + 1) % count as u16;
+        let count = u32::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
+        let offset = (self.next_random() % u64::from(count)) as u32;
+        for step in 0..count {
+            let port = EPHEMERAL_PORTS.start() + ((offset + step) % count) as u16;
             if self.port_is_free(address, port) {
                 return Ok(port);
             }
         }
         Err(Error::PortsExhausted)
+    }
+
+    /// The next number from SplitMix64: not cryptographic, but unpredictable from the ports it yields without the seed.
+    fn next_random(&mut self) -> u64 {
+        self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.random;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
     /// Queue `datagram` on the socket bound to `destination`, preferring an exact address over a wildcard. Returns the wakers of its readers, or `None` if no socket receives it, or its queue is full.
@@ -232,10 +243,9 @@ impl UdpSockets {
             .collect()
     }
 
-    /// Start choosing ephemeral ports at a point derived from `seed`, so that they are not predictable from a fresh boot (RFC 6056).
+    /// Seed the choice of ephemeral ports, with a random number, so that they are not predictable (RFC 6056).
     pub fn seed_ephemeral_ports(&mut self, seed: u64) {
-        let count = u64::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
-        self.next_ephemeral = (seed % count) as u16;
+        self.random = seed;
     }
 
     /// Remove the next queued datagram.
@@ -479,12 +489,24 @@ mod tests {
     }
 
     #[test]
-    fn seeds_ephemeral_ports() {
-        let mut sockets = UdpSockets::default();
-        sockets.seed_ephemeral_ports(1_000_000);
-        let id = sockets.open();
-        let port = sockets.bind(id, address([0, 0, 0, 0], 0)).unwrap().port();
-        let count = u64::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
-        assert_eq!(port, EPHEMERAL_PORTS.start() + (1_000_000 % count) as u16);
+    fn chooses_ephemeral_ports_at_random_from_the_seed() {
+        let ports = |seed| {
+            let mut sockets = UdpSockets::default();
+            sockets.seed_ephemeral_ports(seed);
+            (0..8)
+                .map(|_| {
+                    let id = sockets.open();
+                    sockets.bind(id, address([0, 0, 0, 0], 0)).unwrap().port()
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = ports(1_000_000);
+        assert!(first.iter().all(|port| EPHEMERAL_PORTS.contains(port)));
+        assert_eq!(ports(1_000_000), first, "the seed decides the ports");
+        assert_ne!(ports(1_000_001), first);
+        assert!(
+            first.windows(2).any(|pair| pair[1] != pair[0] + 1),
+            "not sequential: {first:?}"
+        );
     }
 }
