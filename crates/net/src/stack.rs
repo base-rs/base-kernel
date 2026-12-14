@@ -44,7 +44,24 @@ const PAYLOAD_OFFSET: usize = UDP_OFFSET + udp::HEADER_LENGTH;
 pub trait FrameSink {
     /// Transmit the frame that `write` writes into the buffer it is given, of at least `FRAME_LIMIT` bytes, returning its length; `write` returning `None` sends nothing. Returns `false` if the frame was dropped for want of a buffer.
     fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool;
+
+    /// Transmit a frame as `send` does, whose TCP or UDP segment starts `start` bytes in and runs to the frame's end, and whose checksum goes `offset` bytes into the segment, where `write` leaves the sum of its pseudo-header. A device that computes checksums is asked to complete it; by default, it is completed here.
+    fn send_checksummed(
+        &mut self,
+        start: usize,
+        offset: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        self.send(|frame| {
+            let length = write(frame)?;
+            crate::checksum::complete(&mut frame[..length], start, offset);
+            Some(length)
+        })
+    }
 }
+
+/// Where a TCP or UDP segment starts in a frame the stack sends.
+const SEGMENT_START: usize = ethernet::HEADER_LENGTH + ipv4::MINIMUM_HEADER_LENGTH;
 
 #[derive(Debug, Default)]
 pub struct Stack {
@@ -86,12 +103,13 @@ fn ip(address: Address) -> Ipv4Addr {
     Ipv4Addr::from(address.0)
 }
 
-/// Write the IPv4 packet carrying a UDP datagram of `payload` into `packet`, returning its length. `packet` holds at least that many bytes.
+/// Write the IPv4 packet carrying a UDP datagram of `payload` into `packet`, returning its length. `packet` holds at least that many bytes. If `partial`, the checksum is left for the sink to complete (see `FrameSink::send_checksummed`).
 fn write_udp_packet(
     packet: &mut [u8],
     source: SocketAddrV4,
     destination: SocketAddrV4,
     payload: &[&[u8]],
+    partial: bool,
 ) -> usize {
     let mut end = PAYLOAD_OFFSET;
     for piece in payload {
@@ -99,15 +117,16 @@ fn write_udp_packet(
         end += piece.len();
     }
     let (source_address, destination_address) = (address(*source.ip()), address(*destination.ip()));
-    udp::Header {
+    let header = udp::Header {
         source_port: source.port(),
         destination_port: destination.port(),
+    };
+    let segment = &mut packet[UDP_OFFSET..end];
+    if partial {
+        header.write_partial(segment, source_address, destination_address);
+    } else {
+        header.write(segment, source_address, destination_address);
     }
-    .write(
-        &mut packet[UDP_OFFSET..end],
-        source_address,
-        destination_address,
-    );
     ipv4::Header::write(
         packet,
         ipv4::PROTOCOL_UDP,
@@ -159,7 +178,8 @@ impl<S: FrameSink> Router<'_, S> {
             header.length() + payload.iter().map(|piece| piece.len()).sum::<usize>();
         let length = ipv4::MINIMUM_HEADER_LENGTH + segment_length;
         let source = address(*local.ip());
-        let write = |packet: &mut [u8]| {
+        // A segment held for a neighbor is sent later as it is, so with its checksum; one sent now leaves the checksum to the sink.
+        let write = |packet: &mut [u8], partial: bool| {
             ipv4::Header::write(
                 packet,
                 ipv4::PROTOCOL_TCP,
@@ -168,7 +188,11 @@ impl<S: FrameSink> Router<'_, S> {
                 segment_length,
             );
             let segment = &mut packet[ipv4::MINIMUM_HEADER_LENGTH..];
-            header.write(segment, source, destination, payload);
+            if partial {
+                header.write_partial(segment, source, destination, segment_length);
+            } else {
+                header.write(segment, source, destination, payload);
+            }
             let mut offset = header.length();
             for piece in payload {
                 segment[offset..offset + piece.len()].copy_from_slice(piece);
@@ -176,19 +200,22 @@ impl<S: FrameSink> Router<'_, S> {
             }
         };
         match self.neighbors.lookup(next_hop) {
-            Some(mac) => self.sink.send(|frame| {
-                ethernet::Header {
-                    destination: mac,
-                    source: interface.mac,
-                    kind: ethernet::TYPE_IPV4,
-                }
-                .write(frame);
-                write(&mut frame[ethernet::HEADER_LENGTH..]);
-                Some(ethernet::HEADER_LENGTH + length)
-            }),
+            Some(mac) => {
+                self.sink
+                    .send_checksummed(SEGMENT_START, tcp::header::CHECKSUM_OFFSET, |frame| {
+                        ethernet::Header {
+                            destination: mac,
+                            source: interface.mac,
+                            kind: ethernet::TYPE_IPV4,
+                        }
+                        .write(frame);
+                        write(&mut frame[ethernet::HEADER_LENGTH..], true);
+                        Some(ethernet::HEADER_LENGTH + length)
+                    })
+            }
             None => {
                 let mut packet = vec![0; length];
-                write(&mut packet);
+                write(&mut packet, false);
                 let Resolution::Pending { request, dropped } =
                     self.neighbors.resolve(next_hop, packet, self.now)
                 else {
@@ -432,7 +459,7 @@ impl Stack {
         };
         match mac {
             Some(mac) => {
-                let sent = sink.send(|frame| {
+                let sent = sink.send_checksummed(SEGMENT_START, udp::CHECKSUM_OFFSET, |frame| {
                     ethernet::Header {
                         destination: mac,
                         source: interface.mac,
@@ -446,6 +473,7 @@ impl Stack {
                                 source,
                                 destination,
                                 payload,
+                                true,
                             ),
                     )
                 });
@@ -455,8 +483,9 @@ impl Stack {
                 }
             }
             None => {
+                // Held until the neighbor answers, and then sent as it is, so with its checksum.
                 let mut packet = vec![0; PAYLOAD_OFFSET + length];
-                write_udp_packet(&mut packet, source, destination, payload);
+                write_udp_packet(&mut packet, source, destination, payload, false);
                 let Resolution::Pending { request, dropped } =
                     self.neighbors.resolve(next_hop, packet, now)
                 else {
@@ -750,6 +779,28 @@ impl Stack {
         sink: &mut impl FrameSink,
         wakers: &mut Vec<Waker>,
     ) {
+        self.receive_frame(frame, false, now, sink, wakers);
+    }
+
+    /// Handle a frame as `receive` does, whose TCP or UDP checksum a device has verified, or which has none to verify, coming from the device's host with the checksum left for its receiver's device to complete.
+    pub fn receive_verified(
+        &mut self,
+        frame: &[u8],
+        now: u64,
+        sink: &mut impl FrameSink,
+        wakers: &mut Vec<Waker>,
+    ) {
+        self.receive_frame(frame, true, now, sink, wakers);
+    }
+
+    fn receive_frame(
+        &mut self,
+        frame: &[u8],
+        verified: bool,
+        now: u64,
+        sink: &mut impl FrameSink,
+        wakers: &mut Vec<Waker>,
+    ) {
         let (Some(interface), Some(header)) = (self.interface, ethernet::Header::parse(frame))
         else {
             return;
@@ -761,7 +812,8 @@ impl Stack {
         match header.kind {
             ethernet::TYPE_ARP => self.receive_arp(&interface, payload, now, sink, true),
             ethernet::TYPE_IPV4 => {
-                self.receive_ipv4(&interface, header.source, payload, now, sink, wakers)
+                let source = header.source;
+                self.receive_ipv4(&interface, source, payload, verified, now, sink, wakers)
             }
             _ => {}
         }
@@ -842,11 +894,13 @@ impl Stack {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn receive_ipv4(
         &mut self,
         interface: &Interface,
         source_mac: MacAddress,
         packet: &[u8],
+        verified: bool,
         now: u64,
         sink: &mut impl FrameSink,
         wakers: &mut Vec<Waker>,
@@ -889,9 +943,11 @@ impl Stack {
                 });
             }
             ipv4::PROTOCOL_UDP => {
-                let Some((udp, data)) =
+                let Some((udp, data)) = (if verified {
+                    udp::Header::parse_verified(payload)
+                } else {
                     udp::Header::parse(header.source, header.destination, payload)
-                else {
+                }) else {
                     return;
                 };
                 let datagram = Datagram {
@@ -907,9 +963,11 @@ impl Stack {
                 }
             }
             ipv4::PROTOCOL_TCP if !broadcast => {
-                let Some((segment, data)) =
+                let Some((segment, data)) = (if verified {
+                    tcp::Header::parse_verified(payload)
+                } else {
                     tcp::Header::parse(header.source, header.destination, payload)
-                else {
+                }) else {
                     return;
                 };
                 let local = SocketAddrV4::new(ip(header.destination), segment.destination_port);

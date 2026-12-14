@@ -7,6 +7,8 @@ use crate::checksum;
 use crate::ipv4::{Address, PROTOCOL_UDP};
 
 pub const HEADER_LENGTH: usize = 8;
+/// Where the checksum is in the header.
+pub const CHECKSUM_OFFSET: usize = 6;
 
 /// The ports of a verified datagram; the payload follows `HEADER_LENGTH` bytes in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,13 +29,24 @@ fn segment_checksum(source: Address, destination: Address, segment: &[u8]) -> u1
 impl Header {
     /// Parse and verify the datagram `segment`, sent from `source` to `destination`, returning its header and payload. A zero checksum means the sender computed none.
     pub fn parse(source: Address, destination: Address, segment: &[u8]) -> Option<(Self, &[u8])> {
+        Self::parse_checked(segment, |segment| {
+            segment[6..8] == [0, 0] || segment_checksum(source, destination, segment) == 0
+        })
+    }
+
+    /// Parse the datagram `segment`, whose checksum a device has verified, or which never had one, coming from the host: returning its header and payload.
+    pub fn parse_verified(segment: &[u8]) -> Option<(Self, &[u8])> {
+        Self::parse_checked(segment, |_| true)
+    }
+
+    fn parse_checked(segment: &[u8], valid: impl FnOnce(&[u8]) -> bool) -> Option<(Self, &[u8])> {
         let header = segment.first_chunk::<HEADER_LENGTH>()?;
         let length = usize::from(u16::from_be_bytes([header[4], header[5]]));
         if length < HEADER_LENGTH || length > segment.len() {
             return None;
         }
         let segment = &segment[..length];
-        if header[6..8] != [0, 0] && segment_checksum(source, destination, segment) != 0 {
+        if !valid(segment) {
             return None;
         }
         Some((
@@ -47,16 +60,18 @@ impl Header {
 
     /// Write the header at the start of `segment`, whose payload is already in place after it, and its checksum. `segment` is exactly the header and payload.
     pub fn write(&self, segment: &mut [u8], source: Address, destination: Address) {
+        self.write_partial(segment, source, destination);
+        // The pseudo-header's sum is in place, so the checksum completes as a device would complete it.
+        checksum::complete(segment, 0, CHECKSUM_OFFSET);
+    }
+
+    /// Write the header at the start of `segment`, as `write` does, but with the sum of the pseudo-header where the checksum goes, for a device or `checksum::complete` to finish.
+    pub fn write_partial(&self, segment: &mut [u8], source: Address, destination: Address) {
         segment[0..2].copy_from_slice(&self.source_port.to_be_bytes());
         segment[2..4].copy_from_slice(&self.destination_port.to_be_bytes());
         let length = segment.len() as u16;
         segment[4..6].copy_from_slice(&length.to_be_bytes());
-        segment[6..8].copy_from_slice(&[0, 0]);
-        // A computed zero is sent as all ones, since zero means "no checksum".
-        let sum = match segment_checksum(source, destination, segment) {
-            0 => 0xFFFF,
-            sum => sum,
-        };
+        let sum = checksum::pseudo_header(source.0, destination.0, PROTOCOL_UDP, segment.len());
         segment[6..8].copy_from_slice(&sum.to_be_bytes());
     }
 }

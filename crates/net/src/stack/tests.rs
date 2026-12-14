@@ -9,6 +9,7 @@ use alloc::sync::Arc;
 use alloc::task::Wake;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+mod checksums;
 mod shards;
 mod tcp;
 
@@ -128,6 +129,7 @@ fn udp_frame(destination: SocketAddrV4, payload: &[u8]) -> Vec<u8> {
         socket_address(PEER_ADDRESS, 9),
         destination,
         &[payload],
+        false,
     );
     frame
 }
@@ -895,6 +897,7 @@ fn drops_packets_from_impossible_sources() {
             socket_address(source, 9),
             socket_address(OUR_ADDRESS, 7),
             &[b"x"],
+            false,
         );
         stack.receive(&frame, 0, &mut frames, &mut Vec::new());
     }
