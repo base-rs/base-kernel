@@ -1,3 +1,5 @@
 # `base-kernel-net`
 
-The network protocols of [`base-kernel`](https://github.com/base-rs/base-kernel): Ethernet, ARP and the neighbor table, IPv4, ICMP echo, and UDP with its socket table. They are `no_std` with `alloc`, and independent of the kernel and its devices: a stack takes received frames and the time, writes frames to transmit through a sink, and says when its timers next need it, so it builds and tests on any host.
+The network protocols of [`base-kernel`](https://github.com/base-rs/base-kernel). They are `no_std`, and independent of the kernel and its devices, so they build and test on any host: an interface takes a received frame and a buffer for its answer, and returns the answer's length.
+
+So far they cover Ethernet, ARP, IPv4 and ICMP echo: enough for an interface to answer ARP and ping.
