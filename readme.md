@@ -53,7 +53,7 @@ python3 -I bench/tcp_echo.py 10.77.0.2
 
 `examples/bench.rs` is one echo and HTTP server, written against the scheduler capabilities. On Linux it runs as `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs that loads the virtio network driver itself; our kernel joins once it has TCP. `bench/run.py` boots each guest with the same QEMU configuration (KVM, 4 vCPUs, virtio-net over a tap device with vhost-net), drives it from the host with base-scheduler's echo client and `oha`, and reports median requests per second and latency percentiles. The Linux results measured alongside the Hermit proof of concept are in [its record](context/hermit.md#measurements).
 
-Create the tap device once, owned by you (needs the `tun` and `vhost_net` modules of the running kernel):
+Create the tap device once, multiqueue and owned by you (needs the `tun` and `vhost_net` modules of the running kernel). A tap device created without `multi_queue`, as earlier versions of this readme did, must be deleted (`sudo ip link delete bktap0`) and created again: guests open it with a queue pair per CPU.
 
 ```bash
 sudo ip tuntap add dev bktap0 mode tap user "$USER" multi_queue
