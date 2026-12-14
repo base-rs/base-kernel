@@ -19,6 +19,9 @@ use core::task::Waker;
 /// The ports from which unbound sockets that connect take one: IANA's dynamic range (RFC 6335), as for UDP.
 pub use crate::udp_sockets::EPHEMERAL_PORTS;
 
+/// The most connections being established for one listener, apart from its backlog of established ones waiting for `accept`, so that a flood of SYNs cannot take the backlog's place.
+pub const HALF_OPEN_LIMIT: usize = 256;
+
 /// Output handed over to a socket, owned until it has been copied: any owner of bytes, which its caller can take back by downcasting.
 pub trait Output: Any + Send {
     fn bytes(&self) -> &[u8];
@@ -97,6 +100,8 @@ struct Socket {
     /// Owned output, and how much of the first has been copied already.
     submissions: VecDeque<Owner>,
     submitted: usize,
+    /// The handle closed with owned output still to copy: the connection closes once it has been.
+    closing: bool,
 }
 
 impl core::fmt::Debug for Socket {
@@ -122,6 +127,7 @@ impl Socket {
             writers: Vec::new(),
             submissions: VecDeque::new(),
             submitted: 0,
+            closing: false,
         }
     }
 
@@ -211,26 +217,28 @@ fn at(slots: &mut [Slot], index: u32) -> &mut Socket {
         .expect("an index in the tables names a socket")
 }
 
-/// Copy owned output into the connection's send buffer while it has room, releasing the owners copied in full.
+/// Copy owned output into the connection's send buffer while it has room, releasing the owners copied in full. Returns whether this copied the last of it.
 fn fill(
     connection: &mut Connection,
     submissions: &mut VecDeque<Owner>,
     submitted: &mut usize,
     released: &mut Vec<Owner>,
-) {
+) -> bool {
+    let pending = !submissions.is_empty();
     while let Some(owner) = submissions.front() {
         let bytes = &owner.bytes()[*submitted..];
         match connection.write([bytes]) {
             Ok(written) => *submitted += written,
             // No room, or the connection cannot send: the owners wait, for room or for the writer to learn so and close.
-            Err(_) => return,
+            Err(_) => return false,
         }
         if *submitted < owner.bytes().len() {
-            return;
+            return false;
         }
         *submitted = 0;
         released.push(submissions.pop_front().expect("the front was found above"));
     }
+    pending
 }
 
 /// Add `waker` to `wakers`, unless it would wake the same task as one already there.
@@ -268,6 +276,7 @@ impl TcpSockets {
         self.wakers.extend(socket.writers);
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(index);
+        self.blocked.retain(|&blocked| blocked != index);
     }
 
     // Binding.
@@ -292,14 +301,31 @@ impl TcpSockets {
         z ^ (z >> 31)
     }
 
-    /// A free ephemeral port, searched for from a random one (RFC 6056, section 3.3.2).
-    fn ephemeral_port(&mut self, address: Ipv4Addr) -> Result<u16, Error> {
+    /// A free ephemeral port, searched for from a random one (RFC 6056, section 3.3.2). For a connection, from `source` to `remote`, the port must not be in use by a connection to the same peer either, such as one waiting out TIME-WAIT.
+    fn ephemeral_port(
+        &mut self,
+        address: Ipv4Addr,
+        connection: Option<(Ipv4Addr, SocketAddrV4)>,
+    ) -> Result<u16, Error> {
         let count = u32::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
         let offset = (self.next_random() % u64::from(count)) as u32;
         (0..count)
             .map(|step| EPHEMERAL_PORTS.start() + ((offset + step) % count) as u16)
-            .find(|&port| self.port_is_free(address, port))
+            .find(|&port| {
+                self.port_is_free(address, port)
+                    && connection.is_none_or(|(source, remote)| {
+                        !self
+                            .connections
+                            .contains_key(&(SocketAddrV4::new(source, port), remote))
+                    })
+            })
             .ok_or(Error::PortsExhausted)
+    }
+
+    /// Record the socket's binding.
+    fn record_binding(&mut self, id: SocketId, local: SocketAddrV4) {
+        at(&mut self.slots, id.index).bound = Some(local);
+        self.by_port.entry(local.port()).or_default().push(id.index);
     }
 
     /// Bind the socket to `address`, choosing an ephemeral port for port zero. The caller checks that the address is this host's.
@@ -309,13 +335,12 @@ impl TcpSockets {
             return Err(Error::AddressInUse);
         }
         let port = match address.port() {
-            0 => self.ephemeral_port(*address.ip())?,
+            0 => self.ephemeral_port(*address.ip(), None)?,
             port if self.port_is_free(*address.ip(), port) => port,
             _ => return Err(Error::AddressInUse),
         };
         let local = SocketAddrV4::new(*address.ip(), port);
-        at(&mut self.slots, id.index).bound = Some(local);
-        self.by_port.entry(port).or_default().push(id.index);
+        self.record_binding(id, local);
         Ok(local)
     }
 
@@ -396,7 +421,12 @@ impl TcpSockets {
         }
         let bound = match socket.bound {
             Some(bound) => bound,
-            None => self.bind(id, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?,
+            None => {
+                let port = self.ephemeral_port(Ipv4Addr::UNSPECIFIED, Some((source, remote)))?;
+                let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+                self.record_binding(id, local);
+                local
+            }
         };
         let local = SocketAddrV4::new(
             if bound.ip().is_unspecified() {
@@ -518,7 +548,7 @@ impl TcpSockets {
         }
     }
 
-    /// Abandon the owned output not yet copied, releasing its owners.
+    /// Abandon the owned output not yet copied, releasing its owners. What was copied of a partly copied owner is in the send buffer, and is still sent.
     pub fn cancel_submissions(&mut self, id: SocketId) -> Result<(), Error> {
         let socket = find_mut(&mut self.slots, id)?;
         socket.submitted = 0;
@@ -557,7 +587,6 @@ impl TcpSockets {
             connection.shutdown_write();
         }
         self.transmit(id.index, now, emit);
-        self.wake(id.index);
         Ok(())
     }
 
@@ -630,13 +659,14 @@ impl TcpSockets {
         released.append(&mut self.released);
     }
 
-    /// Wake whoever waits on the socket and may proceed.
-    fn wake(&mut self, index: u32) {
+    /// Wake whoever waits on the socket and may proceed: readers if it is readable; writers if it is writable after its owned output, if the last of that output was just copied (`drained`), which those waiting to flush or shut down wait for, or if the connection failed.
+    fn wake(&mut self, index: u32, drained: bool) {
         let socket = at(&mut self.slots, index);
         let (readable, writable) = match &socket.kind {
             Kind::Connection { connection, .. } => (
                 connection.readable(),
-                socket.submissions.is_empty() && connection.writable()
+                drained
+                    || socket.submissions.is_empty() && connection.writable()
                     || connection.error().is_some(),
             ),
             Kind::Listening { ready, .. } => (!ready.is_empty(), false),
@@ -644,12 +674,10 @@ impl TcpSockets {
                 unreachable!("only connections and listeners have waiters to wake")
             }
         };
-        // Owned output that has all been copied satisfies those waiting to flush, writable or not.
-        let flushed = socket.submissions.is_empty();
         if readable {
             self.wakers.append(&mut socket.readers);
         }
-        if writable || flushed {
+        if writable {
             self.wakers.append(&mut socket.writers);
         }
     }
@@ -668,8 +696,6 @@ impl TcpSockets {
         let bound = socket.bound.take();
         self.wakers.append(&mut socket.readers);
         self.wakers.append(&mut socket.writers);
-        let submissions: Vec<Owner> = socket.submissions.drain(..).collect();
-        self.released.extend(submissions);
         if let Some(bound) = bound
             && let Some(indices) = self.by_port.get_mut(&bound.port())
         {
@@ -678,7 +704,8 @@ impl TcpSockets {
                 self.by_port.remove(&bound.port());
             }
         }
-        match &mut at(&mut self.slots, id.index).kind {
+        let socket = at(&mut self.slots, id.index);
+        match &mut socket.kind {
             Kind::Unconnected => self.release_slot(id.index),
             Kind::Listening { .. } => {
                 // The connections nobody accepted are reset.
@@ -709,7 +736,13 @@ impl TcpSockets {
                 }
             }
             Kind::Connection { connection, .. } => {
-                connection.close(now);
+                // Owned output already handed over is sent before the FIN, as data written before a close is.
+                if socket.submissions.is_empty() {
+                    connection.close(now);
+                } else {
+                    connection.orphan();
+                    socket.closing = true;
+                }
                 self.transmit(id.index, now, emit);
             }
         }
@@ -731,12 +764,19 @@ impl TcpSockets {
         emit: &mut (impl Emit + ?Sized),
     ) {
         if let Some(&index) = self.connections.get(&(local, remote)) {
-            let Kind::Connection { connection, .. } = &mut at(&mut self.slots, index).kind else {
+            let socket = at(&mut self.slots, index);
+            let open = socket.open;
+            let Kind::Connection { connection, .. } = &mut socket.kind else {
                 unreachable!("the connection table names connections");
             };
-            connection.receive(segment, payload, now);
-            self.transmit(index, now, emit);
-            return;
+            if open || !connection.accepts_new_syn(segment) {
+                connection.receive(segment, payload, now);
+                self.transmit(index, now, emit);
+                return;
+            }
+            // A new connection takes the addresses of one that a closed socket left waiting out TIME-WAIT (RFC 6191): the old one is forgotten, and the SYN goes to the listener.
+            self.connections.remove(&(local, remote));
+            self.release_slot(index);
         }
         let flags = segment.flags;
         if flags.contains(Flags::RST) {
@@ -826,8 +866,8 @@ impl TcpSockets {
         else {
             unreachable!("the caller found a listener");
         };
-        // A full backlog drops the SYN; the peer sends it again later.
-        if ready.len() + *pending >= *backlog {
+        // A full backlog, or too many connections being established, drops the SYN; the peer sends it again later.
+        if ready.len() >= *backlog || *pending >= HALF_OPEN_LIMIT {
             return;
         }
         *pending += 1;
@@ -856,12 +896,16 @@ impl TcpSockets {
         let Kind::Connection { connection, origin } = &mut socket.kind else {
             unreachable!("only connections transmit");
         };
-        fill(
+        let drained = fill(
             connection,
             &mut socket.submissions,
             &mut socket.submitted,
             &mut self.released,
         );
+        if socket.closing && socket.submissions.is_empty() {
+            socket.closing = false;
+            connection.close(now);
+        }
         let (local, remote) = (connection.local, connection.remote);
         let mut blocked = false;
         connection.transmit(now, &mut |header, payload| {
@@ -886,7 +930,7 @@ impl TcpSockets {
                     };
                     *pending -= 1;
                     ready.push_back(index);
-                    self.wake(listener);
+                    self.wake(listener, false);
                 }
                 Err(_) => {
                     *origin = Origin::Owned;
@@ -900,7 +944,7 @@ impl TcpSockets {
                 }
             }
         }
-        self.wake(index);
+        self.wake(index, drained);
         self.settle(index);
     }
 
@@ -919,7 +963,6 @@ impl TcpSockets {
         }
         let endpoints = (connection.local, connection.remote);
         self.connections.remove(&endpoints);
-        self.blocked.retain(|&blocked| blocked != index);
         self.release_slot(index);
     }
 

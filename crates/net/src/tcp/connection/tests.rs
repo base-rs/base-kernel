@@ -54,7 +54,9 @@ fn pair() -> (Connection, Connection) {
         (client.state(), server.state()),
         (State::Established, State::Established)
     );
-    // The SYN-ACK's window is unscaled: let each side learn the scaled one, as the first segment from the other would teach it.
+    // The SYN-ACK's window is unscaled: let each side learn the scaled one, as the first segment from the other would teach it. And acknowledgments are delayed from the start, unless a test asks for quick ones.
+    client.quick_acks = 0;
+    server.quick_acks = 0;
     client.ack_pending = true;
     server.ack_pending = true;
     settle(&mut client, &mut server, 0);
@@ -171,7 +173,10 @@ fn scales_windows_only_if_both_offer_to() {
         SEGMENT,
     );
     assert_eq!(wide.send_shift, 14);
-    assert_eq!(wide.segment_size, 1, "a zero segment size still sends");
+    assert_eq!(
+        wide.segment_size, MINIMUM_SEGMENT_SIZE,
+        "a tiny segment size is raised"
+    );
     wide.set_nodelay(true);
     assert!(wide.nodelay());
 }
@@ -290,21 +295,33 @@ fn probes_a_closed_window_until_it_opens() {
     // The scaled window cannot describe the last few bytes of room, which stay empty.
     assert!(server.receive_window() < 1 << server.receive_shift);
     assert_eq!(client.window, 0);
-    assert!(
-        client.high - client.unacknowledged <= 1,
-        "at most a probe in flight"
+    assert_eq!(
+        client.high, client.unacknowledged,
+        "probes take no sequence space"
     );
     let probe_at = client.next_deadline().expect("the persist timer");
-    // The probe is refused while the window stays closed, but its acknowledgment keeps the connection alive.
+    let congestion_window = client.congestion_window;
+    // The probe, one before the unacknowledged data and empty, draws the closed window again; its answer draws no answer.
     client.poll(probe_at);
     let probe = emitted(&mut client, probe_at);
     assert_eq!(probe.len(), 1);
-    assert_eq!(probe[0].1.len(), 1);
+    assert_eq!(
+        (probe[0].0.sequence, probe[0].1.len()),
+        (client.unacknowledged + u32::MAX, 0)
+    );
     deliver(&mut server, &probe, probe_at);
     let refusal = emitted(&mut server, probe_at);
     assert_eq!(refusal[0].0.window, 0);
     deliver(&mut client, &refusal, probe_at);
-    assert_eq!(client.retransmissions, 0);
+    assert!(emitted(&mut client, probe_at).is_empty());
+    assert_eq!(
+        client.congestion_window, congestion_window,
+        "probing is not loss"
+    );
+    assert!(
+        client.next_deadline().unwrap() > probe_at,
+        "the next probe waits longer"
+    );
     // The reader makes room, and the window update lets the data flow again.
     let opened = read_some(&mut server, 100_000);
     assert_eq!(opened.len(), 100_000);
@@ -1084,14 +1101,28 @@ fn forgets_a_half_open_connection_that_the_peer_resets() {
         (server.state(), server.connected()),
         (State::Closed, Err(Error::ConnectionReset))
     );
-    // A closed connection ignores whatever still arrives.
+    // A closed connection resets whatever acknowledgment still arrives, and ignores resets.
     server.receive(
         &Header {
             sequence: Sequence(11),
+            acknowledgment: Sequence(99),
             flags: Flags::ACK,
             ..Header::default()
         },
         b"late",
+        0,
+    );
+    let reset = emitted(&mut server, 0);
+    assert_eq!(
+        (reset[0].0.flags, reset[0].0.sequence),
+        (Flags::RST, Sequence(99))
+    );
+    server.receive(
+        &Header {
+            flags: Flags::RST | Flags::ACK,
+            ..Header::default()
+        },
+        &[],
         0,
     );
     assert!(emitted(&mut server, 0).is_empty());
@@ -1188,4 +1219,178 @@ fn refuses_writes_once_aborted() {
     client.abort();
     assert!(client.writable());
     assert_eq!(client.write([&b"x"[..]]), Err(Error::BrokenPipe));
+}
+
+#[test]
+fn challenges_implausibly_old_acknowledgments() {
+    let (mut client, mut server) = pair();
+    let old = Header {
+        sequence: client.receive_next,
+        acknowledgment: client.unacknowledged + (u32::MAX - client.largest_window as u32 - 10),
+        flags: Flags::ACK,
+        window: 7,
+        ..Header::default()
+    };
+    client.receive(&old, b"ignored", 0);
+    assert!(client.receive_buffer.is_empty(), "its data is dropped");
+    assert_eq!(
+        emitted(&mut client, 0).len(),
+        1,
+        "with a challenge acknowledgment"
+    );
+    // Another so soon draws none (RFC 5961, section 7).
+    client.receive(&old, b"ignored", 1);
+    assert!(emitted(&mut client, 1).is_empty());
+    client.receive(&old, b"ignored", INVALID_ACK_INTERVAL + 1);
+    assert_eq!(emitted(&mut client, INVALID_ACK_INTERVAL + 1).len(), 1);
+    let _ = &mut server;
+}
+
+#[test]
+fn grows_the_congestion_window_slowly_past_the_threshold() {
+    let (mut client, mut server) = pair();
+    client.threshold = 2 * SEGMENT;
+    client.congestion_window = 2 * SEGMENT;
+    client.write([&vec![1; 2 * SEGMENT][..]]).unwrap();
+    settle(&mut client, &mut server, 0);
+    assert_eq!(
+        client.congestion_window,
+        2 * SEGMENT + SEGMENT / 2,
+        "one segment per window of acknowledgments"
+    );
+}
+
+#[test]
+fn ignores_data_beyond_the_fin() {
+    let (mut client, mut server) = pair();
+    client.shutdown_write();
+    settle(&mut client, &mut server, 0);
+    assert!(server.fin_received);
+    // A FIN held out of order bounds the data after it too.
+    let (mut client, mut server) = pair();
+    let next = server.receive_next;
+    let fin = Header {
+        sequence: next + 4,
+        acknowledgment: server.next,
+        flags: Flags::ACK | Flags::FIN,
+        window: 100,
+        ..Header::default()
+    };
+    server.receive(&fin, &[], 0);
+    let beyond = Header {
+        sequence: next + 4,
+        acknowledgment: server.next,
+        flags: Flags::ACK,
+        window: 100,
+        ..Header::default()
+    };
+    server.receive(&beyond, b"late", 0);
+    let first = Header {
+        sequence: next,
+        flags: Flags::ACK,
+        ..beyond
+    };
+    server.receive(&first, b"datalate", 0);
+    assert_eq!(read_all(&mut server), b"data");
+    assert!(server.fin_received);
+    let _ = &mut client;
+}
+
+#[test]
+fn resets_when_data_arrives_for_a_closed_socket() {
+    let (mut client, mut server) = pair();
+    client.close(0);
+    settle(&mut client, &mut server, 0);
+    assert_eq!(client.state(), State::FinWait2);
+    server.write([&b"unwanted"[..]]).unwrap();
+    deliver(&mut client, &emitted(&mut server, 1), 1);
+    assert_eq!(emitted(&mut client, 1)[0].0.flags, Flags::RST);
+    assert!(client.is_finished());
+}
+
+#[test]
+fn probes_again_when_the_probe_found_no_room() {
+    let (mut client, _) = pair();
+    client.write([&b"waiting"[..]]).unwrap();
+    client.window = 0;
+    client.probe = true;
+    client.transmit(0, &mut |_, _| false);
+    assert!(client.probe, "still due");
+    let probe = emitted(&mut client, 0);
+    assert_eq!(
+        (probe[0].0.sequence, probe[0].1.len()),
+        (client.unacknowledged + u32::MAX, 0)
+    );
+    assert_eq!(client.probes, 1);
+    // A probe that comes due once the window has opened again sends nothing.
+    client.window = 1_000;
+    client.probe = true;
+    let segments = emitted(&mut client, 0);
+    assert!(
+        segments.iter().all(|(_, payload)| !payload.is_empty()),
+        "only data"
+    );
+    assert!(!client.probe);
+}
+
+#[test]
+fn probes_instead_when_the_window_closes_on_data_in_flight() {
+    let (mut client, mut server) = pair();
+    client.write([&b"in flight"[..]]).unwrap();
+    emitted(&mut client, 0);
+    // The peer shrinks its window to nothing without taking the data.
+    let closed = Header {
+        sequence: client.receive_next,
+        acknowledgment: client.unacknowledged,
+        flags: Flags::ACK,
+        window: 0,
+        ..Header::default()
+    };
+    client.receive(&closed, &[], 0);
+    assert_eq!(client.window, 0);
+    let deadline = client.next_deadline().unwrap();
+    client.poll(deadline);
+    assert_eq!(
+        client.high, client.unacknowledged,
+        "nothing counts as in flight"
+    );
+    let probe = emitted(&mut client, deadline);
+    assert_eq!(probe[0].1.len(), 0);
+    // Once the window opens, the data goes again from the start.
+    deliver(&mut server, &probe, deadline);
+    deliver(&mut client, &emitted(&mut server, deadline), deadline);
+    settle(&mut client, &mut server, deadline);
+    assert_eq!(read_all(&mut server), b"in flight");
+}
+
+#[test]
+fn gives_up_probing_for_a_closed_socket() {
+    let (mut client, mut server) = pair();
+    let room = server.receive_window();
+    server.receive_buffer.extend(core::iter::repeat_n(0, room));
+    // The server's window closes; its socket then closes with output it cannot send.
+    client.ack_pending = true;
+    settle(&mut client, &mut server, 0);
+    server.write([&b"never read"[..]]).unwrap();
+    client
+        .receive_buffer
+        .extend(core::iter::repeat_n(0, client.receive_window()));
+    client.ack_pending = true;
+    settle(&mut client, &mut server, 0);
+    assert_eq!(server.window, 0);
+    server.orphan();
+    let mut last = Vec::new();
+    for _ in 0..=ORPHAN_PROBES {
+        let now = server.next_deadline().unwrap();
+        server.poll(now);
+        last = emitted(&mut server, now);
+        deliver(&mut client, &last, now);
+        deliver(
+            &mut server,
+            &emitted(&mut client, now + INVALID_ACK_INTERVAL),
+            now,
+        );
+    }
+    assert_eq!(server.error(), Some(Error::TimedOut));
+    assert_eq!(last[0].0.flags, Flags::RST);
 }

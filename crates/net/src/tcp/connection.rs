@@ -31,6 +31,14 @@ pub const ACK_DELAY: u64 = 40_000_000;
 pub const TIME_WAIT: u64 = 60_000_000_000;
 /// How long a closed socket's connection waits in FIN-WAIT-2 for the peer's FIN, as Linux's `tcp_fin_timeout`.
 pub const FIN_TIMEOUT: u64 = 60_000_000_000;
+/// The least segment size taken from a peer, as on Linux: smaller ones would fragment the stream into tiny segments.
+pub const MINIMUM_SEGMENT_SIZE: usize = 88;
+/// How seldom a connection acknowledges segments that carry nothing it can accept, and challenges resets and SYNs (RFC 5961, section 7), as Linux's `tcp_invalid_ratelimit`.
+pub const INVALID_ACK_INTERVAL: u64 = 500_000_000;
+/// How many segments a new connection acknowledges at once, before it delays acknowledgments, as Linux's quick acknowledgments.
+pub const QUICK_ACKS: u32 = 16;
+/// How many window probes a closed socket's connection sends a peer that keeps its window closed, before it gives up, as Linux's `tcp_orphan_retries`.
+pub const ORPHAN_PROBES: u32 = 8;
 /// The initial congestion window, in segments (RFC 6928).
 const INITIAL_SEGMENTS: usize = 10;
 /// The most out-of-order segments held for reassembly.
@@ -125,8 +133,14 @@ pub struct Connection {
     /// The segment being timed: the acknowledgment that covers it, and when it was sent.
     sample: Option<(Sequence, u64)>,
     retransmissions: u32,
-    /// Send one byte into a zero window, to learn when it opens.
+    /// Probe a closed window, to learn when it opens.
     probe: bool,
+    /// Probes sent since the window closed.
+    probes: u32,
+    /// When an acknowledgment last answered a segment that carried nothing acceptable, or challenged one.
+    last_invalid_ack: Option<u64>,
+    /// Segments still to acknowledge at once.
+    quick_acks: u32,
 
     // Congestion control.
     congestion_window: usize,
@@ -134,6 +148,8 @@ pub struct Connection {
     duplicates: u32,
     /// The highest sequence number sent when fast recovery began.
     recovery: Option<Sequence>,
+    /// The highest sequence number sent when recovery or a timeout last began, below which duplicate acknowledgments start no new recovery (RFC 6582, section 3.2).
+    recover: Sequence,
     /// Retransmit the first unacknowledged segment at once.
     retransmit_first: bool,
 
@@ -202,10 +218,14 @@ impl Connection {
             sample: None,
             retransmissions: 0,
             probe: false,
+            probes: 0,
+            last_invalid_ack: None,
+            quick_acks: QUICK_ACKS,
             congestion_window: INITIAL_SEGMENTS * segment_limit.min(DEFAULT_SEGMENT_SIZE),
             threshold: usize::MAX,
             duplicates: 0,
             recovery: None,
+            recover: initial_send,
             retransmit_first: false,
             close_deadline: None,
             orphaned: false,
@@ -253,7 +273,7 @@ impl Connection {
             .options
             .maximum_segment_size
             .map_or(DEFAULT_SEGMENT_SIZE, usize::from);
-        self.segment_size = peer.min(self.segment_limit).max(1);
+        self.segment_size = peer.max(MINIMUM_SEGMENT_SIZE).min(self.segment_limit);
         self.congestion_window = INITIAL_SEGMENTS * self.segment_size;
         // Both sides scale only if both offer to (RFC 7323, section 2.2).
         self.scaling = syn.options.window_scale.is_some();
@@ -400,7 +420,10 @@ impl Connection {
     /// Send a FIN after the buffered data. Before the handshake has finished, a connection being opened is abandoned.
     pub fn shutdown_write(&mut self) {
         match self.state {
-            State::SynSent => self.close_now(),
+            State::SynSent => {
+                self.error.get_or_insert(Error::NotConnected);
+                self.close_now();
+            }
             State::Established => self.state = State::FinWait1,
             State::CloseWait => self.state = State::LastAck,
             _ => {}
@@ -411,6 +434,11 @@ impl Connection {
     /// Read no more: reads return 0 from now on.
     pub fn shutdown_read(&mut self) {
         self.read_shutdown = true;
+    }
+
+    /// The socket is closing, and will close the connection once its owned output has been copied: from now on, the connection resets on new data, and probes a closed window only so often.
+    pub fn orphan(&mut self) {
+        self.orphaned = true;
     }
 
     /// The socket is closing: finish sending and exchange FINs without it, or reset the connection if data it never read remains (RFC 2525, section 2.17), or the handshake is unfinished.
@@ -438,7 +466,8 @@ impl Connection {
                 | State::FinWait2
                 | State::CloseWait
         ) {
-            self.reset = Some(self.next);
+            // The highest sequence number sent, which a peer that has received everything expects (RFC 5961, section 3).
+            self.reset = Some(self.high);
         }
         self.close_now();
     }
@@ -449,8 +478,39 @@ impl Connection {
         self.ack_deadline = None;
         self.close_deadline = None;
         self.ack_pending = false;
-        self.send_buffer.clear();
-        self.out_of_order.clear();
+        self.release_sending();
+    }
+
+    /// Free the memory that sending and reassembly hold, which a connection that is done with them needs no more.
+    fn release_sending(&mut self) {
+        self.send_buffer = VecDeque::new();
+        self.out_of_order = Vec::new();
+    }
+
+    fn enter_time_wait(&mut self, now: u64) {
+        self.state = State::TimeWait;
+        self.close_deadline = Some(now + TIME_WAIT);
+        self.retransmit_deadline = None;
+        self.release_sending();
+    }
+
+    /// Acknowledge a segment that carried nothing acceptable, or challenge one, unless one was acknowledged so recently (RFC 5961, section 7): two sides out of step must not answer each other's acknowledgments forever.
+    fn acknowledge_invalid(&mut self, now: u64) {
+        if self
+            .last_invalid_ack
+            .is_none_or(|last| now < last || now - last >= INVALID_ACK_INTERVAL)
+        {
+            self.ack_pending = true;
+            self.last_invalid_ack = Some(now);
+        }
+    }
+
+    /// Whether a SYN may reopen this connection's addresses: a SYN beyond its sequence numbers, while it waits out TIME-WAIT (RFC 6191).
+    pub fn accepts_new_syn(&self, segment: &Header) -> bool {
+        self.state == State::TimeWait
+            && segment.flags.contains(Flags::SYN)
+            && !segment.flags.contains(Flags::ACK)
+            && segment.sequence > self.receive_next
     }
 
     // Receiving segments.
@@ -474,7 +534,13 @@ impl Connection {
     pub fn receive(&mut self, segment: &Header, payload: &[u8], now: u64) {
         let flags = segment.flags;
         match self.state {
-            State::Closed => return,
+            // A closed connection whose socket is still open answers with a reset (RFC 9293, section 3.10.7.1).
+            State::Closed => {
+                if flags.contains(Flags::ACK) && !flags.contains(Flags::RST) {
+                    self.reset = Some(segment.acknowledgment);
+                }
+                return;
+            }
             State::SynSent => return self.receive_in_syn_sent(segment, now),
             // The peer sent its SYN again: the SYN-ACK was lost.
             State::SynReceived
@@ -494,7 +560,6 @@ impl Connection {
             + usize::from(flags.contains(Flags::FIN));
         if !self.acceptable(segment.sequence, length) {
             if !flags.contains(Flags::RST) {
-                self.ack_pending = true;
                 // A closed window accepts no data, but must still take acknowledgments (RFC 9293, section 3.10.7.4).
                 if self.receive_window() == 0
                     && segment.sequence == self.receive_next
@@ -504,6 +569,16 @@ impl Connection {
                 {
                     self.receive_acknowledgment(segment, payload, now);
                 }
+                // A FIN sent again: the peer did not hear the acknowledgment, which TIME-WAIT is there to repeat.
+                if self.state == State::TimeWait && flags.contains(Flags::FIN) {
+                    self.close_deadline = Some(now + TIME_WAIT);
+                }
+                // Data, a SYN or a FIN out of the window is answered at once, so that its sender learns where this side is; a segment carrying nothing, such as a window probe, only so often.
+                if length > 0 {
+                    self.ack_pending = true;
+                } else {
+                    self.acknowledge_invalid(now);
+                }
             }
             return;
         }
@@ -512,13 +587,13 @@ impl Connection {
             if segment.sequence == self.receive_next {
                 self.reset_by_peer();
             } else {
-                self.ack_pending = true;
+                self.acknowledge_invalid(now);
             }
             return;
         }
         if flags.contains(Flags::SYN) {
             // A challenge acknowledgment (RFC 5961, section 4).
-            self.ack_pending = true;
+            self.acknowledge_invalid(now);
             return;
         }
         if !flags.contains(Flags::ACK) {
@@ -585,7 +660,8 @@ impl Connection {
         if let Some((end, sent)) = self.sample
             && acknowledgment >= end
         {
-            self.measure(now - sent);
+            // A clock that went backwards measures nothing.
+            self.measure(now.saturating_sub(sent));
             self.sample = None;
         }
         self.retransmissions = 0;
@@ -625,6 +701,13 @@ impl Connection {
             self.ack_pending = true;
             return false;
         }
+        // An acknowledgment older than the largest window the peer has offered is implausible (RFC 5961, section 5).
+        if acknowledgment < self.unacknowledged
+            && (self.unacknowledged - acknowledgment) as usize > self.largest_window
+        {
+            self.acknowledge_invalid(now);
+            return false;
+        }
         let window = usize::from(segment.window) << self.send_shift;
         let segment_size = self.segment_size;
         if acknowledgment > self.unacknowledged {
@@ -656,30 +739,34 @@ impl Connection {
             && window == self.window
             && self.high != self.unacknowledged
         {
-            // A duplicate acknowledgment (RFC 5681, section 2): the third means a segment is lost.
+            // A duplicate acknowledgment (RFC 5681, section 2): the third means a segment is lost, unless it is from before the last recovery or timeout (RFC 6582, section 3.2); during recovery, each one means a segment has left the network.
             self.duplicates += 1;
-            if self.duplicates == 3 && self.recovery.is_none() {
+            if self.recovery.is_some() {
+                self.congestion_window += segment_size;
+            } else if self.duplicates == 3 && acknowledgment > self.recover {
                 let flight = (self.high - self.unacknowledged) as usize;
                 self.threshold = (flight / 2).max(2 * segment_size);
                 self.congestion_window = self.threshold + 3 * segment_size;
                 self.recovery = Some(self.high);
+                self.recover = self.high;
                 self.retransmit_first = true;
                 self.sample = None;
-            } else if self.duplicates > 3 && self.recovery.is_some() {
-                self.congestion_window += segment_size;
             }
         }
         if self.window_sequence < segment.sequence
             || (self.window_sequence == segment.sequence
                 && self.window_acknowledgment <= acknowledgment)
         {
+            if window > 0 {
+                self.probes = 0;
+            }
             self.window = window;
             self.largest_window = self.largest_window.max(window);
             self.window_sequence = segment.sequence;
             self.window_acknowledgment = acknowledgment;
         }
-        if self.window == 0 {
-            // The peer answers while its window is closed: it is alive, however long it stays closed.
+        if self.window == 0 && !self.orphaned {
+            // The peer answers while its window is closed: it is alive, however long it stays closed, as long as a socket waits on the connection.
             self.retransmissions = 0;
         }
         if self.fin_sent && self.unacknowledged == self.high {
@@ -690,10 +777,7 @@ impl Connection {
                         self.close_deadline = Some(now + FIN_TIMEOUT);
                     }
                 }
-                State::Closing => {
-                    self.state = State::TimeWait;
-                    self.close_deadline = Some(now + TIME_WAIT);
-                }
+                State::Closing => self.enter_time_wait(now),
                 State::LastAck => self.close_now(),
                 _ => {}
             }
@@ -718,6 +802,20 @@ impl Connection {
                 .receive_window()
                 .saturating_sub((sequence - self.receive_next) as usize);
             data = &data[..data.len().min(room)];
+            // Nothing follows the FIN.
+            if let Some(fin) = self.fin_at {
+                let before_fin = if fin > sequence {
+                    (fin - sequence) as usize
+                } else {
+                    0
+                };
+                data = &data[..data.len().min(before_fin)];
+            }
+            if !data.is_empty() && self.orphaned {
+                // Nobody will read it: tell the peer, as Linux does, rather than let it believe its data arrived.
+                self.abort();
+                return;
+            }
             if data.is_empty() {
                 // Nothing new: a retransmission, to acknowledge again.
                 self.ack_pending = true;
@@ -726,7 +824,11 @@ impl Connection {
                 self.receive_next = self.receive_next + data.len() as u32;
                 self.unacknowledged_received += data.len();
                 let filled = self.reassemble();
-                if filled || self.unacknowledged_received >= 2 * self.segment_size {
+                let quick = self.quick_acks > 0;
+                if quick {
+                    self.quick_acks -= 1;
+                }
+                if filled || quick || self.unacknowledged_received >= 2 * self.segment_size {
                     self.ack_pending = true;
                 } else if self.ack_deadline.is_none() {
                     self.ack_deadline = Some(now + ACK_DELAY);
@@ -750,20 +852,23 @@ impl Connection {
             self.receive_next = self.receive_next + 1;
             self.fin_received = true;
             self.ack_pending = true;
-            self.state = match self.state {
-                State::Established => State::CloseWait,
-                State::FinWait1 => State::Closing,
-                _ => {
-                    self.close_deadline = Some(now + TIME_WAIT);
-                    State::TimeWait
-                }
-            };
+            match self.state {
+                State::Established => self.state = State::CloseWait,
+                State::FinWait1 => self.state = State::Closing,
+                _ => self.enter_time_wait(now),
+            }
         }
     }
 
     /// Keep a segment that arrived beyond a gap, in order, unless too many already wait.
     fn hold(&mut self, sequence: Sequence, data: &[u8]) {
-        if self.out_of_order.len() == OUT_OF_ORDER_LIMIT {
+        // A retransmission of a segment already held adds nothing.
+        if self.out_of_order.len() == OUT_OF_ORDER_LIMIT
+            || self
+                .out_of_order
+                .iter()
+                .any(|(held, bytes)| *held == sequence && bytes.len() >= data.len())
+        {
             return;
         }
         let offset = |held: Sequence| held - self.receive_next;
@@ -895,8 +1000,24 @@ impl Connection {
                 | State::Closing
                 | State::LastAck
         );
+        if sending && self.probe {
+            self.probe = false;
+            // A window probe takes no sequence space: a segment one before SND.UNA, which the peer answers with its window, as Linux sends.
+            if self.window == 0 && self.high == self.unacknowledged && !self.send_buffer.is_empty()
+            {
+                let header = self.header(self.unacknowledged + u32::MAX, Flags::ACK);
+                if emit(&header, &[]) {
+                    self.probes += 1;
+                } else {
+                    self.probe = true;
+                }
+            }
+        }
         if sending && self.retransmit_first {
-            let length = self.send_buffer.len().min(self.segment_size);
+            // Only what was sent: an acknowledgment of more could not be taken.
+            let in_flight =
+                ((self.high - self.unacknowledged) as usize).min(self.send_buffer.len());
+            let length = in_flight.min(self.segment_size);
             let fin = self.fin_sent && length == self.send_buffer.len();
             let flags = if fin {
                 Flags::ACK | Flags::FIN
@@ -915,13 +1036,10 @@ impl Connection {
                 let in_flight = offset;
                 let available = self.send_buffer.len().saturating_sub(offset);
                 let fin_due = self.fin_queued && offset <= self.send_buffer.len();
-                let mut allowance = self
+                let allowance = self
                     .window
                     .min(self.congestion_window)
                     .saturating_sub(in_flight);
-                if self.probe && self.window == 0 && in_flight == 0 {
-                    allowance = 1;
-                }
                 let length = available.min(allowance).min(self.segment_size);
                 let fin = fin_due && length == available;
                 if length == 0 && !fin {
@@ -962,7 +1080,6 @@ impl Connection {
                 self.next = end;
                 self.high = self.high.max(end);
                 self.fin_sent |= fin;
-                self.probe = false;
                 self.retransmit_deadline.get_or_insert(now + self.timeout);
                 if fin {
                     break;
@@ -1040,10 +1157,21 @@ impl Connection {
                 self.threshold = (flight / 2).max(2 * self.segment_size);
                 self.congestion_window = self.segment_size;
                 self.recovery = None;
+                self.recover = self.high;
                 self.duplicates = 0;
                 self.next = self.unacknowledged;
                 self.short_end = None;
-                self.probe = self.window == 0;
+                if self.window == 0 {
+                    // The window closed on data in flight: nothing more may be sent, so probe it instead, starting again from the first unacknowledged byte once it opens.
+                    self.high = self.unacknowledged;
+                    self.fin_sent = false;
+                    self.probe = true;
+                }
+            }
+            // The persist timer: probe the closed window, for as long as the peer answers, unless nobody waits on the connection any more.
+            _ if self.orphaned && self.probes >= ORPHAN_PROBES => {
+                self.error = Some(Error::TimedOut);
+                self.abort();
             }
             _ => self.probe = true,
         }

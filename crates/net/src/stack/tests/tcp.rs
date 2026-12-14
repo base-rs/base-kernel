@@ -944,3 +944,301 @@ fn reads_shut_down_and_readiness_of_connections() {
     );
     assert!(stack.is_blocked());
 }
+
+// Regressions from the adversarial review.
+
+fn submit(stack: &mut Stack, id: TcpId, length: usize, byte: u8) {
+    stack
+        .tcp_submit(id, Box::new(vec![byte; length]), 0, &mut Frames::default())
+        .map_err(|(error, _)| error)
+        .unwrap();
+}
+
+fn read_at(stack: &mut Stack, id: TcpId, length: usize, now: u64) -> Result<Vec<u8>, Error> {
+    let mut buffer = vec![0; length];
+    let count = stack.tcp_read(
+        id,
+        &mut [&mut buffer[..]],
+        false,
+        now,
+        &mut Frames::default(),
+    )?;
+    buffer.truncate(count);
+    Ok(buffer)
+}
+
+#[test]
+fn settles_when_both_sides_probe_closed_windows() {
+    // Window probes take no sequence space, and acknowledgments of segments carrying nothing acceptable are rate limited, so two closed windows cannot answer each other forever over loopback.
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    submit(&mut stack, client, 4 * BUFFER, 1);
+    submit(&mut stack, server, 4 * BUFFER, 2);
+    for _ in 0..40 {
+        let deadline = stack.next_deadline().unwrap();
+        stack.poll(deadline, &mut frames);
+    }
+    assert_eq!(read(&mut stack, server, 8).unwrap(), [1; 8]);
+}
+
+#[test]
+fn resumes_as_soon_as_a_closed_window_opens() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    let total = 3 * BUFFER;
+    submit(&mut stack, client, total, 7);
+    // The reader is away while the window stays closed and the persist timer probes it.
+    let mut now = 0;
+    for _ in 0..20 {
+        now = stack.next_deadline().unwrap();
+        stack.poll(now, &mut frames);
+    }
+    // Once it reads, the rest arrives without waiting for a timer.
+    let mut received = 0;
+    while received < total {
+        received += read_at(&mut stack, server, 1 << 20, now).unwrap().len();
+    }
+}
+
+#[test]
+fn chooses_ports_free_of_connections_waiting_out_time_wait() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (listening, local) = listener(&mut stack, loopback(0));
+    for _ in 0..2_000 {
+        let client = stack.tcp_open();
+        stack.tcp_connect(client, local, 0, &mut frames).unwrap();
+        let (server, _) = stack.tcp_accept(listening).unwrap();
+        // The client closes first, and waits out TIME-WAIT.
+        stack.tcp_close(client, 0, &mut frames).unwrap();
+        stack.tcp_close(server, 0, &mut frames).unwrap();
+    }
+}
+
+#[test]
+fn ignores_a_clock_that_goes_backwards() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    stack
+        .tcp_write(client, &[&[0; 10]], 100, &mut frames)
+        .unwrap();
+    assert_eq!(read_at(&mut stack, server, 100, 50).unwrap().len(), 10);
+}
+
+#[test]
+fn sends_owned_output_before_closing() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    let total = 4 * BUFFER;
+    submit(&mut stack, client, total, 3);
+    stack.tcp_close(client, 0, &mut frames).unwrap();
+    let mut received = 0;
+    loop {
+        let data = read_at(&mut stack, server, 1 << 20, 0).unwrap();
+        if data.is_empty() {
+            break;
+        }
+        received += data.len();
+    }
+    assert_eq!(received, total);
+    assert_eq!(
+        effects(&mut stack).1.len(),
+        1,
+        "the owner is released once copied"
+    );
+}
+
+#[test]
+fn survives_hostile_segments() {
+    let mut stack = neighborly_stack();
+    let mut frames = Frames::default();
+    let (listening, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    let hostile = Header {
+        options: crate::tcp::Options {
+            maximum_segment_size: Some(0),
+            window_scale: Some(200),
+        },
+        ..syn(80)
+    };
+    stack.receive(&tcp_frame(&hostile, &[]), 0, &mut frames, &mut Vec::new());
+    let (syn_ack, _) = sent_tcp(frames.sent.last().unwrap());
+    let ack = Header {
+        sequence: Sequence(1_001),
+        acknowledgment: syn_ack.sequence + 1,
+        flags: Flags::ACK,
+        ..syn(80)
+    };
+    stack.receive(&tcp_frame(&ack, &[]), 0, &mut frames, &mut Vec::new());
+    let (server, _) = stack.tcp_accept(listening).unwrap();
+    for index in 0..4_096u32 {
+        let garbage = Header {
+            sequence: Sequence(1_001u32.wrapping_add(index.wrapping_mul(0x9E37_79B9))),
+            acknowledgment: Sequence(
+                syn_ack
+                    .sequence
+                    .0
+                    .wrapping_add(index.wrapping_mul(0x7F4A_7C15)),
+            ),
+            flags: Flags((index % 64) as u8),
+            window: index as u16,
+            ..syn(80)
+        };
+        stack.receive(
+            &tcp_frame(&garbage, &vec![9; (index % 1400) as usize]),
+            u64::from(index),
+            &mut frames,
+            &mut Vec::new(),
+        );
+    }
+    let _ = stack.tcp_write(server, &[&[1; 5000]], 5_000, &mut frames);
+    stack.poll(u64::MAX / 2, &mut frames);
+}
+
+#[test]
+fn progresses_through_reads_alone() {
+    // Without timers, as when nothing polls the stack: data moves as the reader reads, whatever the sizes.
+    for chunk in [7, 1_000, 65_536, 1 << 20] {
+        let mut stack = Stack::new(None);
+        let (_, client, server) = connected(&mut stack);
+        submit(&mut stack, client, 1 << 20, 5);
+        let mut received = 0;
+        while received < 1 << 20 {
+            received += read_at(&mut stack, server, chunk, 0).unwrap().len();
+        }
+        for write in [1, 1_460, 65_496] {
+            for nodelay in [false, true] {
+                let mut stack = Stack::new(None);
+                let mut frames = Frames::default();
+                let (_, client, server) = connected(&mut stack);
+                stack
+                    .tcp_set_nodelay(client, nodelay, 0, &mut frames)
+                    .unwrap();
+                let (total, data) = (200_000, vec![6; write]);
+                let (mut sent, mut received) = (0, 0);
+                while received < total {
+                    let mut progressed = false;
+                    if sent < total
+                        && let Ok(count) = stack.tcp_write(
+                            client,
+                            &[&data[..write.min(total - sent)]],
+                            0,
+                            &mut frames,
+                        )
+                    {
+                        sent += count;
+                        progressed = true;
+                    }
+                    if let Ok(data) = read_at(&mut stack, server, chunk, 0) {
+                        received += data.len();
+                        progressed |= !data.is_empty();
+                    }
+                    assert!(
+                        progressed,
+                        "write {write}, read {chunk}, nodelay {nodelay}: stalled at {received}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn echoes_through_reads_alone() {
+    for chunk in [100, 1_460, 65_536, 1 << 20] {
+        let mut stack = Stack::new(None);
+        let mut frames = Frames::default();
+        let (_, client, server) = connected(&mut stack);
+        let (total, data) = (1 << 20, vec![1; chunk]);
+        let (mut sent, mut received, mut pending) = (0, 0, Vec::new());
+        while received < total {
+            let mut progressed = false;
+            if sent < total
+                && let Ok(count) =
+                    stack.tcp_write(client, &[&data[..chunk.min(total - sent)]], 0, &mut frames)
+            {
+                sent += count;
+                progressed = true;
+            }
+            if pending.is_empty()
+                && let Ok(data) = read_at(&mut stack, server, chunk, 0)
+            {
+                progressed |= !data.is_empty();
+                pending = data;
+            }
+            if !pending.is_empty()
+                && let Ok(count) = stack.tcp_write(server, &[&pending[..]], 0, &mut frames)
+            {
+                pending.drain(..count);
+                progressed = true;
+            }
+            if let Ok(data) = read_at(&mut stack, client, chunk, 0) {
+                received += data.len();
+                progressed |= !data.is_empty();
+            }
+            assert!(progressed, "chunk {chunk}: stalled at {received}");
+        }
+    }
+}
+
+#[test]
+fn acknowledges_a_new_connections_first_segments_at_once() {
+    // Quick acknowledgments: a reader that peeks for a whole request, written in two pieces, sees it without a delayed acknowledgment's timer.
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    stack.tcp_write(client, &[b"HEAD"], 0, &mut frames).unwrap();
+    stack.tcp_write(client, &[b"BODY"], 0, &mut frames).unwrap();
+    let mut buffer = [0; 8];
+    assert_eq!(
+        stack.tcp_read(server, &mut [&mut buffer[..]], true, 0, &mut frames),
+        Ok(8)
+    );
+}
+
+#[test]
+fn lets_a_new_syn_reopen_addresses_in_time_wait() {
+    let mut stack = neighborly_stack();
+    let mut frames = Frames::default();
+    let (listening, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    stack.receive(&tcp_frame(&syn(80), &[]), 0, &mut frames, &mut Vec::new());
+    let (syn_ack, _) = sent_tcp(frames.sent.last().unwrap());
+    let ack = Header {
+        sequence: Sequence(1_001),
+        acknowledgment: syn_ack.sequence + 1,
+        flags: Flags::ACK,
+        ..syn(80)
+    };
+    stack.receive(&tcp_frame(&ack, &[]), 0, &mut frames, &mut Vec::new());
+    let (server, _) = stack.tcp_accept(listening).unwrap();
+    // The server closes first, and waits out TIME-WAIT once the peer's FIN arrives.
+    stack.tcp_close(server, 0, &mut frames).unwrap();
+    let (fin, _) = sent_tcp(frames.sent.last().unwrap());
+    let fin_ack = Header {
+        sequence: Sequence(1_001),
+        acknowledgment: fin.sequence + 1,
+        flags: Flags::ACK | Flags::FIN,
+        ..syn(80)
+    };
+    stack.receive(&tcp_frame(&fin_ack, &[]), 0, &mut frames, &mut Vec::new());
+    // A SYN beyond the old connection's sequence numbers starts a new one at once.
+    stack.receive(
+        &tcp_frame(
+            &Header {
+                sequence: Sequence(900_000),
+                ..syn(80)
+            },
+            &[],
+        ),
+        1_000_000,
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert_eq!(
+        sent_tcp(frames.sent.last().unwrap()).0.flags,
+        Flags::SYN | Flags::ACK
+    );
+}
