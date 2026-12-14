@@ -1,0 +1,127 @@
+//! x86-64 support: boot, CPU registers and instructions, exceptions.
+
+mod boot;
+pub mod exceptions;
+
+use core::arch::asm;
+
+/// Write a byte to an I/O port.
+#[inline]
+pub fn outb(port: u16, value: u8) {
+    // SAFETY: Port I/O has no memory effects; callers choose ports of devices they own.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
+    };
+}
+
+/// Write a 32-bit value to an I/O port.
+#[inline]
+pub fn outl(port: u16, value: u32) {
+    // SAFETY: As for `outb`.
+    unsafe {
+        asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags))
+    };
+}
+
+/// Read a byte from an I/O port.
+#[inline]
+pub fn inb(port: u16) -> u8 {
+    let value: u8;
+    // SAFETY: As for `outb`.
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
+    };
+    value
+}
+
+#[inline]
+pub fn rdmsr(msr: u32) -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: Reading an MSR has no memory effects; callers read MSRs that exist.
+    unsafe {
+        asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags))
+    };
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// # Safety
+/// The MSR and value must be valid, and the write must not break invariants the kernel relies on.
+#[inline]
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    // SAFETY: Upheld by the caller.
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags));
+    }
+}
+
+#[inline]
+pub fn rdtsc() -> u64 {
+    // SAFETY: Reading the time-stamp counter has no side effects.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+pub struct Cpuid {
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
+
+#[inline]
+pub fn cpuid(leaf: u32, subleaf: u32) -> Cpuid {
+    let result = core::arch::x86_64::__cpuid_count(leaf, subleaf);
+    Cpuid {
+        eax: result.eax,
+        ebx: result.ebx,
+        ecx: result.ecx,
+        edx: result.edx,
+    }
+}
+
+/// Whether the processor supports 1 GiB pages.
+pub fn has_gigabyte_pages() -> bool {
+    cpuid(0x8000_0001, 0).edx & (1 << 26) != 0
+}
+
+/// A random 64-bit value from the processor's random number generator.
+pub fn rdrand() -> Option<u64> {
+    for _ in 0..10 {
+        let mut value = 0;
+        // SAFETY: The target enables `rdrand`; the hypervisor exposes it with `-cpu host`.
+        if unsafe { core::arch::x86_64::_rdrand64_step(&mut value) } == 1 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// # Safety
+/// `pml4` must be the physical address of a valid level-4 page table mapping the running code and data.
+pub unsafe fn load_page_table(pml4: u64) {
+    // SAFETY: Upheld by the caller.
+    unsafe { asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags)) };
+}
+
+pub fn read_cr2() -> u64 {
+    let value: u64;
+    // SAFETY: Reading CR2 has no side effects.
+    unsafe { asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+/// Stop this CPU until the next interrupt, with interrupts enabled.
+#[inline]
+pub fn halt() {
+    // SAFETY: Halting only waits for an interrupt.
+    unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
+}
+
+/// Set the FS base, which the standard library's thread-locals are addressed from.
+///
+/// # Safety
+/// `base` must point at a valid thread control block for the running thread.
+pub unsafe fn set_fs_base(base: u64) {
+    const IA32_FS_BASE: u32 = 0xC000_0100;
+    // SAFETY: Upheld by the caller.
+    unsafe { wrmsr(IA32_FS_BASE, base) };
+}

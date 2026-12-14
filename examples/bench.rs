@@ -1,0 +1,352 @@
+//! Echo and HTTP benchmark servers, written once against the scheduler capabilities and built for two guests:
+//!
+//! - Hermit: `NativeScheduler<HermitSelector>`.
+//! - Linux: `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs. As process 1 it mounts `/dev`, loads the virtio network driver and configures the interface itself.
+//!
+//! Arguments: `echo|http PORT [ADDRESS/PREFIX]`. The address is used only by the Linux init; Hermit takes its address from the kernel's `ip=` parameter.
+//!
+//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response.
+
+use base_scheduler::{
+    Cancellation, SocketAccept, SocketBind, SocketClose, SocketDomain, SocketListen, SocketOpen,
+    SocketSetOption, SocketStreamReader, SocketStreamReading, SocketStreamWriter,
+    SocketStreamWriting, SocketType, Spawn, TcpNoDelay,
+};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Waker},
+};
+
+const BUFFER_SIZE: usize = 64 * 1024;
+const RESPONSE: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\nHello, world!";
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Echo,
+    Http,
+}
+
+struct Arguments {
+    mode: Mode,
+    port: u16,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    address: Option<String>,
+}
+
+/// Parse the arguments that follow the mode, wherever the boot loader places the mode among the program's arguments.
+fn arguments() -> io::Result<Arguments> {
+    let arguments: Vec<String> = std::env::args().collect();
+    let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_owned());
+    let start = arguments
+        .iter()
+        .position(|argument| argument == "echo" || argument == "http")
+        .ok_or_else(|| invalid("usage: echo|http PORT [ADDRESS/PREFIX]"))?;
+    let mode = match arguments[start].as_str() {
+        "echo" => Mode::Echo,
+        _ => Mode::Http,
+    };
+    let port = arguments
+        .get(start + 1)
+        .and_then(|port| port.parse().ok())
+        .ok_or_else(|| invalid("expected a port"))?;
+    Ok(Arguments {
+        mode,
+        port,
+        address: arguments.get(start + 2).cloned(),
+    })
+}
+
+async fn echo<S>(scheduler: &S, socket: &S::Socket) -> io::Result<()>
+where
+    S: SocketStreamReading + SocketStreamWriting,
+    S::Socket: 'static,
+{
+    let never = Cancellation::never();
+    let mut reader = scheduler.socket_stream_reader(socket)?;
+    let mut writer = scheduler.socket_stream_writer(socket)?;
+    let mut buffer = vec![0; BUFFER_SIZE];
+    loop {
+        let count = reader.read_into(&mut buffer, &never).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut sent = 0;
+        while sent < count {
+            sent += writer.write(&buffer[sent..count], &never).await?;
+        }
+    }
+}
+
+async fn http<S>(scheduler: &S, socket: &S::Socket) -> io::Result<()>
+where
+    S: SocketStreamReading + SocketStreamWriting,
+    S::Socket: 'static,
+{
+    let never = Cancellation::never();
+    let mut reader = scheduler.socket_stream_reader(socket)?;
+    let mut writer = scheduler.socket_stream_writer(socket)?;
+    let mut input = vec![0; BUFFER_SIZE];
+    let mut filled = 0;
+    let mut output = Vec::new();
+    loop {
+        if filled == input.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request headers too large",
+            ));
+        }
+        let count = reader.read_into(&mut input[filled..], &never).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        filled += count;
+        // Answer each complete request; requests without bodies end with an empty line.
+        let mut consumed = 0;
+        while let Some(end) = input[consumed..filled]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            consumed += end + 4;
+            output.extend_from_slice(RESPONSE);
+        }
+        input.copy_within(consumed..filled, 0);
+        filled -= consumed;
+        let mut sent = 0;
+        while sent < output.len() {
+            sent += writer.write(&output[sent..], &never).await?;
+        }
+        output.clear();
+    }
+}
+
+async fn serve<S>(scheduler: Arc<S>, mode: Mode, port: u16) -> io::Result<()>
+where
+    S: SocketOpen
+        + SocketBind
+        + SocketListen
+        + SocketAccept
+        + SocketClose
+        + SocketSetOption<TcpNoDelay>
+        + SocketStreamReading
+        + SocketStreamWriting
+        + Spawn
+        + Send
+        + Sync
+        + 'static,
+    S::Socket: Send + Sync + 'static,
+{
+    let never = Cancellation::never();
+    let listener = scheduler
+        .socket_open(SocketDomain::Ipv4, SocketType::Stream, None, &never)
+        .await?;
+    scheduler
+        .socket_bind(&listener, ([0, 0, 0, 0], port).into(), &never)
+        .await?;
+    scheduler.socket_listen(&listener, 128, &never).await?;
+    println!("bench: serving {mode:?} on port {port}");
+
+    // Dropping a task handle destroys its task, so connections are retained until they finish.
+    let mut connections: Vec<Pin<Box<dyn Future<Output = _> + Send>>> = Vec::new();
+    loop {
+        let (socket, _) = scheduler.socket_accept(&listener, &never).await?;
+        scheduler
+            .socket_set_option(&socket, TcpNoDelay, true, &never)
+            .await?;
+        let task_scheduler = scheduler.clone();
+        let task = scheduler
+            .spawn(async move {
+                let scheduler = &*task_scheduler;
+                // Peers may reset their connections when a measurement ends.
+                let _ = match mode {
+                    Mode::Echo => echo(scheduler, &socket).await,
+                    Mode::Http => http(scheduler, &socket).await,
+                };
+                scheduler.socket_close(socket).await.ok();
+            })
+            .map_err(io::Error::other)?;
+        let mut context = Context::from_waker(Waker::noop());
+        connections.retain_mut(|task| task.as_mut().poll(&mut context).is_pending());
+        connections.push(Box::pin(task));
+    }
+}
+
+#[cfg(target_os = "hermit")]
+fn main() -> io::Result<()> {
+    let arguments = arguments()?;
+    let scheduler = Arc::new(base_kernel::scheduler(
+        base_kernel::NativeExecutorOptions::default(),
+    )?);
+    scheduler.block_on(serve(scheduler.clone(), arguments.mode, arguments.port))
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> io::Result<()> {
+    use base_scheduler_iouring::{IoUringOptions, IoUringSelector};
+    use base_scheduler_native::{NativeExecutorOptions, NativeScheduler};
+
+    let arguments = arguments()?;
+    if std::process::id() == 1 {
+        let address = arguments.address.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the Linux init needs an address",
+            )
+        })?;
+        linux_init::setup(address)?;
+    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let (selector, drivers) = IoUringSelector::with_workers(
+        IoUringOptions {
+            capacity: 1024,
+            ..Default::default()
+        },
+        workers,
+    )?;
+    let scheduler = Arc::new(NativeScheduler::with_drivers(
+        selector,
+        drivers,
+        NativeExecutorOptions {
+            workers,
+            ..Default::default()
+        },
+    )?);
+    println!("bench: {workers} workers over io_uring");
+    scheduler.block_on(serve(scheduler.clone(), arguments.mode, arguments.port))
+}
+
+#[cfg(not(any(target_os = "hermit", target_os = "linux")))]
+fn main() {
+    eprintln!("Build this example for x86_64-unknown-hermit or Linux.");
+}
+
+/// The work of an init system that the benchmark guest needs: device nodes, the virtio network driver and an address.
+#[cfg(target_os = "linux")]
+mod linux_init {
+    use std::{ffi::CString, fs::File, io, mem, net::Ipv4Addr, os::fd::AsRawFd, time::Duration};
+
+    /// Modules loaded in order from the initramfs: `virtio_net` needs `net_failover`, which needs `failover`.
+    const MODULES: [&str; 3] = ["failover", "net_failover", "virtio_net"];
+    const MODULE_INIT_COMPRESSED_FILE: libc::c_int = 4;
+
+    fn check(result: libc::c_int) -> io::Result<()> {
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mount(source: &str, target: &str, kind: &str) -> io::Result<()> {
+        let source = CString::new(source)?;
+        let target = CString::new(target)?;
+        let kind = CString::new(kind)?;
+        // SAFETY: The strings outlive the call; no mount data is passed.
+        check(unsafe {
+            libc::mount(
+                source.as_ptr(),
+                target.as_ptr(),
+                kind.as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        })
+    }
+
+    fn load(module: &str) -> io::Result<()> {
+        let file = File::open(format!("/modules/{module}.ko.zst"))?;
+        // SAFETY: The descriptor and the empty parameter string outlive the call.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_finit_module,
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                MODULE_INIT_COMPRESSED_FILE,
+            )
+        };
+        match result {
+            0 => Ok(()),
+            _ if io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    fn request(name: &str) -> libc::ifreq {
+        // SAFETY: An all-zero `ifreq` is a valid value.
+        let mut request: libc::ifreq = unsafe { mem::zeroed() };
+        for (target, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
+            *target = byte as libc::c_char;
+        }
+        request
+    }
+
+    fn address(address: Ipv4Addr) -> libc::sockaddr {
+        let address = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(address.octets()),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: `sockaddr_in` and `sockaddr` have the same size, and the family identifies the layout.
+        unsafe { mem::transmute(address) }
+    }
+
+    /// Assign an IPv4 address and prefix to an interface and bring it up.
+    fn configure(name: &str, ip: Ipv4Addr, prefix: u32) -> io::Result<()> {
+        // SAFETY: Plain integer arguments.
+        let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        check(socket)?;
+        let netmask = Ipv4Addr::from(u32::MAX.checked_shl(32 - prefix).unwrap_or(0));
+        let result = (|| {
+            let mut ifreq = request(name);
+            ifreq.ifr_ifru.ifru_addr = address(ip);
+            // SAFETY: `ifreq` outlives each call and matches each request's layout.
+            check(unsafe { libc::ioctl(socket, libc::SIOCSIFADDR, &ifreq) })?;
+            ifreq.ifr_ifru.ifru_netmask = address(netmask);
+            check(unsafe { libc::ioctl(socket, libc::SIOCSIFNETMASK, &ifreq) })?;
+            check(unsafe { libc::ioctl(socket, libc::SIOCGIFFLAGS, &mut ifreq) })?;
+            // SAFETY: `SIOCGIFFLAGS` initialized the flags.
+            unsafe {
+                ifreq.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+            }
+            check(unsafe { libc::ioctl(socket, libc::SIOCSIFFLAGS, &ifreq) })
+        })();
+        // SAFETY: The socket is owned here and not used again.
+        unsafe { libc::close(socket) };
+        result
+    }
+
+    pub fn setup(address: &str) -> io::Result<()> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected ADDRESS/PREFIX");
+        let (ip, prefix) = address.split_once('/').ok_or_else(invalid)?;
+        let ip: Ipv4Addr = ip.parse().map_err(|_| invalid())?;
+        let prefix: u32 = prefix.parse().map_err(|_| invalid())?;
+
+        mount("devtmpfs", "/dev", "devtmpfs")?;
+        mount("proc", "/proc", "proc")?;
+        for module in MODULES {
+            load(module)?;
+        }
+        configure("lo", Ipv4Addr::LOCALHOST, 8)?;
+        // The driver registers the interface as it probes the device; allow it a moment.
+        let mut attempts = 0;
+        loop {
+            match configure("eth0", ip, prefix) {
+                Ok(()) => break,
+                Err(error) if attempts < 50 => {
+                    attempts += 1;
+                    let _ = error;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        println!("bench: eth0 is {ip}/{prefix}");
+        Ok(())
+    }
+}

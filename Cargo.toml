@@ -1,0 +1,49 @@
+[package]
+name = "base-kernel"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+members = [".", "crates/kernel"]
+
+[features]
+default = ["virtio-net"]
+# Hermit's virtio network driver. Without it, Hermit uses its loopback device, as the conformance tests do.
+virtio-net = ["hermit/virtio-net"]
+
+[dependencies]
+# The portable-native branch of base-scheduler, until the selector split is released.
+base-scheduler = { path = "../base-scheduler-portable-native" }
+base-scheduler-native = { path = "../base-scheduler-portable-native/crates/native", default-features = false }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+hermit-abi = "0.5"
+# Hermit's kernel main branch, which boots with current loaders (v0.5.7 and later map RAM with huge pages, which released kernels cannot remap).
+hermit = { git = "https://github.com/hermit-os/kernel.git", rev = "21f7b0ea84cff643577b9a03eecc47b94682d044", default-features = false, features = [
+    "loader",
+    "acpi",
+    "pci",
+    "smp",
+    "fsgsbase",
+    "kernel-stack",
+    "tcp",
+    "udp",
+    "dhcpv4",
+    "dns",
+] }
+
+# The Linux guest of the benchmark comparison (`examples/bench.rs`, `bench/`).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+base-scheduler-iouring = { path = "../base-scheduler-portable-native/crates/iouring" }
+libc = "0.2"
+
+[dev-dependencies]
+base-scheduler-conformance = { path = "../base-scheduler-portable-native/crates/conformance" }
+futures-lite = "2.6.1"
+
+# Images optimize across the kernel, the standard library and the application.
+[profile.release]
+lto = "fat"
+codegen-units = 1

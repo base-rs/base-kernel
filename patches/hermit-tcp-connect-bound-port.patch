@@ -1,0 +1,19 @@
+diff --git a/src/fd/socket/tcp.rs b/src/fd/socket/tcp.rs
+index ff28e7f..f2d4866 100644
+--- a/src/fd/socket/tcp.rs
++++ b/src/fd/socket/tcp.rs
+@@ -288,7 +288,13 @@ impl ObjectInterface for Socket {
+ 			return Err(Errno::Io);
+ 		};
+ 
+-		self.with_context(|socket, cx| socket.connect(cx, endpoint, get_ephemeral_port()))
++		// Connect from the bound port, if the socket was bound, as POSIX requires.
++		let local_port = if self.endpoint.port == 0 {
++			get_ephemeral_port()
++		} else {
++			self.endpoint.port
++		};
++		self.with_context(|socket, cx| socket.connect(cx, endpoint, local_port))
+ 			.map_err(|_| Errno::Io)?;
+ 
+ 		future::poll_fn(|cx| {

@@ -1,0 +1,3 @@
+[toolchain]
+# Hermit publishes its prebuilt standard library (rust-std-hermit) for specific stable releases only.
+channel = "1.99.0"
