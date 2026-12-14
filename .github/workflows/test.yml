@@ -46,7 +46,8 @@ jobs:
           version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           curl --fail --location --silent --show-error \
             "https://github.com/hermit-os/rust-std-hermit/releases/download/$version/rust-std-$version-x86_64-unknown-hermit.tar.gz" | tar -xz -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/rust-std-$version-x86_64-unknown-hermit/install.sh" --prefix="$(rustc --print sysroot)"
+          # The script takes no arguments: it installs the toolchain with rustup and the library into its sysroot.
+          "$RUNNER_TEMP/rust-std-$version-x86_64-unknown-hermit/install.sh"
       - name: Install QEMU and give the runner KVM, vhost-net and a tap device
         run: |
           sudo apt-get update
