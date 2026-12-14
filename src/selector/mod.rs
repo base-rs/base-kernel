@@ -1,8 +1,11 @@
 //! `KernelSelector`: Native's selector on our kernel.
 //!
-//! Each Native worker enters one `KernelDriver`. Its turn parks the worker's kernel thread until the deadline or the driver's waker, which unparks it: a wake-up from another CPU costs an interrupt only if that CPU has halted. Sockets and packet handles arrive with the network milestones; until then the selector has no operations, so closing it retires everything at once.
+//! Each Native worker enters one `KernelDriver`. Its turn parks the worker's kernel thread until the deadline or the driver's waker, which unparks it: a wake-up from another CPU costs an interrupt only if that CPU has halted.
+//!
+//! The first driver owns the network shard, if the image has one: its turn polls the shard, and before parking asks the device to interrupt, so that a frame arriving meanwhile unparks it. Sockets and packet handles arrive with the next milestones; until then the selector has no operations, so closing it retires everything at once.
 
 use base_scheduler_native::{Selector, SelectorDriver, SelectorWorker};
+use kernel::shard::Shard;
 use kernel::thread::{self, Thread, scheduler};
 use std::future::Future;
 use std::io;
@@ -42,8 +45,9 @@ pub struct KernelSelector {
 }
 
 impl KernelSelector {
-    /// A selector with one driver for each of `workers` Native workers.
+    /// A selector with one driver for each of `workers` Native workers. The first driver takes the network shard, if there is one.
     pub fn with_workers(workers: usize) -> (Self, Vec<KernelDriver>) {
+        let mut shard = kernel::shard::take();
         let closed = Arc::new(AtomicBool::new(false));
         let drivers: Vec<Arc<DriverShared>> = (0..workers)
             .map(|_| {
@@ -58,6 +62,7 @@ impl KernelSelector {
             .iter()
             .map(|shared| KernelDriver {
                 shared: shared.clone(),
+                shard: shard.take(),
             })
             .collect();
         (Self { closed, drivers }, handles)
@@ -88,6 +93,7 @@ impl Drop for KernelSelector {
 /// A movable driver, entered by one Native worker.
 pub struct KernelDriver {
     shared: Arc<DriverShared>,
+    shard: Option<Shard>,
 }
 
 impl SelectorDriver for KernelDriver {
@@ -96,8 +102,17 @@ impl SelectorDriver for KernelDriver {
     fn enter(self) -> KernelWorker {
         // Each driver is entered once, by its worker.
         let _ = self.shared.thread.set(thread::current());
+        let mut shard = self.shard;
+        if let Some(entered) = &mut shard
+            && let Err(message) = entered.enter()
+        {
+            // Without interrupts the shard would answer only when the worker happened to turn.
+            eprintln!("base-kernel: the network shard cannot run: {message}");
+            shard = None;
+        }
         KernelWorker {
             shared: self.shared,
+            shard,
             _thread_bound: PhantomData,
         }
     }
@@ -106,6 +121,7 @@ impl SelectorDriver for KernelDriver {
 /// An entered driver, on its worker's thread.
 pub struct KernelWorker {
     shared: Arc<DriverShared>,
+    shard: Option<Shard>,
     _thread_bound: PhantomData<*const ()>,
 }
 
@@ -120,14 +136,27 @@ impl SelectorWorker for KernelWorker {
 
     fn turn(&mut self, timeout: Option<Duration>) -> io::Result<bool> {
         let shared = &self.shared;
-        if !shared.woken.swap(false, Ordering::SeqCst) && timeout != Some(Duration::ZERO) {
-            let deadline = timeout.map(|timeout| {
-                kernel::time::monotonic_nanoseconds()
-                    .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
-            });
-            // Returns early after a wake-up, including one that raced this check, since `unpark` before `park` makes `park` return at once.
-            scheduler::park(deadline);
-            shared.woken.store(false, Ordering::SeqCst);
+        let worked = self.shard.as_mut().is_some_and(Shard::poll);
+        let woken = shared.woken.swap(false, Ordering::SeqCst);
+        if worked || woken || timeout == Some(Duration::ZERO) {
+            return Ok(shared.closed.load(Ordering::Acquire));
+        }
+        // Frames that arrived after the poll: poll again rather than park.
+        if let Some(shard) = &mut self.shard
+            && !shard.prepare_wait()
+        {
+            return Ok(shared.closed.load(Ordering::Acquire));
+        }
+        let deadline = timeout.map(|timeout| {
+            kernel::time::monotonic_nanoseconds()
+                .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
+        });
+        // Returns early after a wake-up or a device interrupt, including one that raced the checks above, since `unpark` before `park` makes `park` return at once.
+        scheduler::park(deadline);
+        shared.woken.store(false, Ordering::SeqCst);
+        if let Some(shard) = &mut self.shard {
+            shard.finish_wait();
+            shard.poll();
         }
         Ok(shared.closed.load(Ordering::Acquire))
     }

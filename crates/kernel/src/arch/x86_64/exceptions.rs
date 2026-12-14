@@ -205,6 +205,40 @@ exception_stubs:
     "#
 );
 
+// Device vectors: each stub records its vector in the CPU's pending mask (`Cpu::interrupts`, through the GS base), acknowledges the interrupt and returns; the idle loop wakes the thread registered for the vector. The stubs are 16 bytes apart, from `device_interrupt_stubs`.
+core::arch::global_asm!(
+    r#"
+    .pushsection .text.device_interrupts, "ax"
+    .balign 16
+    .global device_interrupt_stubs
+device_interrupt_stubs:
+    .set vector, 0
+    .rept {count}
+    .balign 16
+    push rax
+    mov eax, vector
+    jmp device_interrupt_common
+    .set vector, vector + 1
+    .endr
+
+device_interrupt_common:
+    push rcx
+    push rdx
+    lock bts qword ptr gs:[{pending}], rax
+    mov ecx, 0x80B
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+    .popsection
+    "#,
+    count = const crate::interrupt::DEVICE_VECTORS,
+    pending = const core::mem::offset_of!(crate::cpu::Cpu, interrupts),
+);
+
 /// The registers saved by `exception_common`, then the vector and error code, then the CPU's interrupt frame.
 #[repr(C)]
 struct Frame {
@@ -361,6 +395,7 @@ pub fn init() {
         static exception_stubs: [u64; 32];
         fn apic_interrupt();
         fn spurious_interrupt();
+        fn device_interrupt_stubs();
     }
     // SAFETY: Called once on the boot CPU before other CPUs start; the stubs are defined above.
     unsafe {
@@ -374,10 +409,20 @@ pub fn init() {
             };
             *entry = gate(stub, stack);
         }
-        idt[usize::from(super::apic::TIMER_VECTOR)] = gate(apic_interrupt as *const () as u64, 0);
-        idt[usize::from(super::apic::WAKE_VECTOR)] = gate(apic_interrupt as *const () as u64, 0);
-        idt[usize::from(super::apic::SPURIOUS_VECTOR)] =
-            gate(spurious_interrupt as *const () as u64, 0);
+        // Interrupts run on the interrupt stack: they may arrive while the idle loop polls.
+        let interrupt = super::gdt::INTERRUPT_STACK;
+        idt[usize::from(super::apic::TIMER_VECTOR)] =
+            gate(apic_interrupt as *const () as u64, interrupt);
+        idt[usize::from(super::apic::WAKE_VECTOR)] =
+            gate(apic_interrupt as *const () as u64, interrupt);
+        for index in 0..crate::interrupt::DEVICE_VECTORS {
+            let stub = device_interrupt_stubs as *const () as u64 + 16 * index as u64;
+            idt[usize::from(crate::interrupt::FIRST_DEVICE_VECTOR) + index] = gate(stub, interrupt);
+        }
+        idt[usize::from(super::apic::SPURIOUS_VECTOR)] = gate(
+            spurious_interrupt as *const () as u64,
+            super::gdt::INTERRUPT_STACK,
+        );
     }
     load();
 }

@@ -166,6 +166,19 @@ pub fn gs_base() -> u64 {
     base
 }
 
+/// Enable interrupts, which run on the interrupt stack (see `gdt`). Only the idle loop enables them.
+#[inline]
+pub fn enable_interrupts() {
+    // SAFETY: The interrupt handlers preserve every register and the flags, and run on their own stack. Not `nomem`: handlers change memory.
+    unsafe { asm!("sti", options(nostack)) };
+}
+
+#[inline]
+pub fn disable_interrupts() {
+    // SAFETY: Disabling interrupts only defers them. Not `nomem`: a compiler barrier, like `enable_interrupts`.
+    unsafe { asm!("cli", options(nostack)) };
+}
+
 /// Enable interrupts for exactly one `hlt`, then disable them again.
 ///
 /// Threads always run with interrupts disabled: a CPU takes interrupts only here, while idle. `sti` takes effect after the following instruction, so an interrupt that became pending before this call still ends the halt. A separate function, so that no caller keeps data in the red zone that the interrupt frame would overwrite.

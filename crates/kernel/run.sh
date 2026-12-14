@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 # Boot a base-kernel image in QEMU: run.sh IMAGE [ARGUMENTS...]
-# Kernel parameters go in BASE_KERNEL_PARAMETERS (for example `env=GREETING=hello`). Exits with the program's status.
+# Kernel parameters go in BASE_KERNEL_PARAMETERS (for example `env=GREETING=hello ip=10.77.0.2/24`). BASE_KERNEL_TAP names a tap device to attach as a virtio-net device, with vhost-net. Exits with the program's status.
 set -uo pipefail
 image="$1"
 shift
+network=()
+if [ -n "${BASE_KERNEL_TAP:-}" ]; then
+	network=(
+		-netdev "tap,id=net0,ifname=$BASE_KERNEL_TAP,script=no,downscript=no,vhost=on"
+		-device virtio-net-pci,netdev=net0,disable-legacy=on
+	)
+fi
 qemu-system-x86_64 \
 	-machine q35 -accel kvm -cpu host \
 	-smp "${BASE_KERNEL_CPUS:-1}" -m "${BASE_KERNEL_MEMORY:-512M}" \
 	-display none -serial stdio -no-reboot \
 	-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+	"${network[@]}" \
 	-kernel "$image" \
 	-append "${BASE_KERNEL_PARAMETERS:-} -- $*"
 status=$?

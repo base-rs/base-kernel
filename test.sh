@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot our kernel's examples in QEMU and check their exit statuses: test.sh [--release]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, and, given the tap device, ping the network example: test.sh [--release]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -21,7 +21,49 @@ expect() {
 	fi
 }
 
+# network_check CPUS: boot the `network` example on the tap device, ping it, and check that every echo request is answered and fragments are ignored.
+network_check() {
+	local cpus="$1" log
+	log=$(mktemp)
+	BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_TAP="$TAP" BASE_KERNEL_PARAMETERS="ip=$ADDRESS/24" \
+		timeout 120 cargo run -q ${PROFILE:-} --example network -- 15 >"$log" 2>&1 &
+	local vm=$!
+	for _ in $(seq 1 600); do
+		grep -q "answering" "$log" && break
+		sleep 0.1
+	done
+	local problems=()
+	ping -q -c 500 -i 0.002 -W 1 "$ADDRESS" | grep -q " 0% packet loss" || problems+=("small pings lost")
+	ping -q -c 200 -i 0.002 -W 1 -s 1472 "$ADDRESS" | grep -q " 0% packet loss" || problems+=("full-size pings lost")
+	# `ping` fails when nothing answers, so check its summary rather than its status.
+	local fragmented
+	fragmented=$(ping -q -c 2 -W 1 -s 3000 "$ADDRESS" || true)
+	grep -q "100% packet loss" <<<"$fragmented" || problems+=("a fragmented ping was answered")
+	wait "$vm"
+	local status=$?
+	[ "$status" -eq 0 ] || problems+=("status $status")
+	if [ ${#problems[@]} -eq 0 ]; then
+		echo "ok   network on $cpus CPUs: $(grep -o '[0-9]* frames received.*' "$log")"
+	else
+		echo "FAIL network on $cpus CPUs: ${problems[*]}"
+		tail -20 "$log" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	rm -f "$log"
+}
+
 PROFILE="${1:-}"
+TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
+ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
+
+# The protocols, on the host.
+if cargo test -q -p net --target x86_64-unknown-linux-gnu >/dev/null 2>&1; then
+	echo "ok   net: protocol tests on the host"
+else
+	echo "FAIL net: protocol tests on the host (cargo test -p net --target x86_64-unknown-linux-gnu)"
+	failures=$((failures + 1))
+fi
+
 expect 0 1 kernel hello first second
 expect 0 4 kernel hello
 for cpus in 1 2 4 8; do
@@ -31,4 +73,11 @@ expect 70 2 kernel overflow
 for cpus in 1 4 8; do
 	expect 0 "$cpus" base-kernel smoke
 done
+if ip link show "$TAP" >/dev/null 2>&1; then
+	for cpus in 1 4; do
+		network_check "$cpus"
+	done
+else
+	echo "skip network: no tap device $TAP (see the readme)"
+fi
 [ "$failures" -eq 0 ]

@@ -143,6 +143,8 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
     // Whether the last wait for work ended without any, so that the next one halts at once.
     let mut polled = false;
     loop {
+        // Device interrupts raised since the last pass wake their threads onto this queue.
+        crate::interrupt::dispatch(cpu);
         let now = time::monotonic_nanoseconds();
         let (next, deadline) = {
             let mut queue = cpu.queue.lock();
@@ -189,15 +191,19 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 drop(thread);
             }
             None if !polled => {
-                // Poll until work arrives, a timer is due, or the polling time is over; then look again, halting if there is still nothing to do.
+                // Poll until work arrives, a device interrupts, a timer is due, or the polling time is over; then look again, halting if there is still nothing to do. Interrupts are enabled meanwhile, so that a device's is taken at once.
                 let enqueued = cpu.enqueued.load(Ordering::Acquire);
                 let end = (now + POLL_NANOSECONDS).min(deadline.unwrap_or(u64::MAX));
-                while cpu.enqueued.load(Ordering::Acquire) == enqueued
-                    && time::monotonic_nanoseconds() < end
-                {
+                let quiet = || {
+                    cpu.enqueued.load(Ordering::Acquire) == enqueued
+                        && cpu.interrupts.load(Ordering::Relaxed) == 0
+                };
+                arch::enable_interrupts();
+                while quiet() && time::monotonic_nanoseconds() < end {
                     core::hint::spin_loop();
                 }
-                polled = cpu.enqueued.load(Ordering::Acquire) == enqueued;
+                arch::disable_interrupts();
+                polled = quiet();
                 cpu.idle.store(BUSY, Ordering::SeqCst);
             }
             None => {

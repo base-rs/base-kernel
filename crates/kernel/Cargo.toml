@@ -7,6 +7,7 @@ publish = false
 description = "The base-kernel kernel: boot, memory, threads, time and devices, compiled into the application."
 
 [dependencies]
+net = { path = "../net" }
 # The types of the functions the standard library calls, at the version it was built with.
 hermit-abi = "=0.5.2"
 talc = { version = "5.2", default-features = false }

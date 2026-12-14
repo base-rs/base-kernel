@@ -17,11 +17,16 @@ const HUGE_PAGE: u64 = 1 << 30;
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
 const PAGE_SIZE_BIT: u64 = 1 << 7;
+const WRITE_THROUGH: u64 = 1 << 3;
+const CACHE_DISABLE: u64 = 1 << 4;
 const NO_EXECUTE: u64 = 1 << 63;
+
+/// The end of the identity map built at boot.
+static IDENTITY_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
-/// Virtual addresses for thread stacks, above any identity-mapped RAM: one 512 GiB level-4 entry.
-pub const STACK_REGION: u64 = 0x1000_0000_0000;
+/// Virtual addresses for thread stacks: the last 512 GiB level-4 entry of the lower half, so that everything below it is free for identity-mapped RAM and device memory (QEMU's firmware places 64-bit BARs at tens of TiB).
+pub const STACK_REGION: u64 = 0x7F80_0000_0000;
 pub const STACK_REGION_SIZE: u64 = 1 << 39;
 
 /// Serializes changes to the stack region's page tables.
@@ -74,6 +79,10 @@ pub unsafe fn init(info: &BootInfo) -> Result<(), &'static str> {
         .max(4 << 30);
     // SAFETY: Upheld by the caller.
     unsafe { map_identity(end)? };
+    IDENTITY_END.store(
+        end.next_multiple_of(HUGE_PAGE),
+        core::sync::atomic::Ordering::Relaxed,
+    );
 
     let (image_start, image_end) = image();
     let mut heap = HEAP.lock();
@@ -177,21 +186,21 @@ fn table_page() -> Option<*mut u64> {
     Some(page.cast())
 }
 
-/// Map the 4 KiB page at `virtual_address` in the stack region to `physical`, writable and not executable. A page already mapped is left as it is.
-pub fn map_stack_page(virtual_address: u64, physical: u64) -> Result<(), &'static str> {
-    if !(STACK_REGION..STACK_REGION + STACK_REGION_SIZE).contains(&virtual_address) {
-        return Err("not a stack address");
-    }
+/// Map the 4 KiB page at `virtual_address` to `physical` with `flags`, adding page tables as needed. A page already mapped is left as it is: mappings are only ever added, so no CPU needs its TLB flushed.
+fn map_page(virtual_address: u64, physical: u64, flags: u64) -> Result<(), &'static str> {
     let _guard = MAPPING.lock();
     let mut table = page_table() as *mut u64;
     for level in [39, 30, 21] {
         let index = (virtual_address >> level) as usize & 511;
-        // SAFETY: Page tables are identity-mapped pages; only this lock's holder changes the stack region's entries.
+        // SAFETY: Page tables are identity-mapped pages; only this lock's holder adds entries, and it never changes present ones.
         unsafe {
             let entry = table.add(index);
             if *entry & PRESENT == 0 {
                 let next = table_page().ok_or("out of memory for page tables")?;
                 *entry = next as u64 | PRESENT | WRITABLE;
+            } else if *entry & PAGE_SIZE_BIT != 0 {
+                // Inside a large page of the identity map, which already maps it.
+                return Ok(());
             }
             table = (*entry & ADDRESS_MASK) as *mut u64;
         }
@@ -200,8 +209,34 @@ pub fn map_stack_page(virtual_address: u64, physical: u64) -> Result<(), &'stati
     unsafe {
         let entry = table.add((virtual_address >> 12) as usize & 511);
         if *entry & PRESENT == 0 {
-            *entry = physical | PRESENT | WRITABLE | NO_EXECUTE;
+            *entry = physical | flags | PRESENT;
         }
+    }
+    Ok(())
+}
+
+/// Map the 4 KiB page at `virtual_address` in the stack region to `physical`, writable and not executable.
+pub fn map_stack_page(virtual_address: u64, physical: u64) -> Result<(), &'static str> {
+    if !(STACK_REGION..STACK_REGION + STACK_REGION_SIZE).contains(&virtual_address) {
+        return Err("not a stack address");
+    }
+    map_page(virtual_address, physical, WRITABLE | NO_EXECUTE)
+}
+
+/// Make a device's registers at `physical..physical + size` addressable at their own address. Below the identity map's end they already are; above it they are mapped uncached and not executable.
+pub fn map_device(physical: u64, size: u64) -> Result<(), &'static str> {
+    let end = physical.checked_add(size).ok_or("device range overflows")?;
+    if end > STACK_REGION {
+        return Err("device memory overlaps the stack region");
+    }
+    let identity_end = IDENTITY_END.load(core::sync::atomic::Ordering::Relaxed);
+    let start = (physical & !(PAGE_SIZE - 1)).max(identity_end);
+    for page in (start..end).step_by(PAGE_SIZE as usize) {
+        map_page(
+            page,
+            page,
+            WRITABLE | WRITE_THROUGH | CACHE_DISABLE | NO_EXECUTE,
+        )?;
     }
     Ok(())
 }

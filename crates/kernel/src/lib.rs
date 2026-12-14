@@ -13,8 +13,11 @@ pub mod arch;
 pub mod boot_info;
 pub mod console;
 pub mod cpu;
+pub mod drivers;
 pub mod exit;
+pub mod interrupt;
 pub mod memory;
+pub mod shard;
 pub mod thread;
 pub mod time;
 pub mod tls;
@@ -75,6 +78,36 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
     array
 }
 
+/// Find a virtio-net device and, with an `ip=ADDRESS/PREFIX` parameter, install a shard for it.
+fn start_network<'a>(mut parameters: impl Iterator<Item = &'a [u8]>) {
+    use drivers::net::virtio::{self, VirtioNet};
+    let Some(function) = drivers::pci::functions()
+        .into_iter()
+        .find(|function| function.vendor == virtio::VENDOR && function.device_id == virtio::DEVICE)
+    else {
+        return;
+    };
+    let device = match VirtioNet::new(function) {
+        Ok(device) => device,
+        Err(message) => {
+            kprintln!("base-kernel: virtio-net: {message}");
+            return;
+        }
+    };
+    let mac = net::ethernet::MacAddress(device.mac());
+    let address = parameters
+        .find_map(|word| word.strip_prefix(b"ip="))
+        .and_then(|value| core::str::from_utf8(value).ok());
+    match address.map(|address| (address, net::ipv4::Cidr::parse(address))) {
+        Some((_, Some(address))) => {
+            kprintln!("base-kernel: network {mac} {address}");
+            shard::install(device, net::Interface::new(mac, address));
+        }
+        Some((text, None)) => kprintln!("base-kernel: network {mac}: cannot parse ip={text}"),
+        None => kprintln!("base-kernel: network {mac}: no address; set ip=ADDRESS/PREFIX"),
+    }
+}
+
 /// Called by the startup trampoline on each application processor, in 64-bit mode on its idle stack.
 extern "C" fn application_processor_main(index: usize) -> ! {
     let setup = || -> Result<(), &'static str> {
@@ -109,7 +142,8 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
     arch::apic::disable_legacy_pic();
     arch::apic::init().unwrap_or_else(|message| fail(message));
     // SAFETY: The ACPI tables are below 4 GiB, which is identity-mapped.
-    let mut apic_ids = unsafe { acpi::cpus(info.rsdp) }.unwrap_or_else(|message| fail(message));
+    unsafe { acpi::init(info.rsdp) }.unwrap_or_else(|message| fail(message));
+    let mut apic_ids = acpi::cpus().unwrap_or_else(|message| fail(message));
     let boot_apic_id = arch::apic::id();
     let Some(boot_position) = apic_ids.iter().position(|&id| id == boot_apic_id) else {
         fail("the MADT does not list the boot CPU");
@@ -131,6 +165,7 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
             .filter(|word| !word.is_empty())
     };
     let parameters = words(&command_line[..split]);
+    start_network(parameters.clone());
     let arguments = words(command_line.get(split + 2..).unwrap_or(&[]));
     let program: &'static [u8] = b"base-kernel";
     let argv = c_strings(core::iter::once(program).chain(arguments.clone()));

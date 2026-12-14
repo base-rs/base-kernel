@@ -1,0 +1,9 @@
+[package]
+name = "net"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "base-kernel's network protocols: no_std, independent of the kernel and its devices, so that they build and test on the host."
+
+[dependencies]
