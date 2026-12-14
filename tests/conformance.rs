@@ -231,7 +231,7 @@ mod selector {
     use std::pin::pin;
 
     fn waiters(socket: &KernelSocket) -> usize {
-        base_kernel_system::network::lock()
+        base_kernel_system::network::lock(base_kernel_system::network::UDP)
             .stack()
             .waiters(socket.udp().unwrap())
             .unwrap()
@@ -291,6 +291,91 @@ mod selector {
             }
             assert_eq!(waiters(&socket), 0, "after being dropped");
             scheduler.socket_close(socket).await.unwrap();
+            scheduler.shutdown().await;
+        });
+    }
+
+    /// A TCP socket bound to a port moves to that port's shard, with the handles made before, and a listener takes the connections that arrive in every shard until it closes in all of them.
+    #[test]
+    fn binds_ports_in_their_shards_and_listens_in_every_shard() {
+        use base_scheduler::{
+            SocketAccept, SocketConnect, SocketListen, SocketLocalAddress, SocketStreamReader,
+            SocketStreamReading, SocketStreamWriter, SocketStreamWriting,
+        };
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        let scheduler = scheduler();
+        let never = Cancellation::never();
+        let shards = base_kernel_system::network::count();
+        // A port in `shard`, from those above `start`.
+        let port = |start: u16, shard: usize| {
+            let port = (start..)
+                .find(|port| usize::from(*port) % shards == shard)
+                .unwrap();
+            SocketAddress::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        };
+        scheduler.block_on(async {
+            let open =
+                || scheduler.socket_open(SocketDomain::Ipv4, SocketType::Stream, None, &never);
+            let listener = open().await.unwrap();
+            scheduler
+                .socket_bind(&listener, "127.0.0.1:0".parse().unwrap(), &never)
+                .await
+                .unwrap();
+            scheduler
+                .socket_listen(&listener, 16, &never)
+                .await
+                .unwrap();
+            let address = scheduler.socket_local_address(&listener).unwrap();
+            let mut clients = Vec::new();
+            for shard in 0..shards {
+                let client = open().await.unwrap();
+                let mut writer = scheduler.socket_stream_writer(&client).unwrap();
+                scheduler
+                    .socket_bind(&client, port(41_000, shard), &never)
+                    .await
+                    .unwrap();
+                assert_eq!(client.tcp().unwrap().0, shard, "bound in its port's shard");
+                scheduler
+                    .socket_connect(&client, address, &never)
+                    .await
+                    .unwrap();
+                assert_eq!(writer.write(&[shard as u8], &never).await.unwrap(), 1);
+                clients.push(client);
+            }
+            let mut accepted = Vec::new();
+            for _ in 0..shards {
+                let (server, _) = scheduler.socket_accept(&listener, &never).await.unwrap();
+                let mut reader = scheduler.socket_stream_reader(&server).unwrap();
+                let mut shard = [0];
+                assert_eq!(reader.read_into(&mut shard, &never).await.unwrap(), 1);
+                assert_eq!(
+                    server.tcp().unwrap().0,
+                    usize::from(shard[0]),
+                    "accepted in the shard the connection started in"
+                );
+                accepted.push(shard[0]);
+                scheduler.socket_close(server).await.unwrap();
+            }
+            accepted.sort_unstable();
+            assert_eq!(accepted, (0..shards as u8).collect::<Vec<_>>());
+            scheduler.socket_close(listener).await.unwrap();
+            for shard in 0..shards {
+                let client = open().await.unwrap();
+                scheduler
+                    .socket_bind(&client, port(42_000, shard), &never)
+                    .await
+                    .unwrap();
+                let refused = scheduler.socket_connect(&client, address, &never).await;
+                assert_eq!(
+                    refused.map_err(|error| std::io::Error::from(error).kind()),
+                    Err(std::io::ErrorKind::ConnectionRefused),
+                    "closed in shard {shard} too"
+                );
+                scheduler.socket_close(client).await.unwrap();
+            }
+            for client in clients {
+                scheduler.socket_close(client).await.unwrap();
+            }
             scheduler.shutdown().await;
         });
     }

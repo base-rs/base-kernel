@@ -72,7 +72,7 @@ fn main() -> std::io::Result<()> {
     // The owner retries ARP each second, three times, then gives up; without the owner the address would be pending forever, so allow plenty of time.
     let absent_address = base_kernel_net::ipv4::Address(absent.octets());
     let known = || {
-        base_kernel_system::network::lock()
+        base_kernel_system::network::lock(base_kernel_system::network::UDP)
             .stack_ref()
             .neighbors()
             .contains(absent_address)
@@ -84,7 +84,9 @@ fn main() -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     let forgotten = !known();
-    let dropped = base_kernel_system::network::lock().stack_ref().dropped;
+    let dropped = base_kernel_system::network::lock(base_kernel_system::network::UDP)
+        .stack_ref()
+        .dropped;
     println!(
         "udp_send: {count} datagrams sent, {dropped} dropped; {absent} forgotten: {}.",
         if forgotten { "yes" } else { "no" }

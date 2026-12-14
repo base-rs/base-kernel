@@ -8,7 +8,7 @@ The workspace is released as three crates at one shared version, once base-sched
 - `base-kernel-system` (`crates/system`): the `no_std` kernel, compiled into the application.
 - `base-kernel-net` (`crates/net`): the network protocols, independent of the kernel and tested on the host.
 
-`base_kernel::scheduler(options)` returns `NativeScheduler<KernelSelector>`, with one Native worker per CPU, each driving one `KernelDriver`. It supports UDP and TCP over IPv4, through the scheduler's packet and stream handles, over loopback and a virtio-net device; per-CPU networking comes next, following the milestones of [the architecture](context/architecture.md). A proof of concept on the [Hermit](https://github.com/hermit-os/kernel) kernel preceded it; [its findings](context/hermit.md) motivated the architecture.
+`base_kernel::scheduler(options)` returns `NativeScheduler<KernelSelector>`, with one Native worker per CPU, each driving one `KernelDriver`. It supports UDP and TCP over IPv4, through the scheduler's packet and stream handles, over loopback and a multiqueue virtio-net device, with the network divided into a shard per CPU, each with its own queue pair; zero-copy comes next, following the milestones of [the architecture](context/architecture.md). A proof of concept on the [Hermit](https://github.com/hermit-os/kernel) kernel preceded it; [its findings](context/hermit.md) motivated the architecture.
 
 It depends on the [`portable-native` branch of `base-scheduler`](https://github.com/base-rs/base-scheduler/tree/portable-native), which builds Native without the readiness selector, until that is released.
 
@@ -51,7 +51,7 @@ python3 -I bench/tcp_echo.py 10.77.0.2
 
 ## Benchmark
 
-`examples/bench.rs` is one echo and HTTP server, written against the scheduler capabilities. On Linux it runs as `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs that loads the virtio network driver itself; our kernel joins once it has TCP. `bench/run.py` boots each guest with the same QEMU configuration (KVM, 4 vCPUs, virtio-net over a tap device with vhost-net), drives it from the host with base-scheduler's echo client and `oha`, and reports median requests per second and latency percentiles. The Linux results measured alongside the Hermit proof of concept are in [its record](context/hermit.md#measurements).
+`examples/bench.rs` is one echo and HTTP server, written against the scheduler capabilities. On Linux it runs as `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs that loads the virtio network driver itself; on our kernel, as `NativeScheduler<KernelSelector>`. `bench/run.py` boots each guest with the same QEMU configuration (KVM, 4 vCPUs, multiqueue virtio-net over a tap device with vhost-net, a queue pair per vCPU), drives it from the host with base-scheduler's echo client and `oha`, and reports median requests per second and latency percentiles. The Linux results measured alongside the Hermit proof of concept are in [its record](context/hermit.md#measurements).
 
 Create the tap device once, multiqueue and owned by you (needs the `tun` and `vhost_net` modules of the running kernel). A tap device created without `multi_queue`, as earlier versions of this readme did, must be deleted (`sudo ip link delete bktap0`) and created again: guests open it with a queue pair per CPU.
 

@@ -9,13 +9,13 @@ use crate::tcp::{Flags, Header, Sequence, Shutdown, SocketId as TcpId};
 use alloc::boxed::Box;
 use alloc::format;
 
-fn effects(stack: &mut Stack) -> (Vec<Waker>, Vec<Owner>) {
+pub(super) fn effects(stack: &mut Stack) -> (Vec<Waker>, Vec<Owner>) {
     let (mut wakers, mut released) = (Vec::new(), Vec::new());
     stack.take_effects(&mut wakers, &mut released);
     (wakers, released)
 }
 
-fn listener(stack: &mut Stack, address: SocketAddrV4) -> (TcpId, SocketAddrV4) {
+pub(super) fn listener(stack: &mut Stack, address: SocketAddrV4) -> (TcpId, SocketAddrV4) {
     let id = stack.tcp_open();
     let local = stack.tcp_bind(id, address).unwrap();
     stack.tcp_listen(id, 8).unwrap();
@@ -478,10 +478,10 @@ fn wakes_every_waiter_when_asked_and_forgets_abandoned_ones() {
 
 // Over the interface.
 
-const PEER_PORT: u16 = 50_000;
+pub(super) const PEER_PORT: u16 = 50_000;
 
 /// A frame carrying a TCP segment from the peer to this host.
-fn tcp_frame(header: &Header, payload: &[u8]) -> Vec<u8> {
+pub(super) fn tcp_frame(header: &Header, payload: &[u8]) -> Vec<u8> {
     tcp_frame_from(PEER_ADDRESS, header, payload)
 }
 
@@ -510,7 +510,7 @@ fn tcp_frame_from(source: Address, header: &Header, payload: &[u8]) -> Vec<u8> {
 }
 
 /// The TCP segment in a frame the stack sent to the peer.
-fn sent_tcp(frame: &[u8]) -> (Header, Vec<u8>) {
+pub(super) fn sent_tcp(frame: &[u8]) -> (Header, Vec<u8>) {
     let packet = &frame[ethernet::HEADER_LENGTH..];
     let header = ipv4::Header::parse(packet).unwrap();
     assert_eq!(header.protocol, ipv4::PROTOCOL_TCP);
@@ -523,7 +523,7 @@ fn sent_tcp(frame: &[u8]) -> (Header, Vec<u8>) {
     (segment, payload.to_vec())
 }
 
-fn syn(port: u16) -> Header {
+pub(super) fn syn(port: u16) -> Header {
     Header {
         source_port: PEER_PORT,
         destination_port: port,
@@ -535,7 +535,7 @@ fn syn(port: u16) -> Header {
 }
 
 /// A stack that knows the peer's link address.
-fn neighborly_stack() -> Stack {
+pub(super) fn neighborly_stack() -> Stack {
     let mut stack = routed_stack();
     stack.neighbors.learn(PEER_ADDRESS, PEER, 0);
     stack

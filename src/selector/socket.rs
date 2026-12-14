@@ -1,7 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Sockets: opening, binding, listening, connecting, accepting, addresses, shutting down and closing, over the kernel's network stack.
+//! Sockets: opening, binding, listening, connecting, accepting, addresses, shutting down and closing, over the kernel's network shards.
+//!
+//! UDP sockets live in shard `network::UDP`. A TCP socket opens in the running CPU's shard, and moves, while unbound, to shard `p % n` when bound to port `p` of `n` shards, so that every binding of a port is in one shard; binding, listening or connecting settles it where it is. A listener listens in every shard, as the same address, since the device chooses which shard a connection's first segment reaches; `accept` takes from the running CPU's shard first. Handles look up where their socket is at each operation.
 
 use super::KernelSelector;
 use base_kernel_net::{SocketId, tcp};
@@ -16,32 +18,131 @@ use std::future::poll_fn;
 use std::io;
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4};
 use std::pin::pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, Waker};
 
-/// A socket in the kernel's stack, closed when dropped: closing a TCP connection lets it finish on its own.
+/// A socket in the kernel's network, closed when dropped: closing a TCP connection lets it finish on its own.
 pub struct KernelSocket {
     kind: Kind,
 }
 
-#[derive(Clone, Copy)]
 enum Kind {
     Udp(SocketId),
-    Tcp(tcp::SocketId),
+    Tcp(Arc<Place>),
+}
+
+/// A TCP socket's shard and identity there.
+pub(crate) type Located = (usize, tcp::SocketId);
+
+/// Where a TCP socket is, shared with its handles.
+pub(crate) struct Place {
+    /// Where the socket is once bound, listening or connected, after which it never moves.
+    settled: OnceLock<Located>,
+    /// Where it is until then, and afterwards the same as `settled`. Binding takes this lock throughout, so that binds do not race; take it holding no shard's lock.
+    unsettled: Mutex<Located>,
+    /// A listener's copies in the other shards.
+    replicas: Mutex<Vec<Located>>,
+}
+
+impl Place {
+    fn new(located: Located) -> Self {
+        Self {
+            settled: OnceLock::new(),
+            unsettled: Mutex::new(located),
+            replicas: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn settled(located: Located) -> Self {
+        let place = Self::new(located);
+        let _ = place.settled.set(located);
+        place
+    }
+
+    /// Where the socket is now.
+    pub(crate) fn get(&self) -> Located {
+        match self.settled.get() {
+            Some(&located) => located,
+            None => *self
+                .unsettled
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        }
+    }
+
+    /// Run `operation`, which settles the socket where it is if it succeeds, after moving the socket to shard `shard` if it is unsettled elsewhere.
+    fn settle<T>(
+        &self,
+        shard: Option<usize>,
+        operation: impl FnOnce(Located) -> Result<T, base_kernel_net::Error>,
+    ) -> Result<T, base_kernel_net::Error> {
+        if let Some(&located) = self.settled.get() {
+            return operation(located);
+        }
+        let mut unsettled = self
+            .unsettled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(&located) = self.settled.get() {
+            drop(unsettled);
+            return operation(located);
+        }
+        let (from, id) = *unsettled;
+        if let Some(to) = shard
+            && to != from
+        {
+            // Nothing waits on an unbound, unconnected socket, so it moves by being opened again there, with its option.
+            let nodelay = network::with(from, |shard| shard.stack().tcp_nodelay(id))?;
+            network::with(from, |shard| {
+                shard.transmit(|stack, now, sink| stack.tcp_close(id, now, sink))
+            })?;
+            let moved = network::with(to, |shard| {
+                shard.transmit(|stack, now, sink| {
+                    let moved = stack.tcp_open();
+                    stack
+                        .tcp_set_nodelay(moved, nodelay, now, sink)
+                        .map(|()| moved)
+                })
+            })?;
+            *unsettled = (to, moved);
+        }
+        let result = operation(*unsettled);
+        if result.is_ok() {
+            let _ = self.settled.set(*unsettled);
+        }
+        result
+    }
+
+    /// The listener's copies, its own first.
+    fn listeners(&self) -> Vec<Located> {
+        let mut listeners = vec![self.get()];
+        listeners.extend(
+            self.replicas
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter(),
+        );
+        listeners
+    }
 }
 
 impl KernelSocket {
-    /// The socket's identity among the stack's UDP sockets, if it is one.
+    /// The socket's identity among shard `network::UDP`'s UDP sockets, if it is one.
     pub fn udp(&self) -> Option<SocketId> {
-        match self.kind {
-            Kind::Udp(id) => Some(id),
+        match &self.kind {
+            Kind::Udp(id) => Some(*id),
             Kind::Tcp(_) => None,
         }
     }
 
-    /// The socket's identity among the stack's TCP sockets, if it is one.
-    pub fn tcp(&self) -> Option<tcp::SocketId> {
-        match self.kind {
-            Kind::Tcp(id) => Some(id),
+    /// The TCP socket's shard and identity there, if it is one.
+    pub fn tcp(&self) -> Option<Located> {
+        self.place().map(|place| place.get())
+    }
+
+    fn place(&self) -> Option<&Arc<Place>> {
+        match &self.kind {
+            Kind::Tcp(place) => Some(place),
             Kind::Udp(_) => None,
         }
     }
@@ -52,24 +153,30 @@ impl KernelSocket {
         })
     }
 
-    pub(crate) fn require_tcp(&self) -> io::Result<tcp::SocketId> {
-        self.tcp().ok_or_else(|| {
+    pub(crate) fn require_tcp(&self) -> io::Result<&Arc<Place>> {
+        self.place().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "a stream socket is required")
         })
     }
 }
 
+/// Close TCP socket `id` in shard `shard`.
+fn close_tcp((shard, id): Located) {
+    network::with(shard, |network| {
+        let _ = network.transmit(|stack, now, sink| stack.tcp_close(id, now, sink));
+    });
+}
+
 impl Drop for KernelSocket {
     fn drop(&mut self) {
-        match self.kind {
+        match &self.kind {
             Kind::Udp(id) => {
-                let mut wakers =
-                    network::with(|network| network.stack().close_udp(id).unwrap_or_default());
+                let mut wakers = network::with(network::UDP, |network| {
+                    network.stack().close_udp(*id).unwrap_or_default()
+                });
                 network::wake(&mut wakers);
             }
-            Kind::Tcp(id) => network::with(|network| {
-                let _ = network.transmit(|stack, now, sink| stack.tcp_close(id, now, sink));
-            }),
+            Kind::Tcp(place) => place.listeners().into_iter().for_each(close_tcp),
         }
     }
 }
@@ -110,31 +217,46 @@ pub(crate) fn ipv4(address: SocketAddress) -> io::Result<SocketAddrV4> {
     }
 }
 
-/// The waker a pending TCP operation registered with its socket, forgotten if the operation is dropped before it completes, so that abandoned and cancelled operations leave nothing behind.
+/// The waker a pending TCP operation registered with a socket, forgotten if the operation is dropped before it completes, so that abandoned and cancelled operations leave nothing behind.
 pub(crate) struct Waiting {
-    id: tcp::SocketId,
+    located: Located,
     waker: Option<Waker>,
 }
 
 impl Waiting {
-    pub(crate) fn new(id: tcp::SocketId) -> Self {
-        Self { id, waker: None }
+    pub(crate) fn new(located: Located) -> Self {
+        Self {
+            located,
+            waker: None,
+        }
     }
 
-    pub(crate) fn set(&mut self, waker: &Waker) {
+    /// Record that `waker` waits on the socket at `located`, forgetting any registration elsewhere first, from before the socket moved.
+    pub(crate) fn set(&mut self, located: Located, waker: &Waker) {
+        if self.located != located {
+            self.forget();
+            self.located = located;
+        }
         self.waker = Some(waker.clone());
     }
 
     pub(crate) fn clear(&mut self) {
         self.waker = None;
     }
+
+    fn forget(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            let (shard, id) = self.located;
+            network::with(shard, |network| {
+                network.stack().tcp_forget_waiter(id, &waker)
+            });
+        }
+    }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if let Some(waker) = self.waker.take() {
-            network::with(|network| network.stack().tcp_forget_waiter(self.id, &waker));
-        }
+        self.forget();
     }
 }
 
@@ -147,22 +269,23 @@ pub(crate) enum Attempt<T> {
     Writable,
 }
 
-/// Run `attempt` on the locked network until it is done, registering with the socket and waiting whenever it is not, as long as the selector stays open and `cancellation` does not fire.
+/// Run `attempt` on the socket's locked shard until it is done, registering with the socket and waiting whenever it is not, as long as the selector stays open and `cancellation` does not fire.
 pub(crate) async fn wait_for<T>(
     selector: &KernelSelector,
-    id: tcp::SocketId,
+    place: &Place,
     cancellation: &Cancellation,
-    mut attempt: impl FnMut(&mut network::Network) -> Attempt<T>,
+    mut attempt: impl FnMut(&mut network::Shard, tcp::SocketId) -> Attempt<T>,
 ) -> OperationResult<T> {
     let watched = !cancellation.is_never();
     let mut cancelled = pin!(cancellation.cancelled());
-    let mut waiting = Waiting::new(id);
+    let mut waiting = Waiting::new(place.get());
     poll_fn(|context| {
         if let Err(error) = selector.check_open() {
             return Poll::Ready(Err(error.into()));
         }
-        let outcome = network::with(|network| {
-            let outcome = attempt(network);
+        let located @ (shard, id) = place.get();
+        let outcome = network::with(shard, |network| {
+            let outcome = attempt(network, id);
             let registered = match outcome {
                 Attempt::Done(_) => return Some(outcome),
                 Attempt::Readable => network.stack().tcp_wait_readable(id, context.waker()),
@@ -176,13 +299,13 @@ pub(crate) async fn wait_for<T>(
                 network.stack().tcp_forget_waiter(id, context.waker());
                 return Some(Attempt::Done(Err(error.into())));
             }
-            waiting.set(context.waker());
             None
         });
         if let Some(Attempt::Done(result)) = outcome {
             waiting.clear();
             return Poll::Ready(result);
         }
+        waiting.set(located, context.waker());
         if watched
             && cancelled.as_mut().poll(context).is_ready()
             && let Err(error) = cancellation.check()
@@ -218,10 +341,14 @@ impl SocketOpen for KernelSelector {
         self.check_open()?;
         let kind = match (domain, kind, protocol) {
             (SocketDomain::Ipv4, SocketType::Datagram, None | Some(SocketProtocol::Udp)) => {
-                Kind::Udp(network::with(|network| network.stack().open_udp()))
+                Kind::Udp(network::with(network::UDP, |network| {
+                    network.stack().open_udp()
+                }))
             }
             (SocketDomain::Ipv4, SocketType::Stream, None | Some(SocketProtocol::Tcp)) => {
-                Kind::Tcp(network::with(|network| network.stack().tcp_open()))
+                let shard = network::home();
+                let id = network::with(shard, |network| network.stack().tcp_open());
+                Kind::Tcp(Arc::new(Place::new((shard, id))))
             }
             (SocketDomain::Ipv6, _, _) => return Err(unsupported("IPv6").into()),
             _ => return Err(unsupported("this kind of socket").into()),
@@ -240,10 +367,22 @@ impl SocketBind for KernelSelector {
         cancellation.check()?;
         self.check_open()?;
         let address = ipv4(address)?;
-        network::with(|network| match socket.kind {
-            Kind::Udp(id) => network.stack().bind_udp(id, address),
-            Kind::Tcp(id) => network.stack().tcp_bind(id, address),
-        })
+        match &socket.kind {
+            Kind::Udp(id) => network::with(network::UDP, |network| {
+                network.stack().bind_udp(*id, address)
+            })
+            .map(drop),
+            Kind::Tcp(place) => {
+                // Every binding of a port is in one shard; an ephemeral port is chosen from those of the socket's shard.
+                let shard = match address.port() {
+                    0 => None,
+                    port => Some(usize::from(port) % network::count()),
+                };
+                place.settle(shard, |(shard, id)| {
+                    network::with(shard, |network| network.stack().tcp_bind(id, address)).map(drop)
+                })
+            }
+        }
         .map_err(io_error)?;
         Ok(())
     }
@@ -252,10 +391,15 @@ impl SocketBind for KernelSelector {
 impl SocketLocalAddress for KernelSelector {
     /// The bound address, or the unspecified address and port zero for an unbound socket, as POSIX reports.
     fn socket_local_address(&self, socket: &KernelSocket) -> io::Result<SocketAddress> {
-        let local = network::with(|network| match socket.kind {
-            Kind::Udp(id) => network.stack().local_address(id),
-            Kind::Tcp(id) => network.stack().tcp_local_address(id),
-        })
+        let local = match &socket.kind {
+            Kind::Udp(id) => {
+                network::with(network::UDP, |network| network.stack().local_address(*id))
+            }
+            Kind::Tcp(place) => {
+                let (shard, id) = place.get();
+                network::with(shard, |network| network.stack().tcp_local_address(id))
+            }
+        }
         .map_err(io_error)?;
         Ok(SocketAddress::V4(
             local.unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
@@ -265,16 +409,17 @@ impl SocketLocalAddress for KernelSelector {
 
 impl SocketPeerAddress for KernelSelector {
     fn socket_peer_address(&self, socket: &KernelSocket) -> io::Result<SocketAddress> {
-        let id = socket
+        let (shard, id) = socket
             .tcp()
             .ok_or_else(|| io_error(base_kernel_net::Error::NotConnected))?;
-        let peer =
-            network::with(|network| network.stack().tcp_peer_address(id)).map_err(io_error)?;
+        let peer = network::with(shard, |network| network.stack().tcp_peer_address(id))
+            .map_err(io_error)?;
         Ok(SocketAddress::V4(peer))
     }
 }
 
 impl SocketListen for KernelSelector {
+    /// Listen in the socket's shard, and as the same address in every other, where connections may arrive too. The socket is bound first if it is not, as listening would, and its copies are bound before any copy listens, so that a failure leaves none listening.
     async fn socket_listen(
         &self,
         socket: &KernelSocket,
@@ -283,14 +428,70 @@ impl SocketListen for KernelSelector {
     ) -> OperationResult<()> {
         cancellation.check()?;
         self.check_open()?;
-        let id = socket.require_tcp()?;
+        let place = socket.require_tcp()?;
         let backlog = usize::try_from(backlog).unwrap_or(0);
-        network::with(|network| network.stack().tcp_listen(id, backlog)).map_err(io_error)?;
+        let (home, id, local, nodelay) = place
+            .settle(None, |(shard, id)| {
+                network::with(shard, |network| {
+                    let stack = network.stack();
+                    let local = match stack.tcp_local_address(id)? {
+                        Some(local) => local,
+                        None => stack.tcp_bind(id, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?,
+                    };
+                    Ok((shard, id, local, stack.tcp_nodelay(id)?))
+                })
+            })
+            .map_err(io_error)?;
+        let mut replicas = place
+            .replicas
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let fresh = replicas.is_empty();
+        if fresh {
+            for shard in (0..network::count()).filter(|&shard| shard != home) {
+                let replica = network::with(shard, |network| {
+                    network.transmit(|stack, now, sink| {
+                        let replica = stack.tcp_open();
+                        let bound = stack
+                            .tcp_set_nodelay(replica, nodelay, now, sink)
+                            .and_then(|()| stack.tcp_bind(replica, local));
+                        match bound {
+                            Ok(_) => Ok(replica),
+                            Err(error) => {
+                                let _ = stack.tcp_close(replica, now, sink);
+                                Err(error)
+                            }
+                        }
+                    })
+                });
+                match replica {
+                    Ok(replica) => replicas.push((shard, replica)),
+                    // Every binding of a port is in one shard, so other shards have the address free; but should one not, no copy listens.
+                    Err(error) => {
+                        replicas.drain(..).for_each(close_tcp);
+                        return Err(io_error(error).into());
+                    }
+                }
+            }
+        }
+        let listened = core::iter::once((home, id))
+            .chain(replicas.iter().copied())
+            .try_for_each(|(shard, id)| {
+                network::with(shard, |network| network.stack().tcp_listen(id, backlog))
+            });
+        if let Err(error) = listened {
+            // Only a socket that cannot listen, such as a connected one, fails, and before any copy listens.
+            if fresh {
+                replicas.drain(..).for_each(close_tcp);
+            }
+            return Err(io_error(error).into());
+        }
         Ok(())
     }
 }
 
 impl SocketAccept for KernelSelector {
+    /// Take a connection from the listener's copy in the running CPU's shard, or else from any other, waiting on all of them for one.
     async fn socket_accept(
         &self,
         socket: &KernelSocket,
@@ -298,18 +499,55 @@ impl SocketAccept for KernelSelector {
     ) -> OperationResult<(KernelSocket, SocketAddress)> {
         cancellation.check()?;
         self.check_open()?;
-        let id = socket.require_tcp()?;
-        wait_for(self, id, cancellation, |network| {
-            match network.stack().tcp_accept(id) {
-                Ok((accepted, peer)) => Attempt::Done(Ok((
-                    KernelSocket {
-                        kind: Kind::Tcp(accepted),
-                    },
-                    SocketAddress::V4(peer),
-                ))),
-                Err(base_kernel_net::Error::WouldBlock) => Attempt::Readable,
-                Err(error) => Attempt::Done(Err(io_error(error).into())),
+        let place = socket.require_tcp()?;
+        let mut listeners = place.listeners();
+        let home = network::home();
+        if let Some(first) = listeners.iter().position(|&(shard, _)| shard == home) {
+            listeners.rotate_left(first);
+        }
+        let watched = !cancellation.is_never();
+        let mut cancelled = pin!(cancellation.cancelled());
+        let mut waiting: Vec<Waiting> = listeners.iter().copied().map(Waiting::new).collect();
+        poll_fn(|context| {
+            if let Err(error) = self.check_open() {
+                return Poll::Ready(Err(error.into()));
             }
+            for (&(shard, id), waiting) in listeners.iter().zip(&mut waiting) {
+                let accepted = network::with(shard, |network| {
+                    let stack = network.stack();
+                    match stack.tcp_accept(id) {
+                        Err(base_kernel_net::Error::WouldBlock) => {}
+                        accepted => return Some(accepted),
+                    }
+                    if let Err(error) = stack.tcp_wait_readable(id, context.waker()) {
+                        return Some(Err(error));
+                    }
+                    None
+                });
+                match accepted {
+                    Some(Ok((accepted, peer))) => {
+                        return Poll::Ready(Ok((
+                            KernelSocket {
+                                kind: Kind::Tcp(Arc::new(Place::settled((shard, accepted)))),
+                            },
+                            SocketAddress::V4(peer),
+                        )));
+                    }
+                    Some(Err(error)) => return Poll::Ready(Err(io_error(error).into())),
+                    None => waiting.set((shard, id), context.waker()),
+                }
+            }
+            // `close` marks the selector closed before waking waiters: look again now that every copy holds the waker, so that a close since the check above is not missed.
+            if let Err(error) = self.check_open() {
+                return Poll::Ready(Err(error.into()));
+            }
+            if watched
+                && cancelled.as_mut().poll(context).is_ready()
+                && let Err(error) = cancellation.check()
+            {
+                return Poll::Ready(Err(error.into()));
+            }
+            Poll::Pending
         })
         .await
     }
@@ -325,13 +563,16 @@ impl SocketConnect for KernelSelector {
     ) -> OperationResult<()> {
         cancellation.check()?;
         self.check_open()?;
-        let id = socket.require_tcp()?;
+        let place = socket.require_tcp()?;
         let address = ipv4(address)?;
-        network::with(|network| {
-            network.transmit(|stack, now, sink| stack.tcp_connect(id, address, now, sink))
-        })
-        .map_err(io_error)?;
-        wait_for(self, id, cancellation, |network| {
+        place
+            .settle(None, |(shard, id)| {
+                network::with(shard, |network| {
+                    network.transmit(|stack, now, sink| stack.tcp_connect(id, address, now, sink))
+                })
+            })
+            .map_err(io_error)?;
+        wait_for(self, place, cancellation, |network, id| {
             match network.stack().tcp_connected(id) {
                 Ok(true) => Attempt::Done(Ok(())),
                 Ok(false) => Attempt::Writable,
@@ -355,16 +596,21 @@ impl SocketShutdown for KernelSelector {
     /// Shut down after the owned output already handed over, waiting for it to be copied for sending.
     async fn socket_shutdown(&self, socket: &KernelSocket, how: Shutdown) -> io::Result<()> {
         self.check_open()?;
-        let id = socket
-            .tcp()
+        let place = socket
+            .place()
             .ok_or_else(|| io_error(base_kernel_net::Error::NotConnected))?;
         let how = direction(how);
-        let result = wait_for(self, id, &Cancellation::never(), |network| {
-            match network.transmit(|stack, now, sink| stack.tcp_shutdown(id, how, now, sink)) {
+        let result = wait_for(
+            self,
+            place,
+            &Cancellation::never(),
+            |network, id| match network
+                .transmit(|stack, now, sink| stack.tcp_shutdown(id, how, now, sink))
+            {
                 Err(base_kernel_net::Error::WouldBlock) => Attempt::Writable,
                 result => Attempt::Done(result.map_err(|error| io_error(error).into())),
-            }
-        })
+            },
+        )
         .await;
         result.map_err(io::Error::from)
     }
@@ -375,6 +621,7 @@ impl SocketShutdown for KernelSelector {
 }
 
 impl SocketSetOption<TcpNoDelay> for KernelSelector {
+    /// Set the option on the socket, and on a listener's copies, whose connections take it.
     async fn socket_set_option(
         &self,
         socket: &KernelSocket,
@@ -384,11 +631,13 @@ impl SocketSetOption<TcpNoDelay> for KernelSelector {
     ) -> OperationResult<()> {
         cancellation.check()?;
         self.check_open()?;
-        let id = socket.require_tcp()?;
-        network::with(|network| {
-            network.transmit(|stack, now, sink| stack.tcp_set_nodelay(id, value, now, sink))
-        })
-        .map_err(io_error)?;
+        let place = socket.require_tcp()?;
+        for (shard, id) in place.listeners() {
+            network::with(shard, |network| {
+                network.transmit(|stack, now, sink| stack.tcp_set_nodelay(id, value, now, sink))
+            })
+            .map_err(io_error)?;
+        }
         Ok(())
     }
 }
@@ -402,8 +651,8 @@ impl SocketGetOption<TcpNoDelay> for KernelSelector {
     ) -> OperationResult<bool> {
         cancellation.check()?;
         self.check_open()?;
-        let id = socket.require_tcp()?;
-        Ok(network::with(|network| network.stack().tcp_nodelay(id)).map_err(io_error)?)
+        let (shard, id) = socket.require_tcp()?.get();
+        Ok(network::with(shard, |network| network.stack().tcp_nodelay(id)).map_err(io_error)?)
     }
 }
 

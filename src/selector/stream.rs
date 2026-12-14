@@ -6,7 +6,7 @@
 //! Reads wait for data, its end, or an error, then copy what is there. Borrowed writes copy what fits into the connection's send buffer, after any owned output; owned output (`submit`) is handed to the socket, which copies it as room appears, without the writer, and releases it when it is copied. Closing a writer abandons the owned output not yet copied.
 
 use super::KernelSelector;
-use super::socket::{Attempt, KernelSocket, io_error, wait_for};
+use super::socket::{Attempt, KernelSocket, Place, io_error, wait_for};
 use base_kernel_net::{Error, tcp};
 use base_kernel_system::network;
 use base_scheduler::{
@@ -17,6 +17,7 @@ use base_scheduler::{
 use std::any::Any;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 type Lease = <HeapBufferPool as BufferPool>::Buffer;
 
@@ -25,8 +26,9 @@ fn closed_error() -> io::Error {
 }
 
 /// Read from the connection into `buffers` in turn, without waiting.
-fn read_now(id: tcp::SocketId, buffers: &mut [&mut [u8]], peek: bool) -> Result<usize, Error> {
-    network::with(|network| {
+fn read_now(place: &Place, buffers: &mut [&mut [u8]], peek: bool) -> Result<usize, Error> {
+    let (shard, id) = place.get();
+    network::with(shard, |network| {
         network.transmit(|stack, now, sink| stack.tcp_read(id, buffers, peek, now, sink))
     })
 }
@@ -34,7 +36,7 @@ fn read_now(id: tcp::SocketId, buffers: &mut [&mut [u8]], peek: bool) -> Result<
 /// A stream reader bound to the kernel selector.
 pub struct KernelStreamReader<'scheduler> {
     selector: &'scheduler KernelSelector,
-    id: tcp::SocketId,
+    place: Arc<Place>,
     pool: Option<HeapBufferPool>,
     closed: bool,
 }
@@ -55,15 +57,18 @@ impl KernelStreamReader<'_> {
         if buffers.iter().all(|buffer| buffer.is_empty()) {
             return Ok(0);
         }
-        let id = self.id;
-        wait_for(self.selector, id, cancellation, |network| {
-            match network.transmit(|stack, now, sink| stack.tcp_read(id, buffers, peek, now, sink))
+        wait_for(
+            self.selector,
+            &self.place,
+            cancellation,
+            |network, id| match network
+                .transmit(|stack, now, sink| stack.tcp_read(id, buffers, peek, now, sink))
             {
                 Ok(count) => Attempt::Done(Ok(count)),
                 Err(Error::WouldBlock) => Attempt::Readable,
                 Err(error) => Attempt::Done(Err(io_error(error).into())),
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -109,21 +114,23 @@ impl SocketStreamReader for KernelStreamReader<'_> {
                 pool
             }
         };
-        let id = self.id;
         loop {
-            wait_for(self.selector, id, cancellation, |network| {
-                match network.stack().tcp_readable(id) {
+            wait_for(
+                self.selector,
+                &self.place,
+                cancellation,
+                |network, id| match network.stack().tcp_readable(id) {
                     Ok(true) => Attempt::Done(Ok(())),
                     Ok(false) => Attempt::Readable,
                     Err(error) => Attempt::Done(Err(io_error(error).into())),
-                }
-            })
+                },
+            )
             .await?;
             let mut buffer = match pool.try_acquire() {
                 Some(buffer) => buffer,
                 None => pool.acquire(cancellation).await?,
             };
-            match read_now(id, &mut [buffer.as_mut()], false) {
+            match read_now(&self.place, &mut [buffer.as_mut()], false) {
                 Ok(0) => return Ok(None),
                 Ok(count) => {
                     buffer.truncate(count);
@@ -156,7 +163,7 @@ impl SocketStreamReader for KernelStreamReader<'_> {
         if ranges.iter().all(|range| range.is_empty()) {
             return Ok(0);
         }
-        read_now(self.id, &mut ranges, false).map_err(io_error)
+        read_now(&self.place, &mut ranges, false).map_err(io_error)
     }
 
     async fn read_vectored(
@@ -210,7 +217,7 @@ impl SocketStreamReader for KernelStreamReader<'_> {
 /// A stream writer bound to the kernel selector, whose owned output is `B`.
 pub struct KernelStreamWriter<'scheduler, B> {
     selector: &'scheduler KernelSelector,
-    id: tcp::SocketId,
+    place: Arc<Place>,
     closed: bool,
     _buffer: PhantomData<fn() -> B>,
 }
@@ -230,14 +237,18 @@ impl<B> KernelStreamWriter<'_, B> {
         if pieces.iter().all(|piece| piece.is_empty()) {
             return Ok(0);
         }
-        let id = self.id;
-        wait_for(self.selector, id, cancellation, |network| {
-            match network.transmit(|stack, now, sink| stack.tcp_write(id, pieces, now, sink)) {
+        wait_for(
+            self.selector,
+            &self.place,
+            cancellation,
+            |network, id| match network
+                .transmit(|stack, now, sink| stack.tcp_write(id, pieces, now, sink))
+            {
                 Ok(count) => Attempt::Done(Ok(count)),
                 Err(Error::WouldBlock) => Attempt::Writable,
                 Err(error) => Attempt::Done(Err(io_error(error).into())),
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -284,8 +295,8 @@ impl<B: IoBuf> SocketStreamWriter for KernelStreamWriter<'_, B> {
         if self.closed {
             return Err((closed_error().into(), buffer));
         }
-        let id = self.id;
-        let submitted = network::with(|network| {
+        let (shard, id) = self.place.get();
+        let submitted = network::with(shard, |network| {
             network.transmit(|stack, now, sink| stack.tcp_submit(id, Box::new(buffer), now, sink))
         });
         submitted.map_err(|(error, owner)| {
@@ -303,14 +314,16 @@ impl<B: IoBuf> SocketStreamWriter for KernelStreamWriter<'_, B> {
         if self.closed {
             return Err(closed_error().into());
         }
-        let id = self.id;
-        wait_for(self.selector, id, cancellation, |network| {
-            match network.stack().tcp_flushed(id) {
+        wait_for(
+            self.selector,
+            &self.place,
+            cancellation,
+            |network, id| match network.stack().tcp_flushed(id) {
                 Ok(true) => Attempt::Done(Ok(())),
                 Ok(false) => Attempt::Writable,
                 Err(error) => Attempt::Done(Err(io_error(error).into())),
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -321,15 +334,17 @@ impl<B: IoBuf> SocketStreamWriter for KernelStreamWriter<'_, B> {
         if self.closed {
             return Err(closed_error().into());
         }
-        let id = self.id;
-        wait_for(self.selector, id, cancellation, |network| {
-            match network.transmit(|stack, now, sink| {
+        wait_for(
+            self.selector,
+            &self.place,
+            cancellation,
+            |network, id| match network.transmit(|stack, now, sink| {
                 stack.tcp_shutdown(id, tcp::Shutdown::Write, now, sink)
             }) {
                 Err(Error::WouldBlock) => Attempt::Writable,
                 result => Attempt::Done(result.map_err(|error| io_error(error).into())),
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -360,9 +375,9 @@ impl<B: IoBuf> SocketStreamWriter for KernelStreamWriter<'_, B> {
     async fn close(&mut self) -> io::Result<()> {
         if !self.closed {
             self.closed = true;
-            let id = self.id;
+            let (shard, id) = self.place.get();
             // A socket closed meanwhile has no output left to abandon.
-            let _ = network::with(|network| network.stack().tcp_cancel_submissions(id));
+            let _ = network::with(shard, |network| network.stack().tcp_cancel_submissions(id));
         }
         Ok(())
     }
@@ -377,7 +392,7 @@ impl SocketStreamReading for KernelSelector {
         self.check_open()?;
         Ok(KernelStreamReader {
             selector: self,
-            id: socket.require_tcp()?,
+            place: socket.require_tcp()?.clone(),
             pool: None,
             closed: false,
         })
@@ -391,7 +406,7 @@ impl SocketStreamReading for KernelSelector {
         self.check_open()?;
         Ok(KernelStreamReader {
             selector: self,
-            id: socket.require_tcp()?,
+            place: socket.require_tcp()?.clone(),
             pool: Some(pool),
             closed: false,
         })
@@ -414,7 +429,7 @@ impl SocketStreamWriting for KernelSelector {
         self.check_open()?;
         Ok(KernelStreamWriter {
             selector: self,
-            id: socket.require_tcp()?,
+            place: socket.require_tcp()?.clone(),
             closed: false,
             _buffer: PhantomData,
         })

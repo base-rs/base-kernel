@@ -1,32 +1,47 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! virtio-net (virtio 1.x, section 5.1), single queue pair.
+//! virtio-net (virtio 1.x, section 5.1), with as many queue pairs as asked for and the device offers.
 //!
 //! The driver posts buffers and returns used ones; it has no protocol knowledge. Every frame is preceded by a 12-byte `virtio_net_hdr`, which is zero for transmission since no offloads are negotiated yet.
+//!
+//! With `VIRTIO_NET_F_MQ`, the device has up to `max_virtqueue_pairs` receive and transmit queue pairs, of which the driver enables some through the control queue; each pair is a `QueuePair`, for one shard of the network, raising its own MSI-X entry. Which pair the device delivers a frame to is its choice: a tap device sends a flow's frames to the queue that last transmitted on it, or else by a hash of the flow.
 
 use crate::drivers::pci::Function;
-use crate::drivers::virtio::pci::{FEATURE_VERSION_1, Transport};
+use crate::drivers::virtio::pci::{FEATURE_VERSION_1, NO_VECTOR, Transport};
 use crate::drivers::virtio::queue::Queue;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::read_volatile;
 
 const FEATURE_MAC: u64 = 1 << 5;
+const FEATURE_CONTROL_QUEUE: u64 = 1 << 17;
+const FEATURE_MULTIQUEUE: u64 = 1 << 22;
+/// In the device configuration: the MAC address, then the status, then the most queue pairs.
+const CONFIG_MAX_QUEUE_PAIRS: u64 = 8;
+/// The control command that sets how many queue pairs the device uses (`VIRTIO_NET_CTRL_MQ`, `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`).
+const CONTROL_MULTIQUEUE: u8 = 4;
+const CONTROL_MULTIQUEUE_PAIRS_SET: u8 = 0;
+const CONTROL_OK: u8 = 0;
 const HEADER_LENGTH: usize = 12;
 /// Room for a 1514-byte frame and the header, without mergeable receive buffers.
 const BUFFER_SIZE: u32 = 2048;
 const QUEUE_SIZE: u16 = 256;
-const RECEIVE: u16 = 0;
-const TRANSMIT: u16 = 1;
-/// The MSI-X entry both queues raise: their interrupts wake the same owner.
-const QUEUE_ENTRY: u16 = 0;
 
 pub const VENDOR: u16 = 0x1AF4;
 pub const DEVICE: u16 = 0x1041;
 
+/// The device: its MAC address and the queue pairs it was set up with.
 pub struct VirtioNet {
-    transport: Transport,
     mac: [u8; 6],
+    pairs: Vec<QueuePair>,
+}
+
+/// One receive and transmit queue pair, which raises its own MSI-X entry.
+pub struct QueuePair {
+    transport: Arc<Transport>,
+    /// The MSI-X entry both queues raise: their interrupts wake the same owner.
+    entry: u16,
     receive: Queue,
     transmit: Queue,
     /// Transmit buffers the device has returned, free for reuse.
@@ -35,12 +50,45 @@ pub struct VirtioNet {
     pending: bool,
 }
 
+/// Allocate queue `index` of at most `size` entries, with buffers of `buffer_size` bytes, and enable it, raising MSI-X entry `entry`.
+fn enable(
+    transport: &Transport,
+    index: u16,
+    size: u16,
+    buffer_size: u32,
+    device_writes: bool,
+    entry: u16,
+) -> Result<Queue, &'static str> {
+    let size = size.min(transport.queue_maximum(index));
+    if size == 0 {
+        return Err("the device lacks a queue");
+    }
+    let mut queue =
+        Queue::new(size, buffer_size, device_writes).ok_or("out of memory for a queue")?;
+    let (descriptors, driver, device) = queue.addresses();
+    queue.set_notify(
+        transport
+            .enable_queue(index, size, descriptors, driver, device, entry)
+            .ok_or("the device could not assign a queue's interrupt")?,
+    );
+    // Receive interrupts only when the waiting owner asks; senders reclaim transmit completions before they send.
+    queue.set_interrupts(false);
+    Ok(queue)
+}
+
 impl VirtioNet {
-    /// Initialize the virtio-net device at `function`.
-    pub fn new(function: Function) -> Result<Self, &'static str> {
+    /// Initialize the virtio-net device at `function`, with up to `pairs` queue pairs.
+    pub fn new(function: Function, pairs: usize) -> Result<Self, &'static str> {
         let transport = Transport::new(function).ok_or("the device lacks a virtio capability")?;
+        let wanted = FEATURE_VERSION_1
+            | FEATURE_MAC
+            | if pairs > 1 {
+                FEATURE_CONTROL_QUEUE | FEATURE_MULTIQUEUE
+            } else {
+                0
+            };
         let features = transport
-            .negotiate(FEATURE_VERSION_1 | FEATURE_MAC)
+            .negotiate(wanted)
             .ok_or("feature negotiation failed")?;
         let mac = if features & FEATURE_MAC != 0 {
             // SAFETY: The device configuration was mapped by the transport; the MAC address is its first field.
@@ -51,58 +99,116 @@ impl VirtioNet {
             // A locally administered address.
             [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
         };
-        let receive_size = QUEUE_SIZE.min(transport.queue_maximum(RECEIVE));
-        let transmit_size = QUEUE_SIZE.min(transport.queue_maximum(TRANSMIT));
-        if receive_size == 0 || transmit_size == 0 {
-            return Err("the device lacks a queue pair");
+        let multiqueue = features & (FEATURE_CONTROL_QUEUE | FEATURE_MULTIQUEUE)
+            == FEATURE_CONTROL_QUEUE | FEATURE_MULTIQUEUE;
+        // The control queue follows every receive and transmit queue the device has.
+        let (pairs, control) = if multiqueue {
+            // SAFETY: As above; the most queue pairs is a 16-bit field.
+            let most = unsafe {
+                read_volatile((transport.device_config() + CONFIG_MAX_QUEUE_PAIRS) as *const u16)
+            };
+            // The specification allows 1 to 0x8000 pairs; the control queue's index must fit in 16 bits too.
+            if !(1..0x8000).contains(&most) {
+                return Err("the device reports an unusable number of queue pairs");
+            }
+            let pairs = pairs
+                .min(usize::from(most))
+                .min(usize::from(transport.msix_entries()))
+                .max(1);
+            (pairs as u16, Some(2 * most))
+        } else {
+            (1, None)
+        };
+        let mut queues = Vec::with_capacity(usize::from(pairs));
+        for pair in 0..pairs {
+            let receive = enable(&transport, 2 * pair, QUEUE_SIZE, BUFFER_SIZE, true, pair)?;
+            let transmit = enable(
+                &transport,
+                2 * pair + 1,
+                QUEUE_SIZE,
+                BUFFER_SIZE,
+                false,
+                pair,
+            )?;
+            queues.push((receive, transmit));
         }
-        let mut receive = Queue::new(receive_size, BUFFER_SIZE, true)
-            .ok_or("out of memory for the receive queue")?;
-        let mut transmit = Queue::new(transmit_size, BUFFER_SIZE, false)
-            .ok_or("out of memory for the transmit queue")?;
-        let (descriptors, driver, device) = receive.addresses();
-        receive.set_notify(transport.enable_queue(
-            RECEIVE,
-            receive_size,
-            descriptors,
-            driver,
-            device,
-            QUEUE_ENTRY,
-        ));
-        let (descriptors, driver, device) = transmit.addresses();
-        transmit.set_notify(transport.enable_queue(
-            TRANSMIT,
-            transmit_size,
-            descriptors,
-            driver,
-            device,
-            QUEUE_ENTRY,
-        ));
-        // Receive interrupts only when the waiting owner asks; senders reclaim transmit completions before they send.
-        receive.set_interrupts(false);
-        transmit.set_interrupts(false);
+        // Commands are written into two 16-byte buffers, polled for and not interrupted for.
+        let mut control = control
+            .map(|index| enable(&transport, index, 2, 16, false, NO_VECTOR))
+            .transpose()?;
         transport.driver_ok();
-        for index in 0..receive_size {
-            receive.post(index, 0);
+        if let Some(control) = &mut control
+            && pairs > 1
+        {
+            let [low, high] = pairs.to_le_bytes();
+            command(
+                control,
+                &[CONTROL_MULTIQUEUE, CONTROL_MULTIQUEUE_PAIRS_SET, low, high],
+            )?;
         }
-        receive.publish();
-        Ok(Self {
-            transport,
-            mac,
-            receive,
-            transmit,
-            free: (0..transmit_size).rev().collect(),
-            pending: false,
-        })
+        let transport = Arc::new(transport);
+        let pairs = queues
+            .into_iter()
+            .zip(0..)
+            .map(|((mut receive, transmit), entry)| {
+                for index in 0..receive.size {
+                    receive.post(index, 0);
+                }
+                receive.publish();
+                let free = (0..transmit.size).rev().collect();
+                QueuePair {
+                    transport: transport.clone(),
+                    entry,
+                    receive,
+                    transmit,
+                    free,
+                    pending: false,
+                }
+            })
+            .collect();
+        Ok(Self { mac, pairs })
     }
 
     pub fn mac(&self) -> [u8; 6] {
         self.mac
     }
 
-    /// Route the queues' interrupt to `vector` on the CPU with this APIC ID.
+    /// The queue pairs, one for each shard of the network.
+    pub fn into_pairs(self) -> Vec<QueuePair> {
+        self.pairs
+    }
+}
+
+/// How long to wait for the device to acknowledge a control command, in polls of the used ring.
+const COMMAND_POLLS: u32 = 100_000_000;
+
+/// Send a control command, its class, command and data in `request`, and wait for the device to acknowledge it.
+fn command(control: &mut Queue, request: &[u8]) -> Result<(), &'static str> {
+    control.chain(0, 1);
+    control.buffer(0)[..request.len()].copy_from_slice(request);
+    control.buffer(1)[0] = !CONTROL_OK;
+    control.post(0, request.len() as u32);
+    control.publish();
+    // The device answers control commands at once; it is set up during boot, before anything else would run.
+    let mut polls = 0;
+    while control.take_used().is_none() {
+        polls += 1;
+        if polls == COMMAND_POLLS {
+            return Err("the device did not answer a control command");
+        }
+        core::hint::spin_loop();
+    }
+    if control.buffer(1)[0] == CONTROL_OK {
+        Ok(())
+    } else {
+        Err("the device refused a control command")
+    }
+}
+
+impl QueuePair {
+    /// Route the pair's interrupt to `vector` on the CPU with this APIC ID.
     pub fn route_interrupts(&self, apic_id: u32, vector: u8) -> Result<(), &'static str> {
-        self.transport.route(QUEUE_ENTRY, apic_id, vector)
+        self.transport.route(self.entry, apic_id, vector)
     }
 
     /// Hand up to `limit` received frames to `handle`, with a transmitter for any answers, and return the receive buffers to the device. Returns how many frames were received.
@@ -190,7 +296,7 @@ impl VirtioNet {
     }
 }
 
-/// Posts frames to the transmit queue; the device is notified at `VirtioNet::flush`.
+/// Posts frames to a transmit queue; the device is notified at `QueuePair::flush`.
 pub struct Transmitter<'a> {
     queue: &'a mut Queue,
     free: &'a mut Vec<u16>,
