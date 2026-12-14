@@ -11,7 +11,10 @@ pub use base_scheduler_native::NativeExecutorOptions;
 mod selector;
 
 #[cfg(target_os = "hermit")]
-pub use selector::{KernelDriver, KernelSelector, KernelWorker};
+pub use selector::{
+    KernelDriver, KernelPacketReader, KernelPacketWriter, KernelSelector, KernelSocket,
+    KernelWorker, NoStream,
+};
 
 /// Allocation goes straight to the kernel's heap, rather than through the standard library's system allocator.
 #[cfg(target_os = "hermit")]

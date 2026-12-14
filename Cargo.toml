@@ -25,12 +25,17 @@ base-scheduler = { git = "https://github.com/base-rs/base-scheduler", branch = "
 base-scheduler-native = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native", default-features = false }
 
 [target.'cfg(target_os = "hermit")'.dependencies]
+base-kernel-net = { path = "crates/net", version = "0.1.0" }
 base-kernel-system = { path = "crates/system", version = "0.1.0" }
 
 # The Linux guest of the benchmark comparison (`examples/bench.rs`, `bench/`).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 base-scheduler-iouring = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
 libc = "0.2"
+
+[dev-dependencies]
+base-scheduler-conformance = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
+futures-lite = "2.6.1"
 
 # Images optimize across the kernel, the standard library and the application.
 [profile.release]

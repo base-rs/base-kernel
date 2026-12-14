@@ -6,7 +6,7 @@
 //! The driver posts buffers and returns used ones; it has no protocol knowledge. Every frame is preceded by a 12-byte `virtio_net_hdr`, which is zero for transmission since no offloads are negotiated yet.
 
 use crate::drivers::pci::Function;
-use crate::drivers::virtio::pci::{FEATURE_VERSION_1, NO_VECTOR, Transport};
+use crate::drivers::virtio::pci::{FEATURE_VERSION_1, Transport};
 use crate::drivers::virtio::queue::Queue;
 use alloc::vec::Vec;
 use core::ptr::read_volatile;
@@ -18,8 +18,8 @@ const BUFFER_SIZE: u32 = 2048;
 const QUEUE_SIZE: u16 = 256;
 const RECEIVE: u16 = 0;
 const TRANSMIT: u16 = 1;
-/// The MSI-X entry the receive queue raises.
-const RECEIVE_ENTRY: u16 = 0;
+/// The MSI-X entry both queues raise: their interrupts wake the same owner.
+const QUEUE_ENTRY: u16 = 0;
 
 pub const VENDOR: u16 = 0x1AF4;
 pub const DEVICE: u16 = 0x1041;
@@ -67,7 +67,7 @@ impl VirtioNet {
             descriptors,
             driver,
             device,
-            RECEIVE_ENTRY,
+            QUEUE_ENTRY,
         ));
         let (descriptors, driver, device) = transmit.addresses();
         transmit.set_notify(transport.enable_queue(
@@ -76,9 +76,9 @@ impl VirtioNet {
             descriptors,
             driver,
             device,
-            NO_VECTOR,
+            QUEUE_ENTRY,
         ));
-        // Interrupts only when a waiting shard asks; transmit completions are reclaimed when transmitting.
+        // Receive interrupts only when the waiting owner asks; senders reclaim transmit completions before they send.
         receive.set_interrupts(false);
         transmit.set_interrupts(false);
         transport.driver_ok();
@@ -100,9 +100,9 @@ impl VirtioNet {
         self.mac
     }
 
-    /// Route the receive queue's interrupt to `vector` on the CPU with this APIC ID.
+    /// Route the queues' interrupt to `vector` on the CPU with this APIC ID.
     pub fn route_interrupts(&self, apic_id: u32, vector: u8) -> Result<(), &'static str> {
-        self.transport.route(RECEIVE_ENTRY, apic_id, vector)
+        self.transport.route(QUEUE_ENTRY, apic_id, vector)
     }
 
     /// Hand up to `limit` received frames to `handle`, with a transmitter for any answers, and return the receive buffers to the device. Returns how many frames were received.
@@ -173,6 +173,20 @@ impl VirtioNet {
 
     pub fn disable_receive_interrupts(&mut self) {
         self.receive.set_interrupts(false);
+    }
+
+    /// Ask for an interrupt when transmitted frames complete, for senders waiting for room. Returns `false`, leaving interrupts off, if some have completed already, so the caller may reclaim them at once.
+    pub fn enable_transmit_interrupts(&mut self) -> bool {
+        self.transmit.set_interrupts(true);
+        if self.transmit.has_used() {
+            self.transmit.set_interrupts(false);
+            return false;
+        }
+        true
+    }
+
+    pub fn disable_transmit_interrupts(&mut self) {
+        self.transmit.set_interrupts(false);
     }
 }
 

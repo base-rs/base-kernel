@@ -22,7 +22,7 @@ pub mod drivers;
 pub mod exit;
 pub mod interrupt;
 pub mod memory;
-pub mod shard;
+pub mod network;
 pub mod thread;
 pub mod time;
 pub mod tls;
@@ -83,34 +83,63 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
     array
 }
 
-/// Find a virtio-net device and, with an `ip=ADDRESS/PREFIX` parameter, install a shard for it.
-fn start_network<'a>(mut parameters: impl Iterator<Item = &'a [u8]>) {
+/// Set up the network: loopback always, and a virtio-net device if there is one and an `ip=ADDRESS/PREFIX` parameter gives its address, with `gateway=ADDRESS` optionally naming a router.
+fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     use drivers::net::virtio::{self, VirtioNet};
-    let Some(function) = drivers::pci::functions()
+    let parameter = |name: &[u8]| {
+        parameters
+            .clone()
+            .find_map(|word| word.strip_prefix(name))
+            .and_then(|value| core::str::from_utf8(value).ok())
+    };
+    let device = drivers::pci::functions()
         .into_iter()
         .find(|function| function.vendor == virtio::VENDOR && function.device_id == virtio::DEVICE)
-    else {
+        .and_then(|function| {
+            VirtioNet::new(function)
+                .inspect_err(|message| kprintln!("base-kernel: virtio-net: {message}"))
+                .ok()
+        });
+    let Some(device) = device else {
+        network::init(None);
         return;
     };
-    let device = match VirtioNet::new(function) {
-        Ok(device) => device,
-        Err(message) => {
-            kprintln!("base-kernel: virtio-net: {message}");
-            return;
-        }
-    };
     let mac = base_kernel_net::ethernet::MacAddress(device.mac());
-    let address = parameters
-        .find_map(|word| word.strip_prefix(b"ip="))
-        .and_then(|value| core::str::from_utf8(value).ok());
-    match address.map(|address| (address, base_kernel_net::ipv4::Cidr::parse(address))) {
-        Some((_, Some(address))) => {
-            kprintln!("base-kernel: network {mac} {address}");
-            shard::install(device, base_kernel_net::Interface::new(mac, address));
+    let address =
+        match parameter(b"ip=").map(|text| (text, base_kernel_net::ipv4::Cidr::parse(text))) {
+            Some((_, Some(address))) => address,
+            Some((text, None)) => {
+                kprintln!("base-kernel: network {mac}: cannot parse ip={text}");
+                network::init(None);
+                return;
+            }
+            None => {
+                kprintln!("base-kernel: network {mac}: no address; set ip=ADDRESS/PREFIX");
+                network::init(None);
+                return;
+            }
+        };
+    let gateway = parameter(b"gateway=").and_then(|text| {
+        let gateway = base_kernel_net::ipv4::Address::parse(text);
+        if gateway.is_none() {
+            kprintln!(
+                "base-kernel: network {mac}: cannot parse gateway={text}; continuing without one"
+            );
         }
-        Some((text, None)) => kprintln!("base-kernel: network {mac}: cannot parse ip={text}"),
-        None => kprintln!("base-kernel: network {mac}: no address; set ip=ADDRESS/PREFIX"),
+        gateway
+    });
+    match gateway {
+        Some(gateway) => kprintln!("base-kernel: network {mac} {address} via {gateway}"),
+        None => kprintln!("base-kernel: network {mac} {address}"),
     }
+    network::init(Some((
+        device,
+        base_kernel_net::Interface {
+            mac,
+            address,
+            gateway,
+        },
+    )));
 }
 
 /// Called by the startup trampoline on each application processor, in 64-bit mode on its idle stack.
