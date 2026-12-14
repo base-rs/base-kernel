@@ -19,12 +19,17 @@ pub fn add(mut sum: u32, bytes: &[u8]) -> u32 {
     sum
 }
 
-/// Fold a running sum to 16 bits and complement it.
-pub fn finish(mut sum: u32) -> u16 {
+/// Fold a running sum to 16 bits.
+pub fn fold(mut sum: u32) -> u16 {
     while sum > 0xFFFF {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-    !(sum as u16)
+    sum as u16
+}
+
+/// Fold a running sum to 16 bits and complement it.
+pub fn finish(sum: u32) -> u16 {
+    !fold(sum)
 }
 
 /// The checksum of `bytes`. Over data that includes its own correct checksum, the result is zero.

@@ -7,7 +7,7 @@
 //!
 //! The first driver owns the network device, if the image has one: its turn polls the device for frames and the stack's timers, and before parking asks the device to interrupt, so that a frame arriving meanwhile unparks it.
 //!
-//! UDP sockets and their packet handles (`socket`, `packet`) operate on the kernel's network directly, from any worker: a send runs to completion, and a receive waits for its socket's waker. Stream sockets arrive with TCP; until then their handles (`stream`) report that they are unsupported. Operations retain no storage beyond their own futures, so closing the selector retires everything at once.
+//! Sockets (`socket`) and their packet and stream handles (`packet`, `stream`) operate on the kernel's network directly, from any worker: an operation runs as far as it can under the network's lock, and otherwise waits for its socket's waker. TCP over loopback is delivered within the operation that sends it. Owned stream output belongs to its socket once submitted, which releases it when it is copied for sending, abandoned by its writer, or closed with the socket; other operations retain no storage beyond their own futures, so closing the selector retires everything at once.
 
 mod packet;
 mod socket;
@@ -15,7 +15,7 @@ mod stream;
 
 pub use packet::{KernelPacketReader, KernelPacketWriter};
 pub use socket::KernelSocket;
-pub use stream::NoStream;
+pub use stream::{KernelStreamReader, KernelStreamWriter};
 
 use base_kernel_system::network;
 use base_kernel_system::thread::{self, Thread, scheduler};
@@ -124,13 +124,13 @@ impl Selector for KernelSelector {
             driver.wake_by_ref();
         }
         // Pending reads look again and find the selector closed. Readers of other selectors' sockets look again too, find nothing new, and wait again.
-        let mut wakers = network::lock().stack().take_all_waiters();
+        let mut wakers = network::with(|network| network.stack().take_all_waiters());
         network::wake(&mut wakers);
     }
 
     fn shutdown(&self) -> impl Future<Output = ()> + Send {
         self.close();
-        // Operations retain no storage beyond their own futures, and sends complete at once, so closing retires everything.
+        // Owned output belongs to sockets, which release it as it is copied, abandoned or closed; nothing else outlives its future.
         std::future::ready(())
     }
 }
@@ -189,7 +189,8 @@ impl KernelWorker {
         if !self.owner {
             return false;
         }
-        let worked = network::lock().poll(&mut self.wakers);
+        let wakers = &mut self.wakers;
+        let worked = network::with(|network| network.poll(wakers));
         network::wake(&mut self.wakers);
         worked
     }

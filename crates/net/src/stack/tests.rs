@@ -9,6 +9,8 @@ use alloc::sync::Arc;
 use alloc::task::Wake;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+mod tcp;
+
 const OURS: MacAddress = MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
 const PEER: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 1]);
 const ROUTER: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 0xFE]);

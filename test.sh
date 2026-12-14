@@ -21,7 +21,7 @@ expect() {
 	fi
 }
 
-# network_check CPUS: boot the `network` example on the tap device, ping it, and echo UDP datagrams through it: every echo request and datagram must be answered intact, and fragments ignored.
+# network_check CPUS: boot the `network` example on the tap device, ping it, and echo UDP datagrams and TCP connections through it: every echo request, datagram and byte must come back intact, and fragments be ignored.
 network_check() {
 	local cpus="$1" log
 	log=$(mktemp)
@@ -36,6 +36,8 @@ network_check() {
 	ping -q -c 500 -i 0.002 -W 1 "$ADDRESS" | grep -q " 0% packet loss" || problems+=("small pings lost")
 	ping -q -c 200 -i 0.002 -W 1 -s 1472 "$ADDRESS" | grep -q " 0% packet loss" || problems+=("full-size pings lost")
 	python3 -I bench/udp_echo.py "$ADDRESS" 1000 >/dev/null || problems+=("UDP datagrams lost or corrupted")
+	local tcp
+	tcp=$(timeout 60 python3 -I bench/tcp_echo.py "$ADDRESS") || problems+=("TCP echo failed: $(tail -1 <<<"$tcp")")
 	# `ping` fails when nothing answers, so check its summary rather than its status.
 	local fragmented
 	fragmented=$(ping -q -c 2 -W 1 -s 3000 "$ADDRESS" || true)

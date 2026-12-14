@@ -20,6 +20,20 @@ pub enum Error {
     InvalidDestination,
     /// The device's transmit queue is full; nothing was sent, and a retry once it drains may succeed.
     QueueFull,
+    /// The operation cannot complete yet: no data to read, no room to write, no connection to accept, or a connection still being made.
+    WouldBlock,
+    /// The peer answered the connection request with a reset: nothing listens on the port.
+    ConnectionRefused,
+    /// The peer reset the connection.
+    ConnectionReset,
+    /// The peer stopped answering: a connection request or retransmissions went unacknowledged.
+    TimedOut,
+    /// The socket has no connection, or is listening.
+    NotConnected,
+    /// The socket is connected, connecting, or listening already.
+    AlreadyConnected,
+    /// The socket's sending side was shut down.
+    BrokenPipe,
 }
 
 impl core::fmt::Display for Error {
@@ -33,6 +47,13 @@ impl core::fmt::Display for Error {
             Self::PortsExhausted => "every ephemeral port is in use",
             Self::InvalidDestination => "the destination port is zero",
             Self::QueueFull => "the transmit queue is full",
+            Self::WouldBlock => "the operation would block",
+            Self::ConnectionRefused => "the connection was refused",
+            Self::ConnectionReset => "the connection was reset by the peer",
+            Self::TimedOut => "the connection timed out",
+            Self::NotConnected => "the socket is not connected",
+            Self::AlreadyConnected => "the socket is already connected",
+            Self::BrokenPipe => "the socket's sending side is shut down",
         })
     }
 }
@@ -56,6 +77,13 @@ mod tests {
             Error::PortsExhausted,
             Error::InvalidDestination,
             Error::QueueFull,
+            Error::WouldBlock,
+            Error::ConnectionRefused,
+            Error::ConnectionReset,
+            Error::TimedOut,
+            Error::NotConnected,
+            Error::AlreadyConnected,
+            Error::BrokenPipe,
         ];
         let descriptions: std::vec::Vec<_> = errors.iter().map(ToString::to_string).collect();
         assert!(

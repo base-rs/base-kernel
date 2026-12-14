@@ -1,9 +1,11 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! One host's IPv4 stack: an optional Ethernet interface, loopback, the neighbor table and the UDP sockets.
+//! One host's IPv4 stack: an optional Ethernet interface, loopback, the neighbor table, and the UDP and TCP sockets.
 //!
-//! The stack does no I/O of its own. Received frames are given to `receive`; frames to transmit are written through a `FrameSink`; time is passed in as monotonic nanoseconds, with `next_deadline` saying when `poll` next has work. Readers' wakers are collected for the caller to wake once it has released the stack.
+//! The stack does no I/O of its own. Received frames are given to `receive`; frames to transmit are written through a `FrameSink`; time is passed in as monotonic nanoseconds, with `next_deadline` saying when `poll` next has work. Readers' wakers are collected for the caller to wake once it has released the stack, with TCP's, and the owned output TCP has finished with, taken by `take_effects`.
+//!
+//! TCP segments between this host's own addresses are delivered before the operation that sent them returns, without IPv4 headers or checksums.
 //!
 //! Frames from the network are not trusted: packets claiming an impossible source, such as a loopback address or this host's own, are dropped (RFC 1122, section 3.2.1.3), and ARP adds a neighbor only from ARP addressed to this host, by a sender that could be a neighbor, at a unicast link address not this host's; otherwise it only refreshes neighbors already in the table (RFC 826).
 
@@ -11,8 +13,10 @@ use crate::error::Error;
 use crate::ethernet::{self, MacAddress};
 use crate::ipv4::{self, Address};
 use crate::neighbors::{Neighbors, Resolution};
+use crate::tcp::{self, Owner, TcpSockets};
 use crate::udp_sockets::{Datagram, SocketId, UdpSockets};
 use crate::{Interface, arp, icmp, udp};
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::{Ipv4Addr, SocketAddrV4};
@@ -24,6 +28,12 @@ pub const MTU: usize = 1500;
 pub const FRAME_LIMIT: usize = ethernet::HEADER_LENGTH + MTU;
 /// The largest UDP payload, over loopback, where no MTU applies.
 pub const DATAGRAM_LIMIT: usize = 65_535 - ipv4::MINIMUM_HEADER_LENGTH - udp::HEADER_LENGTH;
+
+/// The largest TCP segment over the interface.
+pub const SEGMENT_LIMIT: usize = MTU - ipv4::MINIMUM_HEADER_LENGTH - tcp::header::HEADER_LENGTH;
+/// The largest TCP segment between this host's own addresses: the largest IPv4 packet's.
+pub const LOOPBACK_SEGMENT_LIMIT: usize =
+    65_535 - ipv4::MINIMUM_HEADER_LENGTH - tcp::header::HEADER_LENGTH;
 
 const UDP_OFFSET: usize = ipv4::MINIMUM_HEADER_LENGTH;
 const PAYLOAD_OFFSET: usize = UDP_OFFSET + udp::HEADER_LENGTH;
@@ -39,6 +49,9 @@ pub struct Stack {
     interface: Option<Interface>,
     neighbors: Neighbors,
     sockets: UdpSockets,
+    tcp: TcpSockets,
+    /// TCP segments between this host's addresses, from source to destination, waiting to be delivered.
+    loopback: VecDeque<(SocketAddrV4, SocketAddrV4, tcp::Header, Vec<u8>)>,
     /// Datagrams and packets dropped: no receiving socket or a full queue, no transmit buffer, an unresolved or evicted neighbor, or an impossible source address.
     pub dropped: u64,
 }
@@ -83,6 +96,100 @@ fn write_udp_packet(
     end
 }
 
+/// Where the stack sends packets: the device, through the neighbor table, or itself.
+struct Router<'a, S: FrameSink> {
+    interface: Option<Interface>,
+    neighbors: &'a mut Neighbors,
+    dropped: &'a mut u64,
+    loopback: &'a mut VecDeque<(SocketAddrV4, SocketAddrV4, tcp::Header, Vec<u8>)>,
+    sink: &'a mut S,
+    now: u64,
+}
+
+impl<S: FrameSink> Router<'_, S> {
+    /// Send a TCP segment from `local` to `remote`. Returns `false` if the device had no room, so that the connection may try again; segments that cannot be routed, or wait for a neighbor that never answers, are dropped, and retransmitted later.
+    fn send_tcp(
+        &mut self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        header: &tcp::Header,
+        payload: &[&[u8]],
+    ) -> bool {
+        let interface = match self.interface {
+            _ if is_local(self.interface, *remote.ip()) => {
+                self.loopback
+                    .push_back((local, remote, *header, payload.concat()));
+                return true;
+            }
+            Some(interface) => interface,
+            None => unreachable!("without an interface, connections only reach this host"),
+        };
+        let destination = address(*remote.ip());
+        let next_hop = match interface.gateway {
+            _ if interface.address.contains(destination) => destination,
+            Some(gateway) => gateway,
+            None => {
+                *self.dropped += 1;
+                return true;
+            }
+        };
+        let segment_length =
+            header.length() + payload.iter().map(|piece| piece.len()).sum::<usize>();
+        let length = ipv4::MINIMUM_HEADER_LENGTH + segment_length;
+        let source = address(*local.ip());
+        let write = |packet: &mut [u8]| {
+            ipv4::Header::write(
+                packet,
+                ipv4::PROTOCOL_TCP,
+                source,
+                destination,
+                segment_length,
+            );
+            let segment = &mut packet[ipv4::MINIMUM_HEADER_LENGTH..];
+            header.write(segment, source, destination, payload);
+            let mut offset = header.length();
+            for piece in payload {
+                segment[offset..offset + piece.len()].copy_from_slice(piece);
+                offset += piece.len();
+            }
+        };
+        match self.neighbors.lookup(next_hop) {
+            Some(mac) => self.sink.send(|frame| {
+                ethernet::Header {
+                    destination: mac,
+                    source: interface.mac,
+                    kind: ethernet::TYPE_IPV4,
+                }
+                .write(frame);
+                write(&mut frame[ethernet::HEADER_LENGTH..]);
+                Some(ethernet::HEADER_LENGTH + length)
+            }),
+            None => {
+                let mut packet = vec![0; length];
+                write(&mut packet);
+                let Resolution::Pending { request, dropped } =
+                    self.neighbors.resolve(next_hop, packet, self.now)
+                else {
+                    unreachable!("the neighbor's lookup above found no link address")
+                };
+                *self.dropped += dropped as u64;
+                if request {
+                    Stack::request(&interface, next_hop, self.sink);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Whether `ip` is this host's: loopback, or the interface's address.
+fn is_local(interface: Option<Interface>, ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || interface.is_some_and(|interface| address(ip) == interface.address.address)
+}
+
+/// How a TCP operation sends segments.
+type TcpEmit<'a> = dyn FnMut(SocketAddrV4, SocketAddrV4, &tcp::Header, &[&[u8]]) -> bool + 'a;
+
 impl Stack {
     pub fn new(interface: Option<Interface>) -> Self {
         Self {
@@ -97,10 +204,7 @@ impl Stack {
 
     /// Whether `ip` is this host's: loopback, or the interface's address.
     fn is_local(&self, ip: Ipv4Addr) -> bool {
-        ip.is_loopback()
-            || self
-                .interface
-                .is_some_and(|interface| address(ip) == interface.address.address)
+        is_local(self.interface, ip)
     }
 
     /// Start choosing ephemeral ports at a point derived from `seed`, such as a random number, so that they are not predictable (RFC 6056).
@@ -154,7 +258,9 @@ impl Stack {
 
     /// Take the wakers of every waiting receive, so that they look again.
     pub fn take_all_waiters(&mut self) -> Vec<Waker> {
-        self.sockets.take_all_waiters()
+        let mut wakers = self.sockets.take_all_waiters();
+        wakers.append(&mut self.tcp.take_all_waiters());
+        wakers
     }
 
     /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, binding the socket to an ephemeral port first if it is unbound. Destinations on this host, including the unspecified address, are delivered at once, adding their readers' wakers to `wakers`. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
@@ -274,6 +380,262 @@ impl Stack {
         Ok(length)
     }
 
+    // TCP.
+
+    /// Run a TCP operation that may send segments, then deliver those sent to this host.
+    fn tcp<T>(
+        &mut self,
+        now: u64,
+        sink: &mut impl FrameSink,
+        operation: impl FnOnce(&mut TcpSockets, &mut TcpEmit<'_>) -> T,
+    ) -> T {
+        let result = {
+            let mut router = Router {
+                interface: self.interface,
+                neighbors: &mut self.neighbors,
+                dropped: &mut self.dropped,
+                loopback: &mut self.loopback,
+                sink: &mut *sink,
+                now,
+            };
+            operation(&mut self.tcp, &mut |local, remote, header, payload| {
+                router.send_tcp(local, remote, header, payload)
+            })
+        };
+        while let Some((source, destination, header, payload)) = self.loopback.pop_front() {
+            let mut router = Router {
+                interface: self.interface,
+                neighbors: &mut self.neighbors,
+                dropped: &mut self.dropped,
+                loopback: &mut self.loopback,
+                sink: &mut *sink,
+                now,
+            };
+            self.tcp.receive(
+                destination,
+                source,
+                &header,
+                &payload,
+                LOOPBACK_SEGMENT_LIMIT,
+                now,
+                &mut |local, remote, header, payload| {
+                    router.send_tcp(local, remote, header, payload)
+                },
+            );
+        }
+        result
+    }
+
+    /// Seed TCP's ephemeral ports and initial sequence numbers, with random numbers.
+    pub fn seed_tcp(&mut self, seed: [u64; 3]) {
+        self.tcp.seed(seed);
+    }
+
+    pub fn tcp_open(&mut self) -> tcp::SocketId {
+        self.tcp.open()
+    }
+
+    /// Bind a TCP socket to one of this host's addresses, or the wildcard, choosing an ephemeral port for port zero.
+    pub fn tcp_bind(
+        &mut self,
+        id: tcp::SocketId,
+        local: SocketAddrV4,
+    ) -> Result<SocketAddrV4, Error> {
+        if !local.ip().is_unspecified() && !self.is_local(*local.ip()) {
+            return Err(Error::AddressNotAvailable);
+        }
+        self.tcp.bind(id, local)
+    }
+
+    pub fn tcp_listen(&mut self, id: tcp::SocketId, backlog: usize) -> Result<(), Error> {
+        self.tcp.listen(id, backlog)
+    }
+
+    pub fn tcp_accept(
+        &mut self,
+        id: tcp::SocketId,
+    ) -> Result<(tcp::SocketId, SocketAddrV4), Error> {
+        self.tcp.accept(id)
+    }
+
+    /// Start connecting a TCP socket to `remote`: from loopback to this host's addresses, including the unspecified one, as on Linux, and otherwise from the interface, directly or through its gateway.
+    pub fn tcp_connect(
+        &mut self,
+        id: tcp::SocketId,
+        remote: SocketAddrV4,
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<(), Error> {
+        if remote.port() == 0 {
+            return Err(Error::InvalidDestination);
+        }
+        let remote = if remote.ip().is_unspecified() {
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, remote.port())
+        } else {
+            remote
+        };
+        let bound = self.tcp.local_address(id)?.map(|bound| *bound.ip());
+        let (source, segment_limit) = if self.is_local(*remote.ip()) {
+            (
+                if remote.ip().is_loopback() {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    *remote.ip()
+                },
+                LOOPBACK_SEGMENT_LIMIT,
+            )
+        } else {
+            match self.interface {
+                Some(interface)
+                    if !bound.is_some_and(|bound| bound.is_loopback())
+                        && (interface.address.contains(address(*remote.ip()))
+                            || interface.gateway.is_some()) =>
+                {
+                    (ip(interface.address.address), SEGMENT_LIMIT)
+                }
+                _ => return Err(Error::Unreachable),
+            }
+        };
+        self.tcp(now, sink, |tcp, emit| {
+            tcp.connect(id, remote, source, segment_limit, now, emit)
+        })
+    }
+
+    pub fn tcp_connected(&self, id: tcp::SocketId) -> Result<bool, Error> {
+        self.tcp.connected(id)
+    }
+
+    pub fn tcp_local_address(&self, id: tcp::SocketId) -> Result<Option<SocketAddrV4>, Error> {
+        self.tcp.local_address(id)
+    }
+
+    pub fn tcp_peer_address(&self, id: tcp::SocketId) -> Result<SocketAddrV4, Error> {
+        self.tcp.peer_address(id)
+    }
+
+    /// Read from a TCP connection into `buffers` in turn, consuming the data unless `peek`.
+    pub fn tcp_read(
+        &mut self,
+        id: tcp::SocketId,
+        buffers: &mut [&mut [u8]],
+        peek: bool,
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<usize, Error> {
+        self.tcp(now, sink, |tcp, emit| {
+            tcp.read(
+                id,
+                buffers.iter_mut().map(|buffer| &mut **buffer),
+                peek,
+                now,
+                emit,
+            )
+        })
+    }
+
+    /// Write what fits of the concatenation of `pieces` to a TCP connection.
+    pub fn tcp_write(
+        &mut self,
+        id: tcp::SocketId,
+        pieces: &[&[u8]],
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<usize, Error> {
+        self.tcp(now, sink, |tcp, emit| {
+            tcp.write(id, pieces.iter().copied(), now, emit)
+        })
+    }
+
+    /// Hand owned output to a TCP connection, which sends it without further help.
+    pub fn tcp_submit(
+        &mut self,
+        id: tcp::SocketId,
+        owner: Owner,
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<(), (Error, Owner)> {
+        self.tcp(now, sink, |tcp, emit| tcp.submit(id, owner, now, emit))
+    }
+
+    pub fn tcp_flushed(&self, id: tcp::SocketId) -> Result<bool, Error> {
+        self.tcp.flushed(id)
+    }
+
+    pub fn tcp_cancel_submissions(&mut self, id: tcp::SocketId) -> Result<(), Error> {
+        self.tcp.cancel_submissions(id)
+    }
+
+    pub fn tcp_readable(&self, id: tcp::SocketId) -> Result<bool, Error> {
+        self.tcp.readable(id)
+    }
+
+    pub fn tcp_shutdown(
+        &mut self,
+        id: tcp::SocketId,
+        how: tcp::Shutdown,
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<(), Error> {
+        self.tcp(now, sink, |tcp, emit| tcp.shutdown(id, how, now, emit))
+    }
+
+    pub fn tcp_set_nodelay(
+        &mut self,
+        id: tcp::SocketId,
+        nodelay: bool,
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<(), Error> {
+        self.tcp(now, sink, |tcp, emit| {
+            tcp.set_nodelay(id, nodelay, now, emit)
+        })
+    }
+
+    pub fn tcp_nodelay(&self, id: tcp::SocketId) -> Result<bool, Error> {
+        self.tcp.nodelay(id)
+    }
+
+    /// Close a TCP socket's handle; its connection finishes on its own.
+    pub fn tcp_close(
+        &mut self,
+        id: tcp::SocketId,
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<(), Error> {
+        self.tcp(now, sink, |tcp, emit| tcp.close(id, now, emit))
+    }
+
+    pub fn tcp_wait_readable(&mut self, id: tcp::SocketId, waker: &Waker) -> Result<(), Error> {
+        self.tcp.wait_readable(id, waker)
+    }
+
+    pub fn tcp_wait_writable(&mut self, id: tcp::SocketId, waker: &Waker) -> Result<(), Error> {
+        self.tcp.wait_writable(id, waker)
+    }
+
+    pub fn tcp_forget_waiter(&mut self, id: tcp::SocketId, waker: &Waker) {
+        self.tcp.forget_waiter(id, waker);
+    }
+
+    pub fn tcp_waiters(&self, id: tcp::SocketId) -> Result<usize, Error> {
+        self.tcp.waiters(id)
+    }
+
+    /// Take the wakers of TCP operations that may now proceed, and the owners of output TCP has finished with, to wake and drop once the stack is released.
+    pub fn take_effects(&mut self, wakers: &mut Vec<Waker>, released: &mut Vec<Owner>) {
+        self.tcp.take_effects(wakers, released);
+    }
+
+    /// Whether a TCP connection waits for room on the device: call `retry_blocked` when it has some.
+    pub fn is_blocked(&self) -> bool {
+        self.tcp.is_blocked()
+    }
+
+    /// Transmit again for the TCP connections that found the device full.
+    pub fn retry_blocked(&mut self, now: u64, sink: &mut impl FrameSink) {
+        self.tcp(now, sink, |tcp, emit| tcp.retry_blocked(now, emit));
+    }
+
     /// Broadcast an ARP request for `target`.
     fn request(interface: &Interface, target: Address, sink: &mut impl FrameSink) {
         sink.send(|frame| {
@@ -308,7 +670,7 @@ impl Stack {
         match header.kind {
             ethernet::TYPE_ARP => self.receive_arp(&interface, payload, now, sink),
             ethernet::TYPE_IPV4 => {
-                self.receive_ipv4(&interface, header.source, payload, sink, wakers)
+                self.receive_ipv4(&interface, header.source, payload, now, sink, wakers)
             }
             _ => {}
         }
@@ -373,6 +735,7 @@ impl Stack {
         interface: &Interface,
         source_mac: MacAddress,
         packet: &[u8],
+        now: u64,
         sink: &mut impl FrameSink,
         wakers: &mut Vec<Waker>,
     ) {
@@ -431,12 +794,25 @@ impl Stack {
                     None => self.dropped += 1,
                 }
             }
+            ipv4::PROTOCOL_TCP if !broadcast => {
+                let Some((segment, data)) =
+                    tcp::Header::parse(header.source, header.destination, payload)
+                else {
+                    return;
+                };
+                let local = SocketAddrV4::new(ip(header.destination), segment.destination_port);
+                let remote = SocketAddrV4::new(ip(header.source), segment.source_port);
+                self.tcp(now, sink, |tcp, emit| {
+                    tcp.receive(local, remote, &segment, data, SEGMENT_LIMIT, now, emit)
+                });
+            }
             _ => {}
         }
     }
 
-    /// Do the timed work due at `now`: ask again for neighbors that have not answered, and forget those that never did or have not been heard from.
+    /// Do the timed work due at `now`: TCP's timers; and ask again for neighbors that have not answered, and forget those that never did or have not been heard from.
     pub fn poll(&mut self, now: u64, sink: &mut impl FrameSink) {
+        self.tcp(now, sink, |tcp, emit| tcp.poll(now, emit));
         let Some(interface) = self.interface else {
             return;
         };
@@ -454,7 +830,10 @@ impl Stack {
 
     /// When `poll` next has work.
     pub fn next_deadline(&self) -> Option<u64> {
-        self.neighbors.next_deadline()
+        [self.neighbors.next_deadline(), self.tcp.next_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
