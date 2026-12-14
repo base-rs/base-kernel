@@ -1242,3 +1242,204 @@ fn lets_a_new_syn_reopen_addresses_in_time_wait() {
         Flags::SYN | Flags::ACK
     );
 }
+
+/// A small deterministic generator for the fuzz test below.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound
+    }
+}
+
+/// One run of the fuzz test: random writes and reads in one or both directions over loopback, with time jumping ahead by up to 30 s between single polls, as when the owner polls late; then the readers read everything with timers on time. Returns a description of any failure.
+fn fuzz_late_timers(seed: u64, both: bool) -> Option<alloc::string::String> {
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    if random.below(2) == 0 {
+        stack.tcp_set_nodelay(client, true, 0, &mut frames).unwrap();
+    }
+    let total = 200_000 + random.below(1_500_000) as usize;
+    let ends = [(client, server), (server, client)];
+    let directions = if both { 2 } else { 1 };
+    let (mut sent, mut received) = ([0; 2], [0; 2]);
+    let done = |sent: &[usize; 2], received: &[usize; 2]| {
+        (0..directions).all(|direction| sent[direction] == total && received[direction] == total)
+    };
+    let jumps = [
+        1_000_000,
+        39_000_000,
+        41_000_000,
+        150_000_000,
+        250_000_000,
+        1_000_000_000,
+        5_000_000_000,
+        30_000_000_000,
+    ];
+    let mut now = 1;
+    for _ in 0..3_000 {
+        if done(&sent, &received) {
+            break;
+        }
+        let direction = random.below(directions as u64) as usize;
+        let (writer, reader) = ends[direction];
+        match random.below(6) {
+            0 | 1 if sent[direction] < total => {
+                let length = (1 + random.below(200_000) as usize).min(total - sent[direction]);
+                if let Ok(count) = stack.tcp_write(
+                    writer,
+                    &[&vec![direction as u8; length][..]],
+                    now,
+                    &mut frames,
+                ) {
+                    sent[direction] += count;
+                }
+            }
+            0 | 1 => {}
+            2 | 3 => {
+                let length = 1 + random.below(300_000) as usize;
+                if let Ok(data) = read_at(&mut stack, reader, length, now) {
+                    received[direction] += data.len();
+                }
+            }
+            4 => {
+                now += jumps[random.below(jumps.len() as u64) as usize];
+                stack.poll(now, &mut frames);
+            }
+            _ => {
+                if let Some(deadline) = stack.next_deadline() {
+                    now = now.max(deadline);
+                    stack.poll(now, &mut frames);
+                }
+            }
+        }
+    }
+    // Everything must arrive within 10 s of timer time, with the timers run on time.
+    let start = now;
+    while !done(&sent, &received) {
+        let mut progressed = false;
+        for (direction, &(writer, reader)) in ends.iter().enumerate().take(directions) {
+            if sent[direction] < total
+                && let Ok(count) = stack.tcp_write(
+                    writer,
+                    &[&vec![direction as u8; total - sent[direction]][..]],
+                    now,
+                    &mut frames,
+                )
+            {
+                sent[direction] += count;
+                progressed |= count > 0;
+            }
+            loop {
+                match read_at(&mut stack, reader, 1 << 20, now) {
+                    Ok(data) if !data.is_empty() => {
+                        received[direction] += data.len();
+                        progressed = true;
+                    }
+                    Ok(_) | Err(Error::WouldBlock) => break,
+                    Err(error) => return Some(format!("seed {seed}, both {both}: {error}")),
+                }
+            }
+        }
+        if progressed {
+            continue;
+        }
+        match stack.next_deadline() {
+            Some(deadline) if deadline - start < 10_000_000_000 => {
+                now = now.max(deadline);
+                stack.poll(now, &mut frames);
+            }
+            _ => {
+                return Some(format!(
+                    "seed {seed}, both {both}: stalled with {received:?} of {total} received"
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn delivers_everything_however_late_its_timers_run() {
+    // `TCP_FUZZ_SEEDS` runs more; the review ran 4,000, which found one-way and two-way stalls in 4 of 8,000 runs before they were fixed.
+    extern crate std;
+    let seeds: u64 = std::env::var("TCP_FUZZ_SEEDS")
+        .ok()
+        .and_then(|seeds| seeds.parse().ok())
+        .unwrap_or(100);
+    let failures: Vec<_> = (1..=seeds)
+        .flat_map(|seed| [false, true].map(|both| fuzz_late_timers(seed, both)))
+        .flatten()
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn chooses_bound_ports_free_of_connections_waiting_out_time_wait() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (listening, local) = listener(&mut stack, loopback(0));
+    for _ in 0..2_000 {
+        let client = stack.tcp_open();
+        stack.tcp_bind(client, loopback(0)).unwrap();
+        stack.tcp_connect(client, local, 0, &mut frames).unwrap();
+        let (server, _) = stack.tcp_accept(listening).unwrap();
+        stack.tcp_close(client, 0, &mut frames).unwrap();
+        stack.tcp_close(server, 0, &mut frames).unwrap();
+    }
+}
+
+#[test]
+fn takes_the_acknowledgment_of_data_sent_before_a_window_closed() {
+    // The receiver's scaled window cannot describe its last few bytes of room, so its right edge can move back a little; a timeout while the window looks closed must not forget the data sent into it.
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    let mut now = 1_000;
+    for _ in 0..crate::tcp::connection::QUICK_ACKS {
+        stack.tcp_write(client, &[b"x"], now, &mut frames).unwrap();
+        read_at(&mut stack, server, 10, now).unwrap();
+    }
+    let fill = BUFFER - 130_997;
+    assert_eq!(
+        stack.tcp_write(client, &[&vec![1; fill][..]], now, &mut frames),
+        Ok(fill)
+    );
+    now += 40_000_000;
+    stack.poll(now, &mut frames);
+    let burst = 130_992;
+    assert_eq!(
+        stack.tcp_write(client, &[&vec![2; burst][..]], now, &mut frames),
+        Ok(burst)
+    );
+    // One late poll fires the retransmission timer and the delayed acknowledgment together.
+    now += 300_000_000;
+    stack.poll(now, &mut frames);
+    stack
+        .tcp_write(client, &[&[3; 1_000][..]], now, &mut frames)
+        .unwrap();
+    let total = fill + burst + 1_000;
+    let mut received = 0;
+    while received < total {
+        let data = read_at(&mut stack, server, 1 << 20, now);
+        match data {
+            Ok(data) if !data.is_empty() => received += data.len(),
+            _ => {
+                let deadline = stack
+                    .next_deadline()
+                    .expect("a timer, while data is outstanding");
+                assert!(
+                    deadline < now + 10_000_000_000,
+                    "stalled at {received} of {total}"
+                );
+                now = now.max(deadline);
+                stack.poll(now, &mut frames);
+            }
+        }
+    }
+}

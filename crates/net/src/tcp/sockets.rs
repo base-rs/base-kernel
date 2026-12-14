@@ -301,7 +301,7 @@ impl TcpSockets {
         z ^ (z >> 31)
     }
 
-    /// A free ephemeral port, searched for from a random one (RFC 6056, section 3.3.2). For a connection, from `source` to `remote`, the port must not be in use by a connection to the same peer either, such as one waiting out TIME-WAIT.
+    /// A free ephemeral port, searched for from a random one (RFC 6056, section 3.3.2). For a connection, from `source` to `remote`, the port must not be in use by a connection to the same peer either, such as one waiting out TIME-WAIT; for a binding, by any connection.
     fn ephemeral_port(
         &mut self,
         address: Ipv4Addr,
@@ -313,11 +313,16 @@ impl TcpSockets {
             .map(|step| EPHEMERAL_PORTS.start() + ((offset + step) % count) as u16)
             .find(|&port| {
                 self.port_is_free(address, port)
-                    && connection.is_none_or(|(source, remote)| {
-                        !self
+                    && match connection {
+                        Some((source, remote)) => !self
                             .connections
-                            .contains_key(&(SocketAddrV4::new(source, port), remote))
-                    })
+                            .contains_key(&(SocketAddrV4::new(source, port), remote)),
+                        // A port bound now may connect anywhere later: none that a connection uses, such as one waiting out TIME-WAIT, as Linux's bind table holds them.
+                        None => !self
+                            .connections
+                            .keys()
+                            .any(|(local, _)| local.port() == port),
+                    }
             })
             .ok_or(Error::PortsExhausted)
     }
@@ -958,12 +963,15 @@ impl TcpSockets {
         else {
             return;
         };
-        if socket.open || !connection.is_finished() {
+        if !connection.is_finished() {
             return;
         }
+        // A finished connection's addresses are free for new connections, even while its socket stays open to report how it ended.
         let endpoints = (connection.local, connection.remote);
         self.connections.remove(&endpoints);
-        self.release_slot(index);
+        if !socket.open {
+            self.release_slot(index);
+        }
     }
 
     /// Transmit again for the connections that found the device full, now that it may have room.

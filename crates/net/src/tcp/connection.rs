@@ -148,8 +148,8 @@ pub struct Connection {
     duplicates: u32,
     /// The highest sequence number sent when fast recovery began.
     recovery: Option<Sequence>,
-    /// The highest sequence number sent when recovery or a timeout last began, below which duplicate acknowledgments start no new recovery (RFC 6582, section 3.2).
-    recover: Sequence,
+    /// The highest sequence number sent when recovery or a timeout last began, below which duplicate acknowledgments start no new recovery (RFC 6582, section 3.2); forgotten once acknowledged, so that it never falls half the sequence space behind.
+    recover: Option<Sequence>,
     /// Retransmit the first unacknowledged segment at once.
     retransmit_first: bool,
 
@@ -225,7 +225,7 @@ impl Connection {
             threshold: usize::MAX,
             duplicates: 0,
             recovery: None,
-            recover: initial_send,
+            recover: None,
             retransmit_first: false,
             close_deadline: None,
             orphaned: false,
@@ -657,6 +657,12 @@ impl Connection {
         self.send_buffer.drain(..data);
         self.unacknowledged = acknowledgment;
         self.next = self.next.max(acknowledgment);
+        if self
+            .recover
+            .is_some_and(|recover| acknowledgment >= recover)
+        {
+            self.recover = None;
+        }
         if let Some((end, sent)) = self.sample
             && acknowledgment >= end
         {
@@ -698,7 +704,7 @@ impl Connection {
         let acknowledgment = segment.acknowledgment;
         if acknowledgment > self.high {
             // It acknowledges something not yet sent.
-            self.ack_pending = true;
+            self.acknowledge_invalid(now);
             return false;
         }
         // An acknowledgment older than the largest window the peer has offered is implausible (RFC 5961, section 5).
@@ -743,12 +749,14 @@ impl Connection {
             self.duplicates += 1;
             if self.recovery.is_some() {
                 self.congestion_window += segment_size;
-            } else if self.duplicates == 3 && acknowledgment > self.recover {
+            } else if self.duplicates == 3
+                && self.recover.is_none_or(|recover| acknowledgment > recover)
+            {
                 let flight = (self.high - self.unacknowledged) as usize;
                 self.threshold = (flight / 2).max(2 * segment_size);
                 self.congestion_window = self.threshold + 3 * segment_size;
                 self.recovery = Some(self.high);
-                self.recover = self.high;
+                self.recover = Some(self.high);
                 self.retransmit_first = true;
                 self.sample = None;
             }
@@ -759,6 +767,12 @@ impl Connection {
         {
             if window > 0 {
                 self.probes = 0;
+                // A closed window opens: the probes' backoff ends, and data in flight is timed afresh, as Linux does.
+                if self.window == 0 {
+                    self.timeout = self.base_timeout();
+                    self.retransmit_deadline =
+                        (self.high != self.unacknowledged).then(|| now + self.timeout);
+                }
             }
             self.window = window;
             self.largest_window = self.largest_window.max(window);
@@ -1003,7 +1017,7 @@ impl Connection {
         if sending && self.probe {
             self.probe = false;
             // A window probe takes no sequence space: a segment one before SND.UNA, which the peer answers with its window, as Linux sends.
-            if self.window == 0 && self.high == self.unacknowledged && !self.send_buffer.is_empty()
+            if self.window == 0 && self.next == self.unacknowledged && !self.send_buffer.is_empty()
             {
                 let header = self.header(self.unacknowledged + u32::MAX, Flags::ACK);
                 if emit(&header, &[]) {
@@ -1087,7 +1101,9 @@ impl Connection {
             }
         }
         if self.ack_pending {
-            let header = self.header(self.next, Flags::ACK);
+            // An acknowledgment carries the highest sequence number sent, which the peer expects even while this side goes back to retransmit, within the window the peer offers, as Linux's `tcp_acceptable_seq`.
+            let edge = self.unacknowledged + self.window.min(u32::MAX as usize >> 1) as u32;
+            let header = self.header(self.high.min(edge), Flags::ACK);
             if emit(&header, &[]) {
                 self.acknowledged();
             }
@@ -1095,7 +1111,7 @@ impl Connection {
         // Data waits for a closed window to open: probe it when the timer expires (RFC 9293, section 3.8.6.1).
         if sending
             && self.window == 0
-            && self.high == self.unacknowledged
+            && self.next == self.unacknowledged
             && !self.send_buffer.is_empty()
         {
             self.retransmit_deadline.get_or_insert(now + self.timeout);
@@ -1157,16 +1173,12 @@ impl Connection {
                 self.threshold = (flight / 2).max(2 * self.segment_size);
                 self.congestion_window = self.segment_size;
                 self.recovery = None;
-                self.recover = self.high;
+                self.recover = Some(self.high);
                 self.duplicates = 0;
                 self.next = self.unacknowledged;
                 self.short_end = None;
-                if self.window == 0 {
-                    // The window closed on data in flight: nothing more may be sent, so probe it instead, starting again from the first unacknowledged byte once it opens.
-                    self.high = self.unacknowledged;
-                    self.fin_sent = false;
-                    self.probe = true;
-                }
+                // The window closed on data in flight: nothing may be sent again until it opens, so probe it instead. What was sent is not forgotten: the peer may yet acknowledge it (RFC 9293, section 3.8.6).
+                self.probe = self.window == 0;
             }
             // The persist timer: probe the closed window, for as long as the peer answers, unless nobody waits on the connection any more.
             _ if self.orphaned && self.probes >= ORPHAN_PROBES => {

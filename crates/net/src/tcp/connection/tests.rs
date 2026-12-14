@@ -818,7 +818,8 @@ fn challenges_syns_and_ignores_segments_without_acknowledgments() {
         0,
     );
     assert!(client.receive_buffer.is_empty());
-    // An acknowledgment of what was never sent is answered, and its segment dropped.
+    // An acknowledgment of what was never sent is answered, as often as the rate limit allows, and its segment dropped.
+    let later = INVALID_ACK_INTERVAL;
     client.receive(
         &Header {
             sequence: next,
@@ -827,10 +828,10 @@ fn challenges_syns_and_ignores_segments_without_acknowledgments() {
             ..Header::default()
         },
         b"data",
-        0,
+        later,
     );
     assert!(client.receive_buffer.is_empty());
-    assert_eq!(emitted(&mut client, 0).len(), 1);
+    assert_eq!(emitted(&mut client, later).len(), 1);
     // A segment outside the window is answered with an acknowledgment.
     client.receive(
         &Header {
@@ -1350,9 +1351,11 @@ fn probes_instead_when_the_window_closes_on_data_in_flight() {
     assert_eq!(client.window, 0);
     let deadline = client.next_deadline().unwrap();
     client.poll(deadline);
+    assert_eq!(client.next, client.unacknowledged, "it goes back");
     assert_eq!(
-        client.high, client.unacknowledged,
-        "nothing counts as in flight"
+        client.high,
+        client.unacknowledged + 9,
+        "but remembers what it sent"
     );
     let probe = emitted(&mut client, deadline);
     assert_eq!(probe[0].1.len(), 0);
@@ -1393,4 +1396,77 @@ fn gives_up_probing_for_a_closed_socket() {
     }
     assert_eq!(server.error(), Some(Error::TimedOut));
     assert_eq!(last[0].0.flags, Flags::RST);
+}
+
+#[test]
+fn takes_the_late_acknowledgment_of_data_sent_into_a_shrunk_window() {
+    let (mut client, mut server) = pair();
+    client.write([&[1; 100][..]]).unwrap();
+    let data = emitted(&mut client, 0);
+    // The server shrinks its window to nothing, without the data.
+    server.ack_pending = true;
+    let mut shrink = emitted(&mut server, 0);
+    shrink[0].0.window = 0;
+    deliver(&mut client, &shrink, 0);
+    let timeout = client.next_deadline().unwrap();
+    client.poll(timeout);
+    emitted(&mut client, timeout);
+    // The data arrives after all, and the server takes it and opens its window again.
+    deliver(&mut server, &data, timeout);
+    server.ack_pending = true;
+    deliver(&mut client, &emitted(&mut server, timeout), timeout);
+    assert_eq!(client.unacknowledged, client.high);
+    assert_ne!(
+        client.next_deadline(),
+        Some(timeout + client.timeout),
+        "the probes' backoff ended"
+    );
+    client.write([&[2; 100][..]]).unwrap();
+    settle(&mut client, &mut server, timeout);
+    assert_eq!(read_all(&mut server).len(), 200);
+}
+
+#[test]
+fn starts_fast_recovery_again_once_past_the_last() {
+    let (mut client, mut server) = pair();
+    // A timeout marks where it happened; duplicate acknowledgments below that start no recovery.
+    client.write([&[1; 10][..]]).unwrap();
+    emitted(&mut client, 0);
+    let timeout = client.next_deadline().unwrap();
+    client.poll(timeout);
+    assert_eq!(client.recover, Some(client.high));
+    let duplicate = Header {
+        sequence: client.receive_next,
+        acknowledgment: client.unacknowledged,
+        flags: Flags::ACK,
+        window: (client.window >> client.send_shift) as u16,
+        ..Header::default()
+    };
+    for _ in 0..4 {
+        client.receive(&duplicate, &[], timeout);
+    }
+    assert_eq!(
+        client.recovery, None,
+        "duplicates from before the timeout start no recovery (RFC 6582)"
+    );
+    settle(&mut client, &mut server, timeout);
+    server.poll(timeout + ACK_DELAY);
+    settle(&mut client, &mut server, timeout + ACK_DELAY);
+    assert_eq!(
+        client.recover, None,
+        "forgotten once passed, so it never falls far behind"
+    );
+    read_all(&mut server);
+    // The timeout left a window of one segment; let it have grown back.
+    client.congestion_window = 10 * SEGMENT;
+    client.write([&vec![9; 8 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, timeout);
+    let mut duplicates = Vec::new();
+    for segment in &segments[1..] {
+        deliver(&mut server, core::slice::from_ref(segment), timeout);
+        duplicates.extend(emitted(&mut server, timeout));
+    }
+    // The first carries a window update, so the next three are the duplicates that count.
+    deliver(&mut client, &duplicates[..4], timeout);
+    assert!(client.recovery.is_some());
 }

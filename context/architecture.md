@@ -187,7 +187,18 @@ Each milestone ends with something that runs in QEMU and a measurement or test t
 2. **Threads and time.** SMP start-up, run queues, futexes, stacks, TSC clock and deadlines: Native's smoke example runs on all CPUs. *Done*: `KernelSelector` in `src/selector/`; `./test.sh` passes up to 8 CPUs, and soak runs pass at 16, 24 and 32.
 3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping. *Done*: `drivers/`, `interrupt.rs` and the network module (then `shard.rs`) in `crates/system`, and `crates/net` (Ethernet, ARP, IPv4, ICMP echo, with 100% coverage on the host); the `network` example answers pings in 35–40 µs at 2 ms intervals, and in 90 µs from a halted CPU, in line with a Linux 7.3.8 guest under the same QEMU configuration (38 µs and 112 µs).
 4. **UDP and IP.** Ethernet, ARP, IPv4, ICMP, UDP, the selector's packet handles: the datagram conformance suites pass. *Done*: the stack in `base-kernel-net` (UDP sockets, a neighbor table with ARP retries, routing through an optional gateway, and loopback, with 100% coverage on the host), `network.rs` in `base-kernel-system`, and the selector's sockets and packet handles; all 9 datagram conformance cases pass, including the peek and `dont_route` cases Hermit could not, and UDP echo over virtio-net returns datagrams of up to 1,472 bytes in 17 µs median. As a step towards shards, the stack and device share one lock, which any worker takes to use a socket; milestone 6 replaces it.
-5. **TCP, one shard.** Our TCP with copying buffers on a single queue: the stream conformance suites pass, and the echo and HTTP benchmarks run against Linux.
+5. **TCP, one shard.** Our TCP with copying buffers on a single queue: the stream conformance suites pass, and the echo and HTTP benchmarks run against Linux. *Done*: TCP in `base-kernel-net` (connections, a socket table, and owned output that progresses without its writer, with 100% coverage on the host), served through the selector's stream handles and socket operations, with loopback delivered within the operation that sends; all 47 conformance cases pass, 36 of them stream cases, and `test.sh` echoes TCP over virtio-net with a Linux peer (64 MiB at about 850 MB/s each way). `bench/run.py` measures both guests under the same QEMU configuration (q35, 4 vCPUs, vhost-net; medians of 3 runs of 5 s):
+
+   | Workload | Connections | Linux, requests/s (p50, p99 µs) | base-kernel, requests/s (p50, p99 µs) |
+   | --- | --- | --- | --- |
+   | echo 64 B | 1 | 35,542 (27, 43) | 51,880 (18, 34) |
+   | echo 4096 B | 1 | 26,400 (36, 57) | 30,233 (32, 47) |
+   | HTTP hello | 1 | 28,835 (31, 71) | 40,207 (23, 42) |
+   | echo 64 B | 32 | 343,422 (92, 161) | 142,347 (219, 466) |
+   | echo 4096 B | 32 | 183,594 (170, 340) | 136,332 (224, 434) |
+   | HTTP hello | 32 | 219,072 (130, 432) | 140,819 (165, 756) |
+
+   One connection runs faster than on Linux; 32 run behind it, through one lock and one queue pair, all received on one CPU, which is what milestone 6 replaces. Deferred: SYN cookies, compact TIME-WAIT records, and a deadline heap for the stack's timers, which scan every connection.
 6. **Shards.** Multiqueue, one shard per CPU, flow ownership and mailboxes: throughput scales with connections in the 32-connection benchmarks.
 7. **Zero-copy.** Receive leases, owned transmission, checksum and segmentation offload: measured against milestone 6 and Linux.
 
