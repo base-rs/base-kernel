@@ -57,7 +57,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           sudo modprobe vhost_net
           sudo chmod 0666 /dev/vhost-net
-          sudo ip tuntap add dev bktap0 mode tap user "$USER"
+          sudo ip tuntap add dev bktap0 mode tap user "$USER" multi_queue
           sudo ip addr add 10.77.0.1/24 dev bktap0
           sudo ip link set bktap0 up
           # Room for udp_send's burst in the host's receiving socket.

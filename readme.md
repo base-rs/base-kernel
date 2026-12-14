@@ -56,7 +56,7 @@ python3 -I bench/tcp_echo.py 10.77.0.2
 Create the tap device once, owned by you (needs the `tun` and `vhost_net` modules of the running kernel):
 
 ```bash
-sudo ip tuntap add dev bktap0 mode tap user "$USER"
+sudo ip tuntap add dev bktap0 mode tap user "$USER" multi_queue
 sudo ip addr add 10.77.0.1/24 dev bktap0
 sudo ip link set bktap0 up
 ```

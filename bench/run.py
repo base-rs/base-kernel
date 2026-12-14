@@ -6,9 +6,9 @@
 
 Every guest gets the same QEMU configuration (the q35 machine, KVM, vCPUs, memory, virtio-net over a tap device with vhost-net) and is measured from the host by the same clients: base-scheduler's echo benchmark client, and oha for HTTP.
 
-Create the tap device once, owned by the user running this script:
+Create the tap device once, multiqueue, owned by the user running this script:
 
-    sudo ip tuntap add dev bktap0 mode tap user "$USER"
+    sudo ip tuntap add dev bktap0 mode tap user "$USER" multi_queue
     sudo ip addr add 10.77.0.1/24 dev bktap0
     sudo ip link set bktap0 up
 
@@ -94,8 +94,8 @@ def boot(guest, mode, artifacts, options):
         "qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host",
         "-smp", str(options.vcpus), "-m", "1G",
         "-display", "none", "-serial", f"file:{log}",
-        "-netdev", f"tap,id=net0,ifname={options.tap},script=no,downscript=no,vhost=on",
-        "-device", "virtio-net-pci,netdev=net0,disable-legacy=on",
+        "-netdev", f"tap,id=net0,ifname={options.tap},script=no,downscript=no,vhost=on,queues={options.queues}",
+        "-device", f"virtio-net-pci,netdev=net0,disable-legacy=on,mq=on,vectors={2 * options.queues + 2}",
     ]
     if guest == "linux":
         command += [
@@ -159,6 +159,7 @@ def main():
     parser.add_argument("--tap", default="bktap0")
     parser.add_argument("--scheduler", type=Path, default=ROOT.parent / "base-scheduler", help="a base-scheduler checkout, which builds the echo benchmark client")
     parser.add_argument("--vcpus", type=int, default=4)
+    parser.add_argument("--queues", type=int, help="virtio-net queue pairs, which guests use as they can: by default one per vCPU, and at least two, which a multiqueue tap device requires")
     parser.add_argument("--guest-cpus", default="0-5", help="host CPUs for QEMU, including its vhost thread")
     parser.add_argument("--client-cpus", default="8-15", help="host CPUs for the load generators")
     parser.add_argument("--client-workers", type=int, default=4)
@@ -171,6 +172,7 @@ def main():
     parser.add_argument("--modes", nargs="+", default=["echo", "http"])
     options = parser.parse_args()
     options.kernel = Path("/lib/modules") / options.kernel_release / "vmlinuz"
+    options.queues = options.queues or max(2, options.vcpus)
 
     artifacts = build(options.kernel_release, options.scheduler)
     cases = [("echo", connections, size) for connections in options.connections for size in options.bytes]
@@ -207,7 +209,7 @@ def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     (OUTPUT / "results.json").write_text(json.dumps({"options": {key: str(value) for key, value in vars(options).items()}, "samples": samples}, indent=1))
 
-    print(f"\nMedians of {options.repeats} runs; {options.vcpus} vCPUs, {options.seconds:g} s each.\n")
+    print(f"\nMedians of {options.repeats} runs; {options.vcpus} vCPUs, {options.queues} queue pairs, {options.seconds:g} s each.\n")
     print("| Workload | Connections | Guest | Requests/s | p50 µs | p99 µs |")
     print("| --- | --- | --- | --- | --- | --- |")
     for mode, connections, size in cases:
