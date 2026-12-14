@@ -3,11 +3,13 @@
 
 //! The network: one IPv4 stack (`base_kernel_net::Stack`), with the virtio-net device if the image has one.
 //!
-//! Milestone 4 keeps the stack and the device behind one lock, which any thread takes to use its sockets; one owner, the selector's first worker, polls the device for received frames and timers, and is woken by its interrupt. Milestone 6 replaces the lock with a shard per CPU and messages between them (see the architecture). Readers' wakers are collected under the lock and woken after it is released.
+//! Milestone 4 keeps the stack and the device behind one lock, which any thread takes to use its sockets; one owner, the selector's first worker, polls the device for received frames and timers, and is woken by its interrupt, or by a send on another thread that gives the stack an earlier timer. Senders reclaim transmitted buffers themselves, so sending needs nothing from the owner. Milestone 6 replaces the lock with a shard per CPU and messages between them (see the architecture). Readers' wakers are collected under the lock and woken after it is released.
 
 use crate::drivers::net::virtio::{Transmitter, VirtioNet};
 use crate::interrupt::{self, Registration};
-use crate::{thread, time};
+use crate::thread::{Thread, scheduler};
+use crate::{arch, thread, time};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base_kernel_net::{FrameSink, Interface, Stack};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +26,23 @@ pub struct Network {
     stack: Stack,
     device: Option<VirtioNet>,
     registration: Option<Registration>,
+    /// The thread that polls the device, to wake when the stack's timers need it sooner.
+    owner: Option<Arc<Thread>>,
+    /// Senders waiting for room in the device's transmit queue.
+    transmit_waiters: Vec<Waker>,
+}
+
+fn network(stack: Stack, device: Option<VirtioNet>) -> Mutex<Network> {
+    let mut stack = stack;
+    // Unpredictable ephemeral ports, from the processor's random number generator.
+    stack.seed_ephemeral_ports(arch::rdrand().unwrap_or(0));
+    Mutex::new(Network {
+        stack,
+        device,
+        registration: None,
+        owner: None,
+        transmit_waiters: Vec::new(),
+    })
 }
 
 /// Transmits through the device's queue, or drops frames without a device.
@@ -43,23 +62,13 @@ static NETWORK: Once<Mutex<Network>> = Once::new();
 pub(crate) fn init(device: Option<(VirtioNet, Interface)>) {
     NETWORK.call_once(|| {
         let (device, interface) = device.unzip();
-        Mutex::new(Network {
-            stack: Stack::new(interface),
-            device,
-            registration: None,
-        })
+        network(Stack::new(interface), device)
     });
 }
 
 /// Lock the network. Hold it briefly: every socket operation and the device's owner share it.
 pub fn lock() -> MutexGuard<'static, Network> {
-    NETWORK.call_once(|| {
-        Mutex::new(Network {
-            stack: Stack::new(None),
-            device: None,
-            registration: None,
-        })
-    });
+    NETWORK.call_once(|| network(Stack::new(None), None));
     NETWORK.get().expect("initialized above").lock()
 }
 
@@ -74,11 +83,16 @@ impl Network {
         &mut self.stack
     }
 
+    /// The stack, to inspect.
+    pub fn stack_ref(&self) -> &Stack {
+        &self.stack
+    }
+
     pub fn has_device(&self) -> bool {
         self.device.is_some()
     }
 
-    /// Send a UDP datagram (see `Stack::send_udp`), notifying the device of any frame.
+    /// Send a UDP datagram (see `Stack::send_udp`), reclaiming transmitted buffers first and notifying the device of any frame. If the send gives the stack an earlier timer, such as an ARP retry, the owner is woken to keep it. Fails with `QueueFull` when the transmit queue has no room; the sender may then `wait_for_transmit`.
     pub fn send_udp(
         &mut self,
         id: base_kernel_net::SocketId,
@@ -88,6 +102,15 @@ impl Network {
         wakers: &mut Vec<Waker>,
     ) -> Result<usize, base_kernel_net::Error> {
         let now = time::monotonic_nanoseconds();
+        let before = self.stack.next_deadline();
+        if let Some(device) = &mut self.device
+            && device.reclaim() > 0
+            && !self.transmit_waiters.is_empty()
+        {
+            // The room this sender found is there for those waiting too.
+            device.disable_transmit_interrupts();
+            wakers.append(&mut self.transmit_waiters);
+        }
         let mut transmitter = self.device.as_mut().map(VirtioNet::transmitter);
         let result = self.stack.send_udp(
             id,
@@ -101,11 +124,37 @@ impl Network {
         if let Some(device) = &mut self.device {
             device.flush();
         }
+        let after = self.stack.next_deadline();
+        if let (Some(after), Some(owner)) = (after, &self.owner)
+            && before.is_none_or(|before| after < before)
+        {
+            scheduler::unpark(owner);
+        }
         result
+    }
+
+    /// Register a sender to wake when the transmit queue has room, after `send_udp` failed with `QueueFull`. Returns `true` if transmitted frames have completed already, so that the sender should retry at once instead of waiting.
+    pub fn wait_for_transmit(&mut self, waker: &Waker) -> bool {
+        // Without an owner, nothing takes the transmit interrupt: the sender retries, reclaiming as it does.
+        let (Some(device), Some(_)) = (&mut self.device, &self.owner) else {
+            return true;
+        };
+        if !device.enable_transmit_interrupts() {
+            return true;
+        }
+        if !self
+            .transmit_waiters
+            .iter()
+            .any(|waiter| waiter.will_wake(waker))
+        {
+            self.transmit_waiters.push(waker.clone());
+        }
+        false
     }
 
     /// Become the device's owner: its interrupts wake the running thread, on the running thread's CPU.
     pub fn enter(&mut self) -> Result<(), &'static str> {
+        self.owner = Some(thread::current());
         let Some(device) = &self.device else {
             return Ok(());
         };
@@ -122,11 +171,15 @@ impl Network {
             return false;
         };
         let stack = &mut self.stack;
-        device.reclaim();
-        let received = device.receive(BATCH, |frame, transmitter| {
-            stack.receive(frame, &mut Sink(Some(transmitter)), wakers);
-        });
+        // Room in the transmit queue wakes the senders waiting for it.
+        if device.reclaim() > 0 && !self.transmit_waiters.is_empty() {
+            device.disable_transmit_interrupts();
+            wakers.append(&mut self.transmit_waiters);
+        }
         let now = time::monotonic_nanoseconds();
+        let received = device.receive(BATCH, |frame, transmitter| {
+            stack.receive(frame, now, &mut Sink(Some(transmitter)), wakers);
+        });
         if stack
             .next_deadline()
             .is_some_and(|deadline| deadline <= now)

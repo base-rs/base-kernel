@@ -123,11 +123,14 @@ impl Selector for KernelSelector {
         for driver in &self.drivers {
             driver.wake_by_ref();
         }
+        // Pending reads look again and find the selector closed. Readers of other selectors' sockets look again too, find nothing new, and wait again.
+        let mut wakers = network::lock().stack().take_all_waiters();
+        network::wake(&mut wakers);
     }
 
     fn shutdown(&self) -> impl Future<Output = ()> + Send {
         self.close();
-        // No operations exist yet, so nothing remains to retire.
+        // Operations retain no storage beyond their own futures, and sends complete at once, so closing retires everything.
         std::future::ready(())
     }
 }
@@ -151,14 +154,16 @@ impl SelectorDriver for KernelDriver {
     fn enter(self) -> KernelWorker {
         // Each driver is entered once, by its worker.
         let _ = self.shared.thread.set(thread::current());
-        // Without interrupts the device would be polled only when the worker happened to turn.
-        let owner = self.owner
-            && network::lock()
-                .enter()
-                .inspect_err(|message| {
-                    eprintln!("base-kernel: the network device cannot run: {message}")
-                })
-                .is_ok();
+        // Without interrupts the device would be polled only when the worker happened to turn. The message is printed once the network's lock is released.
+        let entered = if self.owner {
+            network::lock().enter()
+        } else {
+            Ok(())
+        };
+        if let Err(message) = entered {
+            eprintln!("base-kernel: the network device cannot run: {message}");
+        }
+        let owner = self.owner && entered.is_ok();
         KernelWorker {
             shared: self.shared,
             owner,

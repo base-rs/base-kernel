@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, and, given the tap device, ping the network example: test.sh [--release]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -53,9 +53,40 @@ network_check() {
 	rm -f "$log"
 }
 
+# send_check CPUS: boot the `udp_send` example on the tap device, sending a burst larger than the transmit queue from a thread that never polls the device, and a datagram to an absent host: every datagram must arrive, and the stack must give up on the absent host.
+send_check() {
+	local cpus="$1" log received count=2000
+	log=$(mktemp)
+	received=$(mktemp)
+	python3 -I bench/udp_receive.py "${HOST_ADDRESS}" 9100 >"$received" 2>&1 &
+	local listener=$!
+	for _ in $(seq 1 100); do
+		grep -q "listening" "$received" && break
+		sleep 0.1
+	done
+	BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_TAP="$TAP" BASE_KERNEL_PARAMETERS="ip=$ADDRESS/24" \
+		timeout 120 cargo boot -q ${PROFILE:-} --example udp_send -- "${HOST_ADDRESS}:9100" "$count" "$ABSENT_ADDRESS" >"$log" 2>&1
+	local status=$?
+	wait "$listener"
+	local problems=()
+	[ "$status" -eq 0 ] || problems+=("status $status")
+	grep -q "^$count distinct datagrams received" "$received" || problems+=("datagrams lost: $(tail -1 "$received")")
+	if [ ${#problems[@]} -eq 0 ]; then
+		echo "ok   udp_send on $cpus CPUs: $(grep -o '[0-9]* datagrams sent.*' "$log")"
+	else
+		echo "FAIL udp_send on $cpus CPUs: ${problems[*]}"
+		tail -20 "$log" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	rm -f "$log" "$received"
+}
+
 PROFILE="${1:-}"
 TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
 ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
+HOST_ADDRESS="${BASE_KERNEL_TEST_HOST_ADDRESS:-10.77.0.1}"
+# An address on the tap's network with no host.
+ABSENT_ADDRESS="${BASE_KERNEL_TEST_ABSENT_ADDRESS:-10.77.0.99}"
 
 # The protocols, on the host.
 if cargo test -q -p base-kernel-net >/dev/null 2>&1; then
@@ -87,6 +118,7 @@ done
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"
+		send_check "$cpus"
 	done
 else
 	echo "skip network: no tap device $TAP (see the readme)"

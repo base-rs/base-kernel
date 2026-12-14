@@ -2,6 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 //! The neighbor table: the link addresses of next hops, learned through ARP, and the packets waiting for one.
+//!
+//! The table is bounded: learned entries expire after `LIFETIME` unless refreshed, and at `CAPACITY` entries the oldest gives way to a new one, so a busy or hostile link cannot grow it without limit.
 
 use crate::ethernet::MacAddress;
 use crate::ipv4::Address;
@@ -14,15 +16,29 @@ pub const PENDING_LIMIT: usize = 8;
 pub const RETRY_INTERVAL: u64 = 1_000_000_000;
 /// How many requests to send before giving up on a neighbor and dropping its packets.
 pub const ATTEMPTS: u32 = 3;
+/// How long a learned link address is trusted without being refreshed, in nanoseconds.
+pub const LIFETIME: u64 = 300_000_000_000;
+/// The most neighbors the table holds.
+pub const CAPACITY: usize = 512;
 
 #[derive(Debug, Default)]
 struct Entry {
     mac: Option<MacAddress>,
     /// IPv4 packets waiting for `mac`.
     pending: VecDeque<Vec<u8>>,
-    /// When the last request was sent, and how many have been.
-    requested: u64,
+    /// When `mac` was learned or the last request was sent, and how many requests have been.
+    updated: u64,
     attempts: u32,
+}
+
+impl Entry {
+    /// When the entry next needs attention: a retry, or expiry.
+    fn deadline(&self) -> u64 {
+        match self.mac {
+            Some(_) => self.updated.saturating_add(LIFETIME),
+            None => self.updated.saturating_add(RETRY_INTERVAL),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -35,8 +51,17 @@ pub struct Neighbors {
 pub enum Resolution {
     /// Send to this link address.
     Known(MacAddress),
-    /// The packet is held; send an ARP request now if `request`.
-    Pending { request: bool },
+    /// The packet is held; send an ARP request now if `request`. `dropped` packets were discarded to make room.
+    Pending { request: bool, dropped: usize },
+}
+
+/// What `expire` found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Expiry {
+    /// Neighbors to ask again.
+    pub retry: Vec<Address>,
+    /// Packets dropped with neighbors that never answered.
+    pub dropped: usize,
 }
 
 impl Neighbors {
@@ -44,58 +69,86 @@ impl Neighbors {
         self.entries.get(&address).and_then(|entry| entry.mac)
     }
 
-    /// Record that `address` is at `mac`, returning the packets that were waiting for it.
-    pub fn learn(&mut self, address: Address, mac: MacAddress) -> Vec<Vec<u8>> {
+    /// Whether the table has an entry for `address`, resolved or not.
+    pub fn contains(&self, address: Address) -> bool {
+        self.entries.contains_key(&address)
+    }
+
+    /// Make room for a new entry, evicting the entry updated longest ago. Returns the packets it held.
+    fn make_room(&mut self) -> usize {
+        if self.entries.len() < CAPACITY {
+            return 0;
+        }
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.updated)
+            .map(|(address, _)| *address);
+        oldest
+            .and_then(|address| self.entries.remove(&address))
+            .map_or(0, |entry| entry.pending.len())
+    }
+
+    /// Record that `address` is at `mac`, at `now`, returning the packets that were waiting for it, and the packets dropped to make room.
+    pub fn learn(&mut self, address: Address, mac: MacAddress, now: u64) -> (Vec<Vec<u8>>, usize) {
+        let dropped = if self.entries.contains_key(&address) {
+            0
+        } else {
+            self.make_room()
+        };
         let entry = self.entries.entry(address).or_default();
         entry.mac = Some(mac);
+        entry.updated = now;
         entry.attempts = 0;
-        entry.pending.drain(..).collect()
+        (entry.pending.drain(..).collect(), dropped)
     }
 
     /// Resolve `address` for `packet`: its link address if known, or else hold the packet until it is.
     pub fn resolve(&mut self, address: Address, packet: Vec<u8>, now: u64) -> Resolution {
-        let entry = self.entries.entry(address).or_default();
-        if let Some(mac) = entry.mac {
+        if let Some(mac) = self.lookup(address) {
             return Resolution::Known(mac);
         }
+        let mut dropped = if self.entries.contains_key(&address) {
+            0
+        } else {
+            self.make_room()
+        };
+        let entry = self.entries.entry(address).or_default();
         if entry.pending.len() == PENDING_LIMIT {
             entry.pending.pop_front();
+            dropped += 1;
         }
         entry.pending.push_back(packet);
         let request = entry.attempts == 0;
         if request {
-            entry.requested = now;
+            entry.updated = now;
             entry.attempts = 1;
         }
-        Resolution::Pending { request }
+        Resolution::Pending { request, dropped }
     }
 
-    /// The neighbors to ask again at `now`. Neighbors asked `ATTEMPTS` times without a reply are forgotten with their packets.
-    pub fn expire(&mut self, now: u64) -> Vec<Address> {
-        let mut retry = Vec::new();
+    /// The work due at `now`: neighbors to ask again, and those forgotten, either asked `ATTEMPTS` times without a reply, with their packets, or learned more than `LIFETIME` ago.
+    pub fn expire(&mut self, now: u64) -> Expiry {
+        let mut expiry = Expiry::default();
         self.entries.retain(|&address, entry| {
-            if entry.mac.is_some() || entry.attempts == 0 || now < entry.requested + RETRY_INTERVAL
-            {
+            if now < entry.deadline() {
                 return true;
             }
-            if entry.attempts == ATTEMPTS {
+            if entry.mac.is_some() || entry.attempts == ATTEMPTS {
+                expiry.dropped += entry.pending.len();
                 return false;
             }
             entry.attempts += 1;
-            entry.requested = now;
-            retry.push(address);
+            entry.updated = now;
+            expiry.retry.push(address);
             true
         });
-        retry
+        expiry
     }
 
     /// When `expire` next has work.
     pub fn next_deadline(&self) -> Option<u64> {
-        self.entries
-            .values()
-            .filter(|entry| entry.mac.is_none() && entry.attempts > 0)
-            .map(|entry| entry.requested + RETRY_INTERVAL)
-            .min()
+        self.entries.values().map(Entry::deadline).min()
     }
 }
 
@@ -112,27 +165,41 @@ mod tests {
         let mut neighbors = Neighbors::default();
         assert_eq!(
             neighbors.resolve(PEER, vec![1], 0),
-            Resolution::Pending { request: true }
+            Resolution::Pending {
+                request: true,
+                dropped: 0
+            }
         );
         assert_eq!(
             neighbors.resolve(PEER, vec![2], 10),
-            Resolution::Pending { request: false },
+            Resolution::Pending {
+                request: false,
+                dropped: 0
+            },
             "one request at a time"
         );
         assert_eq!(neighbors.lookup(PEER), None);
-        assert_eq!(neighbors.learn(PEER, MAC), vec![vec![1], vec![2]]);
+        assert!(neighbors.contains(PEER));
+        assert_eq!(neighbors.learn(PEER, MAC, 20), (vec![vec![1], vec![2]], 0));
         assert_eq!(neighbors.lookup(PEER), Some(MAC));
-        assert_eq!(neighbors.resolve(PEER, vec![3], 20), Resolution::Known(MAC));
-        assert_eq!(neighbors.next_deadline(), None);
+        assert_eq!(neighbors.resolve(PEER, vec![3], 30), Resolution::Known(MAC));
+        assert_eq!(neighbors.next_deadline(), Some(20 + LIFETIME));
     }
 
     #[test]
     fn drops_the_oldest_beyond_the_limit() {
         let mut neighbors = Neighbors::default();
-        for packet in 0..=PENDING_LIMIT as u8 {
+        for packet in 0..PENDING_LIMIT as u8 {
             neighbors.resolve(PEER, vec![packet], 0);
         }
-        let flushed = neighbors.learn(PEER, MAC);
+        assert_eq!(
+            neighbors.resolve(PEER, vec![99], 0),
+            Resolution::Pending {
+                request: false,
+                dropped: 1
+            }
+        );
+        let (flushed, _) = neighbors.learn(PEER, MAC, 0);
         assert_eq!(flushed.len(), PENDING_LIMIT);
         assert_eq!(flushed[0], vec![1]);
     }
@@ -141,30 +208,72 @@ mod tests {
     fn asks_again_then_gives_up() {
         let mut neighbors = Neighbors::default();
         neighbors.resolve(PEER, vec![1], 0);
+        neighbors.resolve(PEER, vec![2], 0);
         assert_eq!(neighbors.next_deadline(), Some(RETRY_INTERVAL));
-        assert!(neighbors.expire(RETRY_INTERVAL - 1).is_empty(), "not yet");
+        assert_eq!(
+            neighbors.expire(RETRY_INTERVAL - 1),
+            Expiry::default(),
+            "not yet"
+        );
         for attempt in 2..=ATTEMPTS {
             let now = u64::from(attempt - 1) * RETRY_INTERVAL;
-            assert_eq!(neighbors.expire(now), vec![PEER], "attempt {attempt}");
+            assert_eq!(neighbors.expire(now).retry, vec![PEER], "attempt {attempt}");
         }
-        assert!(
-            neighbors
-                .expire(u64::from(ATTEMPTS) * RETRY_INTERVAL)
-                .is_empty()
+        assert_eq!(
+            neighbors.expire(u64::from(ATTEMPTS) * RETRY_INTERVAL),
+            Expiry {
+                retry: vec![],
+                dropped: 2
+            }
         );
         assert_eq!(neighbors.next_deadline(), None, "forgotten");
         assert_eq!(
-            neighbors.resolve(PEER, vec![2], 0),
-            Resolution::Pending { request: true },
+            neighbors.resolve(PEER, vec![3], 0),
+            Resolution::Pending {
+                request: true,
+                dropped: 0
+            },
             "asked afresh"
         );
     }
 
     #[test]
-    fn learned_neighbors_never_expire() {
+    fn learned_neighbors_expire_unless_refreshed() {
         let mut neighbors = Neighbors::default();
-        neighbors.learn(PEER, MAC);
-        assert!(neighbors.expire(u64::MAX / 2).is_empty());
-        assert_eq!(neighbors.lookup(PEER), Some(MAC));
+        neighbors.learn(PEER, MAC, 0);
+        assert_eq!(neighbors.expire(LIFETIME - 1), Expiry::default());
+        neighbors.learn(PEER, MAC, LIFETIME - 1);
+        assert_eq!(neighbors.expire(LIFETIME), Expiry::default(), "refreshed");
+        assert_eq!(
+            neighbors.expire(2 * LIFETIME - 1),
+            Expiry::default(),
+            "forgotten without retries or drops"
+        );
+        assert_eq!(neighbors.lookup(PEER), None);
+    }
+
+    #[test]
+    fn evicts_the_oldest_entry_at_capacity() {
+        let mut neighbors = Neighbors::default();
+        for index in 0..CAPACITY as u32 {
+            let address = Address((0x0A00_0000 + index).to_be_bytes());
+            neighbors.resolve(address, vec![0], u64::from(index) + 1);
+        }
+        let oldest = Address(0x0A00_0000u32.to_be_bytes());
+        assert!(neighbors.contains(oldest));
+        assert_eq!(
+            neighbors.learn(PEER, MAC, 1_000),
+            (vec![], 1),
+            "the oldest entry's packet is dropped"
+        );
+        assert!(!neighbors.contains(oldest));
+        assert_eq!(
+            neighbors.resolve(Address([192, 0, 2, 1]), vec![0], 1_000),
+            Resolution::Pending {
+                request: true,
+                dropped: 1
+            }
+        );
+        assert_eq!(neighbors.entries.len(), CAPACITY);
     }
 }

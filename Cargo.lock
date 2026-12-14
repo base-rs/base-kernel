@@ -209,6 +209,7 @@ dependencies = [
  "base-scheduler-conformance",
  "base-scheduler-iouring",
  "base-scheduler-native",
+ "futures-lite",
  "libc",
 ]
 

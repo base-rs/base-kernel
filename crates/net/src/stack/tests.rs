@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::ipv4::Cidr;
-use crate::neighbors::{ATTEMPTS, RETRY_INTERVAL};
+use crate::neighbors::{ATTEMPTS, LIFETIME, RETRY_INTERVAL};
 use crate::udp_sockets::EPHEMERAL_PORTS;
 use alloc::sync::Arc;
 use alloc::task::Wake;
@@ -180,6 +180,7 @@ fn answers_arp_for_its_address_and_learns_the_requester() {
             OUR_ADDRESS,
             MacAddress::BROADCAST,
         ),
+        0,
         &mut frames,
         &mut wakers,
     );
@@ -211,6 +212,7 @@ fn ignores_what_is_not_for_it() {
     let other = Address([10, 77, 0, 3]);
     stack.receive(
         &arp_frame(true, (PEER, PEER_ADDRESS), other, MacAddress::BROADCAST),
+        0,
         &mut frames,
         &mut wakers,
     );
@@ -226,35 +228,47 @@ fn ignores_what_is_not_for_it() {
             OUR_ADDRESS,
             MacAddress([2, 0, 0, 0, 0, 9]),
         ),
+        0,
         &mut frames,
         &mut wakers,
     );
     stack.receive(
         &arp_frame(true, (PEER, PEER_ADDRESS), OUR_ADDRESS, OURS)[..30],
+        0,
         &mut frames,
         &mut wakers,
     );
-    stack.receive(&[0; 10], &mut frames, &mut wakers);
+    stack.receive(&[0; 10], 0, &mut frames, &mut wakers);
     let mut ipv6 = echo_request(OUR_ADDRESS);
     ipv6[12..14].copy_from_slice(&[0x86, 0xDD]);
-    stack.receive(&ipv6, &mut frames, &mut wakers);
-    stack.receive(&echo_request(other), &mut frames, &mut wakers);
-    stack.receive(&echo_request(OUR_ADDRESS)[..20], &mut frames, &mut wakers);
-    stack.receive(&echo_request(Address::BROADCAST), &mut frames, &mut wakers);
+    stack.receive(&ipv6, 0, &mut frames, &mut wakers);
+    stack.receive(&echo_request(other), 0, &mut frames, &mut wakers);
+    stack.receive(
+        &echo_request(OUR_ADDRESS)[..20],
+        0,
+        &mut frames,
+        &mut wakers,
+    );
+    stack.receive(
+        &echo_request(Address::BROADCAST),
+        0,
+        &mut frames,
+        &mut wakers,
+    );
     let mut tcp = echo_request(OUR_ADDRESS);
     tcp[14 + 9] = ipv4::PROTOCOL_TCP;
     tcp[14 + 10..14 + 12].copy_from_slice(&[0, 0]);
     let sum = crate::checksum::checksum(&tcp[14..34]);
     tcp[14 + 10..14 + 12].copy_from_slice(&sum.to_be_bytes());
-    stack.receive(&tcp, &mut frames, &mut wakers);
+    stack.receive(&tcp, 0, &mut frames, &mut wakers);
     let mut corrupt_udp = udp_frame(socket_address(OUR_ADDRESS, 7), b"x");
     *corrupt_udp.last_mut().unwrap() ^= 1;
-    stack.receive(&corrupt_udp, &mut frames, &mut wakers);
+    stack.receive(&corrupt_udp, 0, &mut frames, &mut wakers);
     assert!(frames.sent.is_empty());
     assert!(wakers.is_empty());
     // Without an interface, nothing arrives.
     let mut loopback_only = Stack::new(None);
-    loopback_only.receive(&echo_request(OUR_ADDRESS), &mut frames, &mut wakers);
+    loopback_only.receive(&echo_request(OUR_ADDRESS), 0, &mut frames, &mut wakers);
     loopback_only.poll(RETRY_INTERVAL, &mut frames);
     assert!(frames.sent.is_empty());
 }
@@ -263,7 +277,7 @@ fn ignores_what_is_not_for_it() {
 fn answers_ping() {
     let mut stack = routed_stack();
     let mut frames = Frames::default();
-    stack.receive(&echo_request(OUR_ADDRESS), &mut frames, &mut Vec::new());
+    stack.receive(&echo_request(OUR_ADDRESS), 0, &mut frames, &mut Vec::new());
     let (destination, header) = sent_ipv4(&frames.sent[0]);
     assert_eq!(destination, PEER);
     assert_eq!(
@@ -276,7 +290,7 @@ fn answers_ping() {
     // A corrupt request is not answered.
     let mut corrupt = echo_request(OUR_ADDRESS);
     corrupt[40] ^= 1;
-    stack.receive(&corrupt, &mut frames, &mut Vec::new());
+    stack.receive(&corrupt, 0, &mut frames, &mut Vec::new());
     assert_eq!(frames.sent.len(), 1);
 }
 
@@ -522,6 +536,7 @@ fn resolves_neighbors_before_sending() {
     // The reply releases the held packets, addressed to the peer.
     stack.receive(
         &arp_frame(false, (PEER, PEER_ADDRESS), OUR_ADDRESS, OURS),
+        0,
         &mut frames,
         &mut Vec::new(),
     );
@@ -552,7 +567,11 @@ fn resolves_neighbors_before_sending() {
         )
         .unwrap();
     assert_eq!(sent_ipv4(&frames.sent[3]).0, PEER);
-    assert_eq!(stack.next_deadline(), None);
+    assert_eq!(
+        stack.next_deadline(),
+        Some(LIFETIME),
+        "the learned neighbor expires unless refreshed"
+    );
 }
 
 #[test]
@@ -575,6 +594,7 @@ fn routes_through_the_gateway_and_broadcasts_directly() {
     // A reply from a neighbor being resolved is learned even though it is not addressed to this host's request.
     stack.receive(
         &arp_frame(false, (ROUTER, GATEWAY), OUR_ADDRESS, OURS),
+        0,
         &mut frames,
         &mut Vec::new(),
     );
@@ -612,11 +632,12 @@ fn refreshes_known_neighbors_and_ignores_unknown_ones() {
             PEER_ADDRESS,
             MacAddress::BROADCAST,
         ),
+        0,
         &mut frames,
         &mut Vec::new(),
     );
     assert_eq!(stack.neighbors.lookup(PEER_ADDRESS), None);
-    stack.neighbors.learn(PEER_ADDRESS, PEER);
+    stack.neighbors.learn(PEER_ADDRESS, PEER, 0);
     let moved = MacAddress([2, 0, 0, 0, 0, 2]);
     stack.receive(
         &arp_frame(
@@ -625,6 +646,7 @@ fn refreshes_known_neighbors_and_ignores_unknown_ones() {
             PEER_ADDRESS,
             MacAddress::BROADCAST,
         ),
+        0,
         &mut frames,
         &mut Vec::new(),
     );
@@ -676,11 +698,13 @@ fn receives_datagrams_from_the_device() {
     let mut wakers = Vec::new();
     stack.receive(
         &udp_frame(socket_address(OUR_ADDRESS, 7), b"to us"),
+        0,
         &mut frames,
         &mut wakers,
     );
     stack.receive(
         &udp_frame(socket_address(Address([10, 77, 0, 255]), 7), b"to all"),
+        0,
         &mut frames,
         &mut wakers,
     );
@@ -694,6 +718,7 @@ fn receives_datagrams_from_the_device() {
     }
     stack.receive(
         &udp_frame(socket_address(OUR_ADDRESS, 8), b"nobody"),
+        0,
         &mut frames,
         &mut wakers,
     );
@@ -702,13 +727,13 @@ fn receives_datagrams_from_the_device() {
 }
 
 #[test]
-fn counts_frames_dropped_for_want_of_a_buffer() {
+fn reports_a_full_transmit_queue_without_dropping() {
     let mut stack = routed_stack();
     let mut frames = Frames {
         full: true,
         ..Frames::default()
     };
-    stack.neighbors.learn(PEER_ADDRESS, PEER);
+    stack.neighbors.learn(PEER_ADDRESS, PEER, 0);
     let sender = stack.open_udp();
     assert_eq!(
         stack.send_udp(
@@ -720,9 +745,9 @@ fn counts_frames_dropped_for_want_of_a_buffer() {
             &mut frames,
             &mut Vec::new()
         ),
-        Ok(1)
+        Err(Error::QueueFull)
     );
-    assert_eq!(stack.dropped, 1);
+    assert_eq!(stack.dropped, 0);
 }
 
 #[test]
@@ -752,4 +777,265 @@ fn reports_exhausted_ports_when_binding_a_sender() {
         &mut Vec::new(),
     );
     assert_eq!(result, Err(Error::PortsExhausted));
+}
+
+#[test]
+fn learns_only_from_requests_for_it_or_about_known_neighbors() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let sender = stack.open_udp();
+    stack
+        .send_udp(
+            sender,
+            socket_address(PEER_ADDRESS, 7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    // While resolving the peer, a request between two other hosts teaches nothing.
+    let stranger = Address([10, 77, 0, 9]);
+    stack.receive(
+        &arp_frame(
+            true,
+            (ROUTER, stranger),
+            Address([10, 77, 0, 8]),
+            MacAddress::BROADCAST,
+        ),
+        0,
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert!(!stack.neighbors.contains(stranger));
+    // Requests for this host from impossible senders teach nothing either.
+    for impossible in [
+        Address([0, 0, 0, 0]),
+        OUR_ADDRESS,
+        Address([10, 77, 0, 255]),
+        Address([192, 0, 2, 1]),
+        Address([127, 0, 0, 1]),
+    ] {
+        stack.receive(
+            &arp_frame(
+                true,
+                (ROUTER, impossible),
+                OUR_ADDRESS,
+                MacAddress::BROADCAST,
+            ),
+            0,
+            &mut frames,
+            &mut Vec::new(),
+        );
+        assert!(!stack.neighbors.contains(impossible), "{impossible}");
+    }
+    // The gateway may be off the network, as with /32 addresses.
+    let mut host = Stack::new(Some(Interface {
+        address: Cidr {
+            address: OUR_ADDRESS,
+            prefix: 32,
+        },
+        ..interface(Some(GATEWAY))
+    }));
+    host.receive(
+        &arp_frame(true, (ROUTER, GATEWAY), OUR_ADDRESS, MacAddress::BROADCAST),
+        0,
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert_eq!(host.neighbors.lookup(GATEWAY), Some(ROUTER));
+}
+
+#[test]
+fn forgets_neighbors_not_heard_from() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    stack.receive(
+        &arp_frame(
+            true,
+            (PEER, PEER_ADDRESS),
+            OUR_ADDRESS,
+            MacAddress::BROADCAST,
+        ),
+        0,
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert_eq!(stack.next_deadline(), Some(LIFETIME));
+    stack.poll(LIFETIME, &mut frames);
+    assert!(!stack.neighbors().contains(PEER_ADDRESS));
+}
+
+#[test]
+fn drops_packets_from_impossible_sources() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let (receiver, _) = bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7));
+    for source in [
+        Address([127, 0, 0, 1]),
+        OUR_ADDRESS,
+        Address::BROADCAST,
+        Address([10, 77, 0, 255]),
+        Address([224, 0, 0, 1]),
+        Address([0, 0, 0, 0]),
+    ] {
+        let mut frame = vec![0; ethernet::HEADER_LENGTH + PAYLOAD_OFFSET + 1];
+        ethernet::Header {
+            destination: OURS,
+            source: PEER,
+            kind: ethernet::TYPE_IPV4,
+        }
+        .write(&mut frame);
+        write_udp_packet(
+            &mut frame[ethernet::HEADER_LENGTH..],
+            socket_address(source, 9),
+            socket_address(OUR_ADDRESS, 7),
+            &[b"x"],
+        );
+        stack.receive(&frame, 0, &mut frames, &mut Vec::new());
+    }
+    assert_eq!(stack.take_received(receiver), Ok(None));
+    assert_eq!(stack.dropped, 6);
+    assert!(frames.sent.is_empty());
+}
+
+#[test]
+fn has_no_broadcast_address_on_point_to_point_networks() {
+    let mut frames = Frames::default();
+    // A /32 address is not its own broadcast address: pings to it are answered.
+    let mut host = Stack::new(Some(Interface {
+        address: Cidr {
+            address: OUR_ADDRESS,
+            prefix: 32,
+        },
+        ..interface(Some(GATEWAY))
+    }));
+    host.receive(&echo_request(OUR_ADDRESS), 0, &mut frames, &mut Vec::new());
+    assert_eq!(frames.sent.len(), 1);
+    // On a /31 network the other address is the peer, resolved with ARP, not broadcast.
+    let mut link = Stack::new(Some(Interface {
+        address: Cidr {
+            address: OUR_ADDRESS,
+            prefix: 31,
+        },
+        ..interface(None)
+    }));
+    let sender = link.open_udp();
+    link.send_udp(
+        sender,
+        socket_address(Address([10, 77, 0, 3]), 7),
+        &[b"x"],
+        false,
+        0,
+        &mut frames,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        sent_arp(&frames.sent[1]).target_address,
+        Address([10, 77, 0, 3])
+    );
+}
+
+#[test]
+fn treats_the_unspecified_destination_as_this_host_and_rejects_port_zero() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (receiver, receiver_address) = bound(&mut stack, loopback(0));
+    let sender = stack.open_udp();
+    let unspecified = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, receiver_address.port());
+    assert_eq!(
+        stack.send_udp(
+            sender,
+            unspecified,
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Ok(1)
+    );
+    assert_eq!(
+        stack.take_received(receiver).unwrap().unwrap().payload,
+        b"x"
+    );
+    assert_eq!(
+        stack.send_udp(
+            sender,
+            loopback(0),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::InvalidDestination)
+    );
+}
+
+#[test]
+fn counts_every_dropped_packet() {
+    let mut stack = routed_stack();
+    let mut frames = Frames::default();
+    let sender = stack.open_udp();
+    for _ in 0..=crate::neighbors::PENDING_LIMIT {
+        stack
+            .send_udp(
+                sender,
+                socket_address(PEER_ADDRESS, 7),
+                &[b"x"],
+                false,
+                0,
+                &mut frames,
+                &mut Vec::new(),
+            )
+            .unwrap();
+    }
+    assert_eq!(stack.dropped, 1, "beyond the pending limit");
+    // The reply arrives with no transmit buffer for the held packets.
+    let mut full = Frames {
+        full: true,
+        ..Frames::default()
+    };
+    stack.receive(
+        &arp_frame(false, (PEER, PEER_ADDRESS), OUR_ADDRESS, OURS),
+        0,
+        &mut full,
+        &mut Vec::new(),
+    );
+    assert_eq!(stack.dropped, 1 + crate::neighbors::PENDING_LIMIT as u64);
+    // Packets for a neighbor that never answers are dropped when it is given up.
+    let absent = socket_address(Address([10, 77, 0, 99]), 7);
+    stack
+        .send_udp(
+            sender,
+            absent,
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    for attempt in 1..=ATTEMPTS {
+        stack.poll(u64::from(attempt) * RETRY_INTERVAL, &mut frames);
+    }
+    assert_eq!(stack.dropped, 2 + crate::neighbors::PENDING_LIMIT as u64);
+}
+
+#[test]
+fn manages_waiting_readers() {
+    let mut stack = Stack::new(None);
+    stack.seed_ephemeral_ports(7);
+    let (first, local) = bound(&mut stack, loopback(0));
+    assert_eq!(local.port(), EPHEMERAL_PORTS.start() + 7);
+    let (_, waker) = waker();
+    stack.poll_receive(first, &waker).unwrap();
+    assert_eq!(stack.waiters(first), Ok(1));
+    stack.forget_waiter(first, &waker);
+    assert_eq!(stack.waiters(first), Ok(0));
+    stack.poll_receive(first, &waker).unwrap();
+    assert_eq!(stack.take_all_waiters().len(), 1);
 }

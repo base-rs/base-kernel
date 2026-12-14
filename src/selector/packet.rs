@@ -45,6 +45,20 @@ fn result(datagram: &Datagram, bytes: usize, capacity: usize) -> SocketRecvResul
     }
 }
 
+/// The waker a pending receive registered with its socket, forgotten if the receive is dropped before it completes, so that abandoned and cancelled reads leave nothing behind.
+struct WaitingReceive {
+    id: SocketId,
+    waker: Option<std::task::Waker>,
+}
+
+impl Drop for WaitingReceive {
+    fn drop(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            network::lock().stack().forget_waiter(self.id, &waker);
+        }
+    }
+}
+
 /// A packet reader bound to the kernel selector.
 pub struct KernelPacketReader<'scheduler> {
     selector: &'scheduler KernelSelector,
@@ -64,11 +78,16 @@ impl KernelPacketReader<'_> {
         if self.closed {
             return Err(closed_error().into());
         }
-        self.selector.check_open()?;
+        let selector = self.selector;
         let id = self.id;
         let watched = !cancellation.is_never();
         let mut cancelled = pin!(cancellation.cancelled());
+        let mut waiting = WaitingReceive { id, waker: None };
         poll_fn(|context| {
+            // Closing the selector wakes pending receives, which end here.
+            if let Err(error) = selector.check_open() {
+                return Poll::Ready(Err(error.into()));
+            }
             {
                 let mut network = network::lock();
                 let stack = network.stack();
@@ -78,10 +97,14 @@ impl KernelPacketReader<'_> {
                         if consume {
                             let _ = stack.take_received(id);
                         }
+                        waiting.waker = None;
                         return Poll::Ready(Ok(value));
                     }
-                    Ok(None) => {}
-                    Err(error) => return Poll::Ready(Err(io_error(error).into())),
+                    Ok(None) => waiting.waker = Some(context.waker().clone()),
+                    Err(error) => {
+                        waiting.waker = None;
+                        return Poll::Ready(Err(io_error(error).into()));
+                    }
                 }
             }
             if watched
@@ -216,10 +239,10 @@ pub struct KernelPacketWriter<'scheduler> {
 }
 
 impl KernelPacketWriter<'_> {
-    /// Send `pieces` as one datagram to `address`.
-    fn transmit(
+    /// Send the pieces that `pieces` gives as one datagram to `address`, waiting for room while the device's transmit queue is full.
+    async fn transmit<'a>(
         &mut self,
-        pieces: &[&[u8]],
+        pieces: impl Fn() -> Vec<&'a [u8]>,
         address: Option<SocketAddress>,
         flags: SocketSendFlags,
         cancellation: &Cancellation,
@@ -228,7 +251,6 @@ impl KernelPacketWriter<'_> {
         if self.closed {
             return Err(closed_error().into());
         }
-        self.selector.check_open()?;
         let address = address.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -236,11 +258,38 @@ impl KernelPacketWriter<'_> {
             )
         })?;
         let destination = ipv4(address)?;
+        let selector = self.selector;
+        let id = self.id;
+        let watched = !cancellation.is_never();
+        let mut cancelled = pin!(cancellation.cancelled());
         let mut wakers = Vec::new();
-        let sent =
-            network::lock().send_udp(self.id, destination, pieces, flags.dont_route, &mut wakers);
-        network::wake(&mut wakers);
-        Ok(sent.map_err(io_error)?)
+        poll_fn(|context| {
+            if let Err(error) = selector.check_open() {
+                return Poll::Ready(Err(error.into()));
+            }
+            let mut network = network::lock();
+            match network.send_udp(id, destination, &pieces(), flags.dont_route, &mut wakers) {
+                Err(base_kernel_net::Error::QueueFull) => {
+                    if network.wait_for_transmit(context.waker()) {
+                        context.waker().wake_by_ref();
+                    }
+                }
+                sent => {
+                    drop(network);
+                    network::wake(&mut wakers);
+                    return Poll::Ready(sent.map_err(|error| io_error(error).into()));
+                }
+            }
+            drop(network);
+            if watched
+                && cancelled.as_mut().poll(context).is_ready()
+                && let Err(error) = cancellation.check()
+            {
+                return Poll::Ready(Err(error.into()));
+            }
+            Poll::Pending
+        })
+        .await
     }
 }
 
@@ -251,7 +300,13 @@ impl SocketPacketWriter for KernelPacketWriter<'_> {
         address: Option<SocketAddress>,
         cancellation: &Cancellation,
     ) -> OperationResult<usize> {
-        self.transmit(&[buffer], address, SocketSendFlags::default(), cancellation)
+        self.transmit(
+            || vec![buffer],
+            address,
+            SocketSendFlags::default(),
+            cancellation,
+        )
+        .await
     }
 
     async fn write_vectored(
@@ -270,12 +325,16 @@ impl SocketPacketWriter for KernelPacketWriter<'_> {
         address: Option<SocketAddress>,
         cancellation: &Cancellation,
     ) -> (OperationResult<usize>, B) {
-        let result = self.transmit(
-            &[buffer.as_ref()],
-            address,
-            SocketSendFlags::default(),
-            cancellation,
-        );
+        // Only the bytes are borrowed while waiting for room: the buffer is `Send` but need not be `Sync`.
+        let bytes: &[u8] = buffer.as_ref();
+        let result = self
+            .transmit(
+                || vec![bytes],
+                address,
+                SocketSendFlags::default(),
+                cancellation,
+            )
+            .await;
         (result, buffer)
     }
 
@@ -286,8 +345,13 @@ impl SocketPacketWriter for KernelPacketWriter<'_> {
         flags: SocketSendFlags,
         cancellation: &Cancellation,
     ) -> OperationResult<usize> {
-        let pieces: Vec<&[u8]> = buffers.iter().map(|buffer| &**buffer).collect();
-        self.transmit(&pieces, address, flags, cancellation)
+        self.transmit(
+            || buffers.iter().map(|buffer| &**buffer).collect(),
+            address,
+            flags,
+            cancellation,
+        )
+        .await
     }
 
     async fn write_owned_vectored<Buffers: IoBufSequence>(
@@ -297,12 +361,13 @@ impl SocketPacketWriter for KernelPacketWriter<'_> {
         flags: SocketSendFlags,
         cancellation: &Cancellation,
     ) -> (OperationResult<usize>, Buffers) {
-        let result = {
-            let pieces: Vec<&[u8]> = (0..buffers.buffer_count())
-                .map(|index| buffers.buffer(index))
-                .collect();
-            self.transmit(&pieces, address, flags, cancellation)
-        };
+        // Sequences are `Send` but need not be `Sync`, so no borrow of one may be held while waiting for room; the ranges are gathered into one payload instead.
+        let payload: Vec<u8> = (0..buffers.buffer_count())
+            .flat_map(|index| buffers.buffer(index).iter().copied())
+            .collect();
+        let result = self
+            .transmit(|| vec![payload.as_slice()], address, flags, cancellation)
+            .await;
         (result, buffers)
     }
 

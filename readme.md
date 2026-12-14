@@ -36,8 +36,9 @@ BASE_KERNEL_PARAMETERS="env=GREETING=hello" cargo boot --release -p base-kernel-
 - `threads` (`-p base-kernel-system`), on 1 to 8 CPUs: placement on every CPU, contended mutexes, channels, condition variables and their timeouts, concurrent sleeps, barriers, thread-locals, 2,000 sequential and 3,200 concurrent thread creations, and a large requested stack.
 - `overflow` (`-p base-kernel-system`): a thread overflowing its stack faults on its guard page.
 - `smoke`: Native's tasks, timers and shutdown, with tasks running on every CPU.
-- The `base-scheduler-conformance` datagram suites, on 2 and 4 CPUs, through `./conformance.sh [--release] [FILTER]`, which boots each case on its own, since the target aborts on panic.
+- The `base-scheduler-conformance` datagram suites, and the selector's own cases (closing ends pending reads; abandoned reads leave no wakers behind), on 2 and 4 CPUs, through `./conformance.sh [--release] [FILTER]`, which boots each case on its own, since the target aborts on panic.
 - `network`, on 1 and 4 CPUs, when the `bktap0` tap device exists (see [Benchmark](#benchmark) to create it): the image answers ARP and 700 pings, small and full-size, and ignores fragmented ones, which it cannot reassemble, and echoes 1,000 UDP datagrams of up to 1,472 bytes intact (`bench/udp_echo.py`).
+- `udp_send`, on 1 and 4 CPUs, with the tap device: a thread outside the scheduler's workers sends a burst of 2,000 datagrams, more than the transmit queue holds, all of which must reach the host (`bench/udp_receive.py`), and a datagram to an absent host, which the stack must give up on after its ARP retries. The host's `net.core.rmem_max` must allow the receiver about 4 MiB of buffer.
 
 To answer pings and echo UDP by hand:
 
@@ -57,6 +58,12 @@ Create the tap device once, owned by you (needs the `tun` and `vhost_net` module
 sudo ip tuntap add dev bktap0 mode tap user "$USER"
 sudo ip addr add 10.77.0.1/24 dev bktap0
 sudo ip link set bktap0 up
+```
+
+For `udp_send`'s burst, let receivers buffer more than the default:
+
+```bash
+sudo sysctl -w net.core.rmem_max=4194304
 ```
 
 Then, with a [base-scheduler](https://github.com/base-rs/base-scheduler) checkout beside this one (or `--scheduler PATH`), which builds the echo client:

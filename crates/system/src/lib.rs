@@ -119,7 +119,15 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
                 return;
             }
         };
-    let gateway = parameter(b"gateway=").and_then(base_kernel_net::ipv4::Address::parse);
+    let gateway = parameter(b"gateway=").and_then(|text| {
+        let gateway = base_kernel_net::ipv4::Address::parse(text);
+        if gateway.is_none() {
+            kprintln!(
+                "base-kernel: network {mac}: cannot parse gateway={text}; continuing without one"
+            );
+        }
+        gateway
+    });
     match gateway {
         Some(gateway) => kprintln!("base-kernel: network {mac} {address} via {gateway}"),
         None => kprintln!("base-kernel: network {mac} {address}"),

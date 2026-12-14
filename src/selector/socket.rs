@@ -19,6 +19,13 @@ pub struct KernelSocket {
     pub(crate) id: SocketId,
 }
 
+impl KernelSocket {
+    /// The socket's identity in the kernel's network stack.
+    pub fn id(&self) -> SocketId {
+        self.id
+    }
+}
+
 impl Drop for KernelSocket {
     fn drop(&mut self) {
         let mut wakers = network::lock()
@@ -35,8 +42,11 @@ pub(crate) fn io_error(error: base_kernel_net::Error) -> io::Error {
     let kind = match error {
         Error::AddressInUse | Error::PortsExhausted => io::ErrorKind::AddrInUse,
         Error::AddressNotAvailable => io::ErrorKind::AddrNotAvailable,
+        Error::QueueFull => io::ErrorKind::WouldBlock,
         Error::Unreachable => io::ErrorKind::NetworkUnreachable,
-        Error::MessageTooLong | Error::InvalidSocket => io::ErrorKind::InvalidInput,
+        Error::MessageTooLong | Error::InvalidSocket | Error::InvalidDestination => {
+            io::ErrorKind::InvalidInput
+        }
     };
     io::Error::new(kind, error)
 }

@@ -42,3 +42,18 @@ pub struct Interface {
     /// The router for destinations off the interface's network, if any.
     pub gateway: Option<ipv4::Address>,
 }
+
+impl Interface {
+    /// Whether `address` is a broadcast address on this interface: the limited broadcast, or the network's.
+    pub fn is_broadcast(&self, address: ipv4::Address) -> bool {
+        address == ipv4::Address::BROADCAST || Some(address) == self.address.broadcast()
+    }
+
+    /// Whether a host at `address` could be a neighbor on this interface: a routable address on its network, or its gateway, and not this host's own or a broadcast address.
+    pub fn could_be_neighbor(&self, address: ipv4::Address) -> bool {
+        address != self.address.address
+            && address.is_routable()
+            && !self.is_broadcast(address)
+            && (self.address.contains(address) || Some(address) == self.gateway)
+    }
+}

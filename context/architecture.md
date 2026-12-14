@@ -44,7 +44,8 @@ Non-goals: processes, users, isolation inside the image (the virtual machine is 
                      arch:     boot, GDT/IDT/IST, x2APIC, MSI-X, IPIs, SMP
                      drivers:  PCI, virtio (PCI transport, split virtqueues),
                                virtio-net, serial console
-                     shard:    per-CPU network shard: queue pair + protocols
+                     network:  the stack and the device (milestone 6: a
+                               shard per CPU, each a queue pair + protocols)
  net (no_std)        Ethernet, ARP, IPv4, ICMP, UDP, TCP; host-testable
  ───────────────────────────────────────────────────────────────────────────────
  QEMU/KVM: virtio-net (vhost-net, multiqueue), x2APIC, TSC
@@ -129,7 +130,13 @@ A `no_std` crate with `alloc`, independent of the kernel and the hardware, so th
 
 The crate's interfaces are explicit: it receives a frame, the time and a buffer allocator, and returns the frames to send, the events for connections, and the next deadline. It owns no threads, clocks or devices.
 
-### Network shards (`base_kernel_system::shard`)
+### Network (`base_kernel_system::network`)
+
+Until milestone 6, `network.rs` keeps the stack and the device behind one spin lock, which any thread takes to use a socket. The selector's first worker owns the device: its interrupts wake that worker, which receives frames and keeps the stack's timers; a send that gives the stack an earlier timer, such as an ARP retry, wakes it too. Senders reclaim transmitted buffers themselves, and when the transmit queue is full they wait for its interrupt rather than drop the datagram. Readers' wakers are collected under the lock and woken after it is released.
+
+Frames from the network are not trusted: packets from impossible sources (loopback, multicast, broadcast, unspecified, or this host's own address) are dropped, and ARP adds a neighbor only from a request for this host, refreshing known neighbors otherwise (RFC 826). The neighbor table is bounded, entries expire, and the ephemeral port search starts from a random point (RFC 6056).
+
+### Network shards (milestone 6)
 
 One per CPU, each owning a virtio-net queue pair, its receive buffer pool, its connections, their timers, and a mailbox for work from other CPUs. Shards share only read-mostly state: interface addresses, the neighbor table, routes and the listening table.
 
@@ -154,14 +161,17 @@ base-kernel/
   Cargo.toml            workspace; the `base-kernel` crate (std): selector, scheduler()
   src/selector/         KernelSelector, KernelDriver, socket and packet handles
   crates/system/        base-kernel-system: no_std
-    src/abi/            sys_* functions, runtime entry, TLS
+    src/abi.rs          sys_* functions, runtime entry; files are stubs (standard
+                        streams only, `open` fails) until a file system exists
     src/arch/x86_64/    boot (PVH), GDT/IDT/IST, x2APIC, MSI-X, SMP, TSC
     src/memory/         identity map, heap, stack slots, page faults
     src/thread/         threads, run queues, futexes
     src/drivers/        pci.rs, virtio/{pci.rs, queue.rs}, net/virtio.rs, serial.rs
-    src/shard/          per-CPU network shards, mailboxes, steering
-  crates/net/           base-kernel-net: no_std: ethernet.rs, arp.rs, ipv4.rs, icmp.rs, udp.rs, tcp/
-  examples/             bench, smoke
+    src/network.rs      the stack and the device behind one lock (milestone 6:
+                        per-CPU shards, mailboxes, steering)
+  crates/net/           base-kernel-net: no_std: ethernet.rs, arp.rs, ipv4.rs, icmp.rs, udp.rs,
+                        neighbors.rs, udp_sockets.rs, stack.rs; tcp/ to come
+  examples/             bench, smoke, network (ping and UDP echo), udp_send
   tests/                conformance suites, run in QEMU
   bench/                the Linux comparison
 ```
@@ -174,7 +184,7 @@ Each milestone ends with something that runs in QEMU and a measurement or test t
 
 1. **Boot.** PVH entry, long mode, identity map, serial, heap, `runtime_entry`, TLS, exit: a standard-library "hello" runs. *Done*: `crates/system`, `cargo boot -p base-kernel-system --example hello`; a 107 KiB image runs from QEMU start to exit in about 110 ms, including a 20 ms sleep, and `sys_clock_gettime` inlines away entirely in release builds.
 2. **Threads and time.** SMP start-up, run queues, futexes, stacks, TSC clock and deadlines: Native's smoke example runs on all CPUs. *Done*: `KernelSelector` in `src/selector/`; `./test.sh` passes up to 8 CPUs, and soak runs pass at 16, 24 and 32.
-3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping. *Done*: `drivers/`, `interrupt.rs` and `shard.rs` in `crates/system`, and `crates/net` (Ethernet, ARP, IPv4, ICMP echo, with 100% coverage on the host); the `network` example answers pings in 35–40 µs at 2 ms intervals, and in 90 µs from a halted CPU, in line with a Linux 7.3.8 guest under the same QEMU configuration (38 µs and 112 µs).
+3. **Devices.** PCI, MSI-X, virtio transport and virtqueues, single-queue virtio-net: the image answers ARP and ping. *Done*: `drivers/`, `interrupt.rs` and the network module (then `shard.rs`) in `crates/system`, and `crates/net` (Ethernet, ARP, IPv4, ICMP echo, with 100% coverage on the host); the `network` example answers pings in 35–40 µs at 2 ms intervals, and in 90 µs from a halted CPU, in line with a Linux 7.3.8 guest under the same QEMU configuration (38 µs and 112 µs).
 4. **UDP and IP.** Ethernet, ARP, IPv4, ICMP, UDP, the selector's packet handles: the datagram conformance suites pass. *Done*: the stack in `base-kernel-net` (UDP sockets, a neighbor table with ARP retries, routing through an optional gateway, and loopback, with 100% coverage on the host), `network.rs` in `base-kernel-system`, and the selector's sockets and packet handles; all 9 datagram conformance cases pass, including the peek and `dont_route` cases Hermit could not, and UDP echo over virtio-net returns datagrams of up to 1,472 bytes in 17 µs median. As a step towards shards, the stack and device share one lock, which any worker takes to use a socket; milestone 6 replaces it.
 5. **TCP, one shard.** Our TCP with copying buffers on a single queue: the stream conformance suites pass, and the echo and HTTP benchmarks run against Linux.
 6. **Shards.** Multiqueue, one shard per CPU, flow ownership and mailboxes: throughput scales with connections in the 32-connection benchmarks.

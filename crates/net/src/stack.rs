@@ -4,6 +4,8 @@
 //! One host's IPv4 stack: an optional Ethernet interface, loopback, the neighbor table and the UDP sockets.
 //!
 //! The stack does no I/O of its own. Received frames are given to `receive`; frames to transmit are written through a `FrameSink`; time is passed in as monotonic nanoseconds, with `next_deadline` saying when `poll` next has work. Readers' wakers are collected for the caller to wake once it has released the stack.
+//!
+//! Frames from the network are not trusted: packets claiming an impossible source, such as a loopback address or this host's own, are dropped (RFC 1122, section 3.2.1.3), and ARP adds a neighbor only from a request for this host, by a sender that could be a neighbor; otherwise it only refreshes neighbors already in the table (RFC 826).
 
 use crate::error::Error;
 use crate::ethernet::{self, MacAddress};
@@ -37,7 +39,7 @@ pub struct Stack {
     interface: Option<Interface>,
     neighbors: Neighbors,
     sockets: UdpSockets,
-    /// Datagrams dropped: no receiving socket, a full queue, or no transmit buffer.
+    /// Datagrams and packets dropped: no receiving socket or a full queue, no transmit buffer, an unresolved or evicted neighbor, or an impossible source address.
     pub dropped: u64,
 }
 
@@ -101,6 +103,11 @@ impl Stack {
                 .is_some_and(|interface| address(ip) == interface.address.address)
     }
 
+    /// Start choosing ephemeral ports at a point derived from `seed`, such as a random number, so that they are not predictable (RFC 6056).
+    pub fn seed_ephemeral_ports(&mut self, seed: u64) {
+        self.sockets.seed_ephemeral_ports(seed);
+    }
+
     pub fn open_udp(&mut self) -> SocketId {
         self.sockets.open()
     }
@@ -135,7 +142,22 @@ impl Stack {
         self.sockets.take_received(id)
     }
 
-    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, binding the socket to an ephemeral port first if it is unbound. Destinations on this host are delivered at once, adding their readers' wakers to `wakers`. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length.
+    /// Forget a waker registered by `poll_receive` for a receive that has been abandoned.
+    pub fn forget_waiter(&mut self, id: SocketId, waker: &Waker) {
+        self.sockets.forget_waiter(id, waker);
+    }
+
+    /// How many receives are waiting on the socket.
+    pub fn waiters(&self, id: SocketId) -> Result<usize, Error> {
+        self.sockets.waiters(id)
+    }
+
+    /// Take the wakers of every waiting receive, so that they look again.
+    pub fn take_all_waiters(&mut self) -> Vec<Waker> {
+        self.sockets.take_all_waiters()
+    }
+
+    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, binding the socket to an ephemeral port first if it is unbound. Destinations on this host, including the unspecified address, are delivered at once, adding their readers' wakers to `wakers`. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
     #[allow(clippy::too_many_arguments)]
     pub fn send_udp(
         &mut self,
@@ -151,6 +173,15 @@ impl Stack {
         if length > DATAGRAM_LIMIT {
             return Err(Error::MessageTooLong);
         }
+        if destination.port() == 0 {
+            return Err(Error::InvalidDestination);
+        }
+        // The unspecified address means this host, as on Linux.
+        let destination = if destination.ip().is_unspecified() {
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, destination.port())
+        } else {
+            destination
+        };
         let local = match self.sockets.local_address(id)? {
             Some(local) => local,
             None => self
@@ -181,8 +212,7 @@ impl Stack {
             return Err(Error::MessageTooLong);
         }
         let destination_address = address(*destination.ip());
-        let broadcast = destination_address == Address::BROADCAST
-            || destination_address == interface.address.broadcast();
+        let broadcast = interface.is_broadcast(destination_address);
         let next_hop = if broadcast || interface.address.contains(destination_address) {
             destination_address
         } else if dont_route {
@@ -222,16 +252,21 @@ impl Stack {
                             ),
                     )
                 });
+                // Nothing was sent: the sender may wait for the queue to drain and try again.
                 if !sent {
-                    self.dropped += 1;
+                    return Err(Error::QueueFull);
                 }
             }
             None => {
                 let mut packet = vec![0; PAYLOAD_OFFSET + length];
                 write_udp_packet(&mut packet, source, destination, payload);
-                if self.neighbors.resolve(next_hop, packet, now)
-                    == (Resolution::Pending { request: true })
-                {
+                let Resolution::Pending { request, dropped } =
+                    self.neighbors.resolve(next_hop, packet, now)
+                else {
+                    unreachable!("the neighbor's lookup above found no link address")
+                };
+                self.dropped += dropped as u64;
+                if request {
                     Self::request(&interface, next_hop, sink);
                 }
             }
@@ -254,8 +289,14 @@ impl Stack {
         });
     }
 
-    /// Handle a received frame: answer ARP and pings, learn neighbors, and queue UDP datagrams, adding their readers' wakers to `wakers`.
-    pub fn receive(&mut self, frame: &[u8], sink: &mut impl FrameSink, wakers: &mut Vec<Waker>) {
+    /// Handle a frame received at `now`: answer ARP and pings, learn neighbors, and queue UDP datagrams, adding their readers' wakers to `wakers`.
+    pub fn receive(
+        &mut self,
+        frame: &[u8],
+        now: u64,
+        sink: &mut impl FrameSink,
+        wakers: &mut Vec<Waker>,
+    ) {
         let (Some(interface), Some(header)) = (self.interface, ethernet::Header::parse(frame))
         else {
             return;
@@ -265,7 +306,7 @@ impl Stack {
         }
         let payload = &frame[ethernet::HEADER_LENGTH..];
         match header.kind {
-            ethernet::TYPE_ARP => self.receive_arp(&interface, payload, sink),
+            ethernet::TYPE_ARP => self.receive_arp(&interface, payload, now, sink),
             ethernet::TYPE_IPV4 => {
                 self.receive_ipv4(&interface, header.source, payload, sink, wakers)
             }
@@ -273,21 +314,26 @@ impl Stack {
         }
     }
 
-    fn receive_arp(&mut self, interface: &Interface, packet: &[u8], sink: &mut impl FrameSink) {
+    fn receive_arp(
+        &mut self,
+        interface: &Interface,
+        packet: &[u8],
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) {
         let Some(packet) = arp::Packet::parse(packet) else {
             return;
         };
         let for_us = packet.target_address == interface.address.address;
-        // Learn from requests for this host, and refresh neighbors already known or awaited.
-        if for_us
-            || self.neighbors.lookup(packet.sender_address).is_some()
-            || self.neighbors.next_deadline().is_some()
-        {
-            for held in self
-                .neighbors
-                .learn(packet.sender_address, packet.sender_mac)
-            {
-                sink.send(|frame| {
+        // RFC 826's merge rule: refresh a neighbor already in the table, including one being resolved, and add one only from a request for this host. Either way, the sender must be a possible neighbor.
+        let known = self.neighbors.contains(packet.sender_address);
+        if (known || for_us) && interface.could_be_neighbor(packet.sender_address) {
+            let (held, evicted) =
+                self.neighbors
+                    .learn(packet.sender_address, packet.sender_mac, now);
+            self.dropped += evicted as u64;
+            for held in held {
+                let sent = sink.send(|frame| {
                     ethernet::Header {
                         destination: packet.sender_mac,
                         source: interface.mac,
@@ -298,6 +344,9 @@ impl Stack {
                         .copy_from_slice(&held);
                     Some(ethernet::HEADER_LENGTH + held.len())
                 });
+                if !sent {
+                    self.dropped += 1;
+                }
             }
         }
         if for_us && packet.is_request() {
@@ -327,9 +376,16 @@ impl Stack {
         let Some(header) = ipv4::Header::parse(packet) else {
             return;
         };
-        let broadcast = header.destination == Address::BROADCAST
-            || header.destination == interface.address.broadcast();
+        let broadcast = interface.is_broadcast(header.destination);
         if header.destination != interface.address.address && !broadcast {
+            return;
+        }
+        // An impossible source: a loopback, multicast or broadcast address, or this host's own.
+        if !header.source.is_routable()
+            || header.source == interface.address.address
+            || interface.is_broadcast(header.source)
+        {
+            self.dropped += 1;
             return;
         }
         let payload = &packet[header.header_length..header.total_length];
@@ -376,14 +432,21 @@ impl Stack {
         }
     }
 
-    /// Do the timed work due at `now`: ask again for neighbors that have not answered.
+    /// Do the timed work due at `now`: ask again for neighbors that have not answered, and forget those that never did or have not been heard from.
     pub fn poll(&mut self, now: u64, sink: &mut impl FrameSink) {
         let Some(interface) = self.interface else {
             return;
         };
-        for target in self.neighbors.expire(now) {
+        let expiry = self.neighbors.expire(now);
+        self.dropped += expiry.dropped as u64;
+        for target in expiry.retry {
             Self::request(&interface, target, sink);
         }
+    }
+
+    /// The neighbor table, to inspect.
+    pub fn neighbors(&self) -> &Neighbors {
+        &self.neighbors
     }
 
     /// When `poll` next has work.

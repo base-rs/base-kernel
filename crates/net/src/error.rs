@@ -16,6 +16,10 @@ pub enum Error {
     InvalidSocket,
     /// Every ephemeral port is in use.
     PortsExhausted,
+    /// The destination's port is zero, which no socket can be bound to.
+    InvalidDestination,
+    /// The device's transmit queue is full; nothing was sent, and a retry once it drains may succeed.
+    QueueFull,
 }
 
 impl core::fmt::Display for Error {
@@ -27,6 +31,8 @@ impl core::fmt::Display for Error {
             Self::MessageTooLong => "the message is too long for one datagram",
             Self::InvalidSocket => "the socket is closed",
             Self::PortsExhausted => "every ephemeral port is in use",
+            Self::InvalidDestination => "the destination port is zero",
+            Self::QueueFull => "the transmit queue is full",
         })
     }
 }
@@ -48,6 +54,8 @@ mod tests {
             Error::MessageTooLong,
             Error::InvalidSocket,
             Error::PortsExhausted,
+            Error::InvalidDestination,
+            Error::QueueFull,
         ];
         let descriptions: std::vec::Vec<_> = errors.iter().map(ToString::to_string).collect();
         assert!(

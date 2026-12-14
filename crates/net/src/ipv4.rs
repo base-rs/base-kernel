@@ -17,6 +17,12 @@ pub struct Address(pub [u8; 4]);
 impl Address {
     pub const BROADCAST: Self = Self([255; 4]);
 
+    /// Whether a packet may come from this address over a network: not unspecified (`0.0.0.0/8`), loopback, multicast or the limited broadcast (RFC 1122, section 3.2.1.3).
+    pub fn is_routable(&self) -> bool {
+        let [first, ..] = self.0;
+        first != 0 && first != 127 && !(224..=239).contains(&first) && *self != Self::BROADCAST
+    }
+
     /// Parse dotted-quad notation, such as `10.77.0.2`.
     pub fn parse(text: &str) -> Option<Self> {
         let mut octets = [0; 4];
@@ -63,9 +69,10 @@ impl Cidr {
         (u32::from_be_bytes(address.0) ^ u32::from_be_bytes(self.address.0)) & self.mask() == 0
     }
 
-    /// The network's broadcast address.
-    pub fn broadcast(&self) -> Address {
-        Address((u32::from_be_bytes(self.address.0) | !self.mask()).to_be_bytes())
+    /// The network's broadcast address; none for /31 and /32 networks, which have no room for one (RFC 3021).
+    pub fn broadcast(&self) -> Option<Address> {
+        (self.prefix < 31)
+            .then(|| Address((u32::from_be_bytes(self.address.0) | !self.mask()).to_be_bytes()))
     }
 }
 
@@ -154,13 +161,21 @@ mod tests {
         assert_eq!(Address::parse("10.77.0.2.1"), None);
         assert_eq!(Address::parse("10.77.0.256"), None);
         let cidr = Cidr::parse("10.77.0.2/24").unwrap();
-        assert_eq!(cidr.broadcast(), Address([10, 77, 0, 255]));
+        assert_eq!(cidr.broadcast(), Some(Address([10, 77, 0, 255])));
         assert!(cidr.contains(Address([10, 77, 0, 200])));
         assert!(!cidr.contains(Address([10, 77, 1, 2])));
         assert_eq!(
             Cidr::parse("10.77.0.2/0").unwrap().broadcast(),
-            Address::BROADCAST
+            Some(Address::BROADCAST)
         );
+        assert_eq!(
+            Cidr::parse("10.77.0.2/31").unwrap().broadcast(),
+            None,
+            "RFC 3021"
+        );
+        let host = Cidr::parse("10.77.0.2/32").unwrap();
+        assert_eq!(host.broadcast(), None);
+        assert!(host.contains(Address([10, 77, 0, 2])) && !host.contains(Address([10, 77, 0, 3])));
         assert_eq!(Cidr::parse("10.77.0.2/33"), None);
     }
 

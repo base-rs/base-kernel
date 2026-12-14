@@ -14,8 +14,10 @@ use core::task::Waker;
 
 /// Ports for binding to port zero, as IANA suggests for dynamic ports.
 pub const EPHEMERAL_PORTS: RangeInclusive<u16> = 49152..=65535;
-/// Payload bytes a socket queues before dropping arrivals.
+/// Bytes a socket queues before dropping arrivals, counting each datagram's payload and `DATAGRAM_COST`.
 pub const QUEUE_LIMIT: usize = 256 * 1024;
+/// What each queued datagram costs beyond its payload, so that empty datagrams are limited too.
+pub const DATAGRAM_COST: usize = 256;
 
 /// A socket in the table; stale after the socket closes, even if its slot is reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -184,10 +186,11 @@ impl UdpSockets {
             .socket
             .as_mut()
             .expect("`by_port` lists only open sockets");
-        if socket.queued + datagram.payload.len() > QUEUE_LIMIT {
+        let cost = DATAGRAM_COST + datagram.payload.len();
+        if socket.queued + cost > QUEUE_LIMIT {
             return None;
         }
-        socket.queued += datagram.payload.len();
+        socket.queued += cost;
         socket.queue.push_back(datagram);
         Some(core::mem::take(&mut socket.waiters))
     }
@@ -208,12 +211,39 @@ impl UdpSockets {
         Ok(socket.queue.front())
     }
 
+    /// Forget `waker`, registered by a receive that has been abandoned. Does nothing for a closed socket.
+    pub fn forget_waiter(&mut self, id: SocketId, waker: &Waker) {
+        if let Ok(socket) = self.socket_mut(id) {
+            socket.waiters.retain(|waiter| !waiter.will_wake(waker));
+        }
+    }
+
+    /// How many receives are waiting on the socket.
+    pub fn waiters(&self, id: SocketId) -> Result<usize, Error> {
+        Ok(self.socket(id)?.waiters.len())
+    }
+
+    /// Take every waiting receive's waker, of every socket, so that they look again; for example, because their sockets' owner is closing.
+    pub fn take_all_waiters(&mut self) -> Vec<Waker> {
+        self.slots
+            .iter_mut()
+            .filter_map(|slot| slot.socket.as_mut())
+            .flat_map(|socket| core::mem::take(&mut socket.waiters))
+            .collect()
+    }
+
+    /// Start choosing ephemeral ports at a point derived from `seed`, so that they are not predictable from a fresh boot (RFC 6056).
+    pub fn seed_ephemeral_ports(&mut self, seed: u64) {
+        let count = u64::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
+        self.next_ephemeral = (seed % count) as u16;
+    }
+
     /// Remove the next queued datagram.
     pub fn take_received(&mut self, id: SocketId) -> Result<Option<Datagram>, Error> {
         let socket = self.socket_mut(id)?;
         let datagram = socket.queue.pop_front();
         if let Some(datagram) = &datagram {
-            socket.queued -= datagram.payload.len();
+            socket.queued -= DATAGRAM_COST + datagram.payload.len();
         }
         Ok(datagram)
     }
@@ -400,7 +430,7 @@ mod tests {
         let destination = address([10, 0, 0, 2], 7);
         let large = Datagram {
             source: address([10, 0, 0, 1], 9),
-            payload: vec![0; QUEUE_LIMIT],
+            payload: vec![0; QUEUE_LIMIT - DATAGRAM_COST],
         };
         assert!(sockets.deliver(destination, large).is_some());
         assert!(
@@ -412,5 +442,49 @@ mod tests {
             sockets.deliver(destination, datagram(b"x")).is_some(),
             "room again"
         );
+    }
+
+    #[test]
+    fn limits_empty_datagrams_too() {
+        let mut sockets = UdpSockets::default();
+        let id = sockets.open();
+        sockets.bind(id, address([0, 0, 0, 0], 7)).unwrap();
+        let destination = address([10, 0, 0, 2], 7);
+        let accepted = (0..QUEUE_LIMIT)
+            .take_while(|_| sockets.deliver(destination, datagram(b"")).is_some())
+            .count();
+        assert_eq!(accepted, QUEUE_LIMIT / DATAGRAM_COST);
+    }
+
+    #[test]
+    fn forgets_abandoned_waiters_and_wakes_all_on_request() {
+        let mut sockets = UdpSockets::default();
+        let (first, second) = (sockets.open(), sockets.open());
+        let (_, a) = waker();
+        let (_, b) = waker();
+        sockets.poll_receive(first, &a).unwrap();
+        sockets.poll_receive(first, &b).unwrap();
+        sockets.poll_receive(second, &a).unwrap();
+        assert_eq!(sockets.waiters(first), Ok(2));
+        sockets.forget_waiter(first, &a);
+        assert_eq!(sockets.waiters(first), Ok(1));
+        assert_eq!(sockets.take_all_waiters().len(), 2);
+        assert_eq!(
+            (sockets.waiters(first), sockets.waiters(second)),
+            (Ok(0), Ok(0))
+        );
+        sockets.close(second).unwrap();
+        sockets.forget_waiter(second, &a);
+        assert_eq!(sockets.waiters(second), Err(Error::InvalidSocket));
+    }
+
+    #[test]
+    fn seeds_ephemeral_ports() {
+        let mut sockets = UdpSockets::default();
+        sockets.seed_ephemeral_ports(1_000_000);
+        let id = sockets.open();
+        let port = sockets.bind(id, address([0, 0, 0, 0], 0)).unwrap().port();
+        let count = u64::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
+        assert_eq!(port, EPHEMERAL_PORTS.start() + (1_000_000 % count) as u16);
     }
 }
