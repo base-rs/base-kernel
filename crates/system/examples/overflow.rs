@@ -3,7 +3,7 @@
 
 //! A thread that overflows its stack faults on the guard page below it: the kernel reports the overflow and exits with status 70.
 
-use kernel as _;
+use base_kernel_system as _;
 
 // Unbounded on purpose: it ends at the guard page.
 #[allow(unconditional_recursion)]

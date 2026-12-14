@@ -1,16 +1,17 @@
 [package]
 name = "base-kernel"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 # Hermit publishes its prebuilt standard library, which the kernel's images use, for specific releases; see `rust-toolchain.toml`.
 rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/base-rs/base-kernel"
 description = "A unikernel for Base's scheduler capabilities: Rust programs as bootable images, with per-CPU networking."
-publish = false
+readme = "readme.md"
+include = ["src/**", "context/**", "Cargo.toml", "readme.md", "license.md", "releases.md"]
 
 [workspace]
-members = [".", "crates/kernel", "crates/net", "bake"]
+members = [".", "crates/system", "crates/net", "bake"]
 
 [workspace.metadata.bake]
 manifest = "bake/Cargo.toml"
@@ -24,7 +25,7 @@ base-scheduler = { git = "https://github.com/base-rs/base-scheduler", branch = "
 base-scheduler-native = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native", default-features = false }
 
 [target.'cfg(target_os = "hermit")'.dependencies]
-kernel = { path = "crates/kernel" }
+base-kernel-system = { path = "crates/system", version = "0.1.0" }
 
 # The Linux guest of the benchmark comparison (`examples/bench.rs`, `bench/`).
 [target.'cfg(target_os = "linux")'.dev-dependencies]

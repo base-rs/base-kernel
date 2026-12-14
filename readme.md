@@ -1,6 +1,12 @@
 # `base-kernel`
 
-A unikernel for Base's explicit scheduler capabilities: a Rust program built as a bootable image, running `base-scheduler-native`'s executor and timers over a selector supplied by this crate, on our own kernel (`crates/kernel`).
+A unikernel for Base's explicit scheduler capabilities: a Rust program built as a bootable image, running `base-scheduler-native`'s executor and timers over a selector supplied by this crate, on our own kernel.
+
+The workspace publishes three crates, released together at one version:
+
+- `base-kernel`: the selector and `scheduler()`, which applications use.
+- `base-kernel-system` (`crates/system`): the `no_std` kernel, compiled into the application.
+- `base-kernel-net` (`crates/net`): the network protocols, independent of the kernel and tested on the host.
 
 `base_kernel::scheduler(options)` returns `NativeScheduler<KernelSelector>`, with one Native worker per CPU, each driving one `KernelDriver`. It has no sockets until the network milestones of [the architecture](context/architecture.md). A proof of concept on the [Hermit](https://github.com/hermit-os/kernel) kernel preceded it; [its findings](context/hermit.md) motivated the architecture.
 
@@ -15,20 +21,20 @@ Run Cargo from `rustup` (`~/.cargo/bin` on the `PATH`), so that `rust-toolchain.
 
 ## Build and run
 
-`crates/kernel` is the kernel; see [the architecture](context/architecture.md). It is compiled into the application for `x86_64-unknown-hermit`, linked as a static executable at 2 MiB, and booted by QEMU directly through PVH. `.cargo/config.toml` holds those settings, and `cargo boot`, its alias for `cargo run --target x86_64-unknown-hermit`, boots an example with `crates/kernel/run.sh`; other Cargo commands build for the host, where the kernel compiles to nothing:
+`base-kernel-system` is the kernel; see [the architecture](context/architecture.md). It is compiled into the application for `x86_64-unknown-hermit`, linked as a static executable at 2 MiB, and booted by QEMU directly through PVH. `.cargo/config.toml` holds those settings, and `cargo boot`, its alias for `cargo run --target x86_64-unknown-hermit`, boots an example with `crates/system/run.sh`; other Cargo commands build for the host, where the kernel compiles to nothing:
 
 ```bash
 BASE_KERNEL_CPUS=4 cargo boot --release --example smoke
-BASE_KERNEL_PARAMETERS="env=GREETING=hello" cargo boot --release -p kernel --example hello -- first second
+BASE_KERNEL_PARAMETERS="env=GREETING=hello" cargo boot --release -p base-kernel-system --example hello -- first second
 ```
 
 `BASE_KERNEL_CPUS` (default 1) and `BASE_KERNEL_MEMORY` (default `512M`) size the virtual machine, and `BASE_KERNEL_TAP` attaches a virtio-net device on a tap device, with vhost-net. The kernel command line holds kernel parameters, then `--`, then the program's arguments, split at whitespace without quoting. `env=KEY=VALUE` sets an environment variable, and `ip=ADDRESS/PREFIX` the network address. `run.sh` exits with the program's status; a CPU exception, including a thread overflowing its stack, reports 70, an abort or panic 71, and a QEMU failure 125. The target aborts on panic, so a panic in any thread ends the program.
 
-`./test.sh [--release]` runs the `net` crate's protocol tests on the host (`cargo test -p net`), then boots each example and checks its status:
+`./test.sh [--release]` runs the protocol tests on the host (`cargo test -p base-kernel-net`), then boots each example and checks its status:
 
-- `hello` (`-p kernel`): arguments, environment, allocation, entropy, sleeping and clocks.
-- `threads` (`-p kernel`), on 1 to 8 CPUs: placement on every CPU, contended mutexes, channels, condition variables and their timeouts, concurrent sleeps, barriers, thread-locals, 2,000 sequential and 3,200 concurrent thread creations, and a large requested stack.
-- `overflow` (`-p kernel`): a thread overflowing its stack faults on its guard page.
+- `hello` (`-p base-kernel-system`): arguments, environment, allocation, entropy, sleeping and clocks.
+- `threads` (`-p base-kernel-system`), on 1 to 8 CPUs: placement on every CPU, contended mutexes, channels, condition variables and their timeouts, concurrent sleeps, barriers, thread-locals, 2,000 sequential and 3,200 concurrent thread creations, and a large requested stack.
+- `overflow` (`-p base-kernel-system`): a thread overflowing its stack faults on its guard page.
 - `smoke`: Native's tasks, timers and shutdown, with tasks running on every CPU.
 - `network`, on 1 and 4 CPUs, when the `bktap0` tap device exists (see [Benchmark](#benchmark) to create it): the image answers ARP and 700 pings, small and full-size, and ignores fragmented ones, which it cannot reassemble.
 

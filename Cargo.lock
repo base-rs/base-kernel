@@ -201,12 +201,12 @@ checksum = "029955f4d9aaab2cddb9d338ff89e1e28526dbefea61837c1326dccaa36e57fb"
 
 [[package]]
 name = "base-kernel"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
+ "base-kernel-system",
  "base-scheduler",
  "base-scheduler-iouring",
  "base-scheduler-native",
- "kernel",
  "libc",
 ]
 
@@ -216,6 +216,20 @@ version = "0.0.0"
 dependencies = [
  "bake",
  "base-project",
+]
+
+[[package]]
+name = "base-kernel-net"
+version = "0.1.0"
+
+[[package]]
+name = "base-kernel-system"
+version = "0.1.0"
+dependencies = [
+ "base-kernel-net",
+ "hermit-abi",
+ "spin",
+ "talc",
 ]
 
 [[package]]
@@ -667,16 +681,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "kernel"
-version = "0.0.0"
-dependencies = [
- "hermit-abi",
- "net",
- "spin",
- "talc",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -759,10 +763,6 @@ dependencies = [
  "adler2",
  "simd-adler32",
 ]
-
-[[package]]
-name = "net"
-version = "0.0.0"
 
 [[package]]
 name = "nu-ansi-term"

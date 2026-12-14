@@ -7,9 +7,9 @@
 //!
 //! The first driver owns the network shard, if the image has one: its turn polls the shard, and before parking asks the device to interrupt, so that a frame arriving meanwhile unparks it. Sockets and packet handles arrive with the next milestones; until then the selector has no operations, so closing it retires everything at once.
 
+use base_kernel_system::shard::Shard;
+use base_kernel_system::thread::{self, Thread, scheduler};
 use base_scheduler_native::{Selector, SelectorDriver, SelectorWorker};
-use kernel::shard::Shard;
-use kernel::thread::{self, Thread, scheduler};
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
@@ -50,7 +50,7 @@ pub struct KernelSelector {
 impl KernelSelector {
     /// A selector with one driver for each of `workers` Native workers. The first driver takes the network shard, if there is one.
     pub fn with_workers(workers: usize) -> (Self, Vec<KernelDriver>) {
-        let mut shard = kernel::shard::take();
+        let mut shard = base_kernel_system::shard::take();
         let closed = Arc::new(AtomicBool::new(false));
         let drivers: Vec<Arc<DriverShared>> = (0..workers)
             .map(|_| {
@@ -151,7 +151,7 @@ impl SelectorWorker for KernelWorker {
             return Ok(shared.closed.load(Ordering::Acquire));
         }
         let deadline = timeout.map(|timeout| {
-            kernel::time::monotonic_nanoseconds()
+            base_kernel_system::time::monotonic_nanoseconds()
                 .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
         });
         // Returns early after a wake-up or a device interrupt, including one that raced the checks above, since `unpark` before `park` makes `park` return at once.

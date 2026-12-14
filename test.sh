@@ -57,19 +57,19 @@ TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
 ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
 
 # The protocols, on the host.
-if cargo test -q -p net >/dev/null 2>&1; then
+if cargo test -q -p base-kernel-net >/dev/null 2>&1; then
 	echo "ok   net: protocol tests on the host"
 else
-	echo "FAIL net: protocol tests on the host (cargo test -p net)"
+	echo "FAIL net: protocol tests on the host (cargo test -p base-kernel-net)"
 	failures=$((failures + 1))
 fi
 
-expect 0 1 kernel hello first second
-expect 0 4 kernel hello
+expect 0 1 base-kernel-system hello first second
+expect 0 4 base-kernel-system hello
 for cpus in 1 2 4 8; do
-	expect 0 "$cpus" kernel threads
+	expect 0 "$cpus" base-kernel-system threads
 done
-expect 70 2 kernel overflow
+expect 70 2 base-kernel-system overflow
 for cpus in 1 4 8; do
 	expect 0 "$cpus" base-kernel smoke
 done
