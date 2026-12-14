@@ -3,7 +3,7 @@
 
 //! virtio-net (virtio 1.x, section 5.1), with as many queue pairs as asked for and the device offers.
 //!
-//! The driver posts buffers and returns used ones; it has no protocol knowledge. Every frame is preceded by a 12-byte `virtio_net_hdr`, which is zero for transmission since no offloads are negotiated yet.
+//! The driver posts buffers and returns used ones; it has no protocol knowledge. Every frame is preceded by a 12-byte `virtio_net_hdr`. With `VIRTIO_NET_F_CSUM`, a transmitted frame's header can ask the device to complete its TCP or UDP checksum; with `VIRTIO_NET_F_GUEST_CSUM`, a received frame's header says whether the device verified its checksum, or that it has none yet, coming from the host, which then needs no verifying.
 //!
 //! With `VIRTIO_NET_F_MQ`, the device has up to `max_virtqueue_pairs` receive and transmit queue pairs, of which the driver enables some through the control queue; each pair is a `QueuePair`, for one shard of the network, raising its own MSI-X entry. Which pair the device delivers a frame to is its choice: a tap device sends a flow's frames to the queue that last transmitted on it, or else by a hash of the flow.
 
@@ -14,6 +14,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::read_volatile;
 
+/// The device completes transmitted frames' checksums.
+const FEATURE_CHECKSUM: u64 = 1 << 0;
+/// Received frames' headers say whether their checksums need verifying.
+const FEATURE_GUEST_CHECKSUM: u64 = 1 << 1;
 const FEATURE_MAC: u64 = 1 << 5;
 const FEATURE_CONTROL_QUEUE: u64 = 1 << 17;
 const FEATURE_MULTIQUEUE: u64 = 1 << 22;
@@ -24,6 +28,10 @@ const CONTROL_MULTIQUEUE: u8 = 4;
 const CONTROL_MULTIQUEUE_PAIRS_SET: u8 = 0;
 const CONTROL_OK: u8 = 0;
 const HEADER_LENGTH: usize = 12;
+/// In the header's flags: the checksum is to be completed from `csum_start`, at `csum_offset` (offsets 6 and 8).
+const HEADER_NEEDS_CHECKSUM: u8 = 1;
+/// In a received header's flags: the device verified the checksum.
+const HEADER_DATA_VALID: u8 = 2;
 /// Room for a 1514-byte frame and the header, without mergeable receive buffers.
 const BUFFER_SIZE: u32 = 2048;
 const QUEUE_SIZE: u16 = 256;
@@ -48,6 +56,9 @@ pub struct QueuePair {
     free: Vec<u16>,
     /// Transmit buffers posted since the last `flush`.
     pending: bool,
+    /// Whether the device completes transmitted checksums, and says which received ones need no verifying.
+    checksums: bool,
+    verifies: bool,
 }
 
 /// Allocate queue `index` of at most `size` entries, with buffers of `buffer_size` bytes, and enable it, raising MSI-X entry `entry`.
@@ -82,6 +93,8 @@ impl VirtioNet {
         let transport = Transport::new(function).ok_or("the device lacks a virtio capability")?;
         let wanted = FEATURE_VERSION_1
             | FEATURE_MAC
+            | FEATURE_CHECKSUM
+            | FEATURE_GUEST_CHECKSUM
             | if pairs > 1 {
                 FEATURE_CONTROL_QUEUE | FEATURE_MULTIQUEUE
             } else {
@@ -163,6 +176,8 @@ impl VirtioNet {
                     transmit,
                     free,
                     pending: false,
+                    checksums: features & FEATURE_CHECKSUM != 0,
+                    verifies: features & FEATURE_GUEST_CHECKSUM != 0,
                 }
             })
             .collect();
@@ -211,11 +226,11 @@ impl QueuePair {
         self.transport.route(self.entry, apic_id, vector)
     }
 
-    /// Hand up to `limit` received frames to `handle`, with a transmitter for any answers, and return the receive buffers to the device. Returns how many frames were received.
+    /// Hand up to `limit` received frames to `handle`, with whether their TCP or UDP checksums need no verifying, and a transmitter for any answers; and return the receive buffers to the device. Returns how many frames were received.
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], &mut Transmitter<'_>),
+        mut handle: impl FnMut(&[u8], bool, &mut Transmitter<'_>),
     ) -> usize {
         let mut count = 0;
         while count < limit {
@@ -226,12 +241,15 @@ impl QueuePair {
             let buffer = self.receive.buffer(used.index);
             // The device-written buffer is not touched by the device again until it is posted below.
             let frame = buffer.get(HEADER_LENGTH..length).unwrap_or(&[]);
+            let verified =
+                self.verifies && buffer[0] & (HEADER_NEEDS_CHECKSUM | HEADER_DATA_VALID) != 0;
             let mut transmitter = Transmitter {
                 queue: &mut self.transmit,
                 free: &mut self.free,
                 pending: &mut self.pending,
+                checksums: self.checksums,
             };
-            handle(frame, &mut transmitter);
+            handle(frame, verified, &mut transmitter);
             self.receive.post(used.index, 0);
             count += 1;
         }
@@ -247,6 +265,7 @@ impl QueuePair {
             queue: &mut self.transmit,
             free: &mut self.free,
             pending: &mut self.pending,
+            checksums: self.checksums,
         }
     }
 
@@ -301,16 +320,47 @@ pub struct Transmitter<'a> {
     queue: &'a mut Queue,
     free: &'a mut Vec<u16>,
     pending: &'a mut bool,
+    checksums: bool,
 }
 
 impl Transmitter<'_> {
+    /// Whether the device completes checksums (see `send_checksummed`).
+    pub fn completes_checksums(&self) -> bool {
+        self.checksums
+    }
+
+    /// Transmit a frame as `send` does, asking the device to complete the checksum of the segment `start` bytes in, at `offset` bytes into it, where `write` left the sum of its pseudo-header. Only for a device that `completes_checksums`.
+    pub fn send_checksummed(
+        &mut self,
+        start: usize,
+        offset: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        debug_assert!(self.checksums);
+        self.post(write, |header| {
+            header[0] = HEADER_NEEDS_CHECKSUM;
+            header[6..8].copy_from_slice(&(start as u16).to_le_bytes());
+            header[8..10].copy_from_slice(&(offset as u16).to_le_bytes());
+        })
+    }
+
     /// Transmit the frame that `write` writes into the buffer it is given (up to 1514 bytes), returning its length; `write` returning `None` sends nothing. Returns `false` if no transmit buffer is free.
     pub fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
+        self.post(write, |_| {})
+    }
+
+    /// Post the frame `write` writes, after a header that `header` fills in from zeros.
+    fn post(
+        &mut self,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+        header: impl FnOnce(&mut [u8]),
+    ) -> bool {
         let Some(index) = self.free.pop() else {
             return false;
         };
         let buffer = self.queue.buffer(index);
         buffer[..HEADER_LENGTH].fill(0);
+        header(&mut buffer[..HEADER_LENGTH]);
         match write(&mut buffer[HEADER_LENGTH..]) {
             Some(length) => {
                 self.queue.post(index, (HEADER_LENGTH + length) as u32);

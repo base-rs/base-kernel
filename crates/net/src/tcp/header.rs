@@ -10,6 +10,8 @@ use crate::ipv4::{Address, PROTOCOL_TCP};
 
 /// The length of a header without options.
 pub const HEADER_LENGTH: usize = 20;
+/// Where the checksum is in the header.
+pub const CHECKSUM_OFFSET: usize = 16;
 /// The longest header: the data offset counts 32-bit words in four bits.
 pub const HEADER_LIMIT: usize = 60;
 
@@ -146,12 +148,15 @@ impl Header {
 
     /// Parse and verify `segment`, sent from `source` to `destination`, returning its header and payload.
     pub fn parse(source: Address, destination: Address, segment: &[u8]) -> Option<(Self, &[u8])> {
+        let parsed = Self::parse_verified(segment)?;
+        (segment_checksum(source, destination, &[segment]) == 0).then_some(parsed)
+    }
+
+    /// Parse `segment`, whose checksum a device has verified, or which never had one, coming from the host: returning its header and payload.
+    pub fn parse_verified(segment: &[u8]) -> Option<(Self, &[u8])> {
         let fixed = segment.first_chunk::<HEADER_LENGTH>()?;
         let length = usize::from(fixed[12] >> 4) * 4;
         if length < HEADER_LENGTH || length > segment.len() {
-            return None;
-        }
-        if segment_checksum(source, destination, &[segment]) != 0 {
             return None;
         }
         let header = Self {
@@ -174,6 +179,32 @@ impl Header {
         destination: Address,
         payload: &[&[u8]],
     ) {
+        self.write_fields(bytes);
+        let header = &mut bytes[..self.length()];
+        assert!(payload.len() <= 3, "a payload has at most three pieces");
+        let sum = {
+            let mut pieces = [&header[..]; 4];
+            pieces[1..=payload.len()].copy_from_slice(payload);
+            segment_checksum(source, destination, &pieces[..=payload.len()])
+        };
+        header[16..18].copy_from_slice(&sum.to_be_bytes());
+    }
+
+    /// Write the header at the start of `bytes`, for a segment of `length` bytes in all, with the sum of its pseudo-header where the checksum goes, for a device or `checksum::complete` to finish (at `CHECKSUM_OFFSET`).
+    pub fn write_partial(
+        &self,
+        bytes: &mut [u8],
+        source: Address,
+        destination: Address,
+        length: usize,
+    ) {
+        self.write_fields(bytes);
+        let sum = checksum::pseudo_header(source.0, destination.0, PROTOCOL_TCP, length);
+        bytes[16..18].copy_from_slice(&sum.to_be_bytes());
+    }
+
+    /// Write the header's fields at the start of `bytes`, with a zero checksum.
+    fn write_fields(&self, bytes: &mut [u8]) {
         let length = self.length();
         let header = &mut bytes[..length];
         header[0..2].copy_from_slice(&self.source_port.to_be_bytes());
@@ -185,13 +216,6 @@ impl Header {
         header[14..16].copy_from_slice(&self.window.to_be_bytes());
         header[16..20].copy_from_slice(&[0; 4]);
         self.options.write(&mut header[HEADER_LENGTH..]);
-        assert!(payload.len() <= 3, "a payload has at most three pieces");
-        let sum = {
-            let mut pieces = [&header[..]; 4];
-            pieces[1..=payload.len()].copy_from_slice(payload);
-            segment_checksum(source, destination, &pieces[..=payload.len()])
-        };
-        header[16..18].copy_from_slice(&sum.to_be_bytes());
     }
 }
 

@@ -45,8 +45,8 @@ pub struct Shard {
     woken: Vec<Waker>,
 }
 
-/// A frame a shard received for others, with where it goes.
-type Forward = (Steering, Vec<u8>);
+/// A frame a shard received for others, with where it goes, and whether its checksum needs no verifying.
+type Forward = (Steering, Vec<u8>, bool);
 
 /// Shard `index` of `count`.
 fn shard(
@@ -79,6 +79,24 @@ impl FrameSink for Sink<'_, '_> {
         self.0
             .as_mut()
             .is_some_and(|transmitter| transmitter.send(write))
+    }
+
+    fn send_checksummed(
+        &mut self,
+        start: usize,
+        offset: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        match &mut self.0 {
+            Some(transmitter) if transmitter.completes_checksums() => {
+                transmitter.send_checksummed(start, offset, write)
+            }
+            _ => self.send(|frame| {
+                let length = write(frame)?;
+                base_kernel_net::checksum::complete(&mut frame[..length], start, offset);
+                Some(length)
+            }),
+        }
     }
 }
 
@@ -151,21 +169,37 @@ pub fn poll(index: usize, wakers: &mut Vec<Waker>) -> bool {
     let mut forwards = Vec::new();
     let received = with(index, |shard| shard.poll(wakers, &mut forwards));
     FORWARDED.fetch_add(forwards.len() as u64, Ordering::Relaxed);
-    for (steering, frame) in forwards {
-        forward(index, steering, &frame, wakers);
+    for (steering, frame, verified) in forwards {
+        forward(index, steering, &frame, verified, wakers);
     }
     received
 }
 
+/// Have `stack` handle `frame` as received, trusting its checksum if `verified`.
+fn receive_into(
+    stack: &mut Stack,
+    frame: &[u8],
+    verified: bool,
+    now: u64,
+    sink: &mut Sink<'_, '_>,
+    wakers: &mut Vec<Waker>,
+) {
+    if verified {
+        stack.receive_verified(frame, now, sink, wakers);
+    } else {
+        stack.receive(frame, now, sink, wakers);
+    }
+}
+
 /// Have `shard` handle `frame` as received, transmitting any answer on its own queue.
-fn receive(shard: &mut Shard, frame: &[u8], wakers: &mut Vec<Waker>) {
-    shard.transmit(|stack, now, sink| stack.receive(frame, now, sink, wakers));
+fn receive(shard: &mut Shard, frame: &[u8], verified: bool, wakers: &mut Vec<Waker>) {
+    shard.transmit(|stack, now, sink| receive_into(stack, frame, verified, now, sink, wakers));
 }
 
 /// Hand `frame`, which shard `from` received, to the shards `steering` names.
-fn forward(from: usize, steering: Steering, frame: &[u8], wakers: &mut Vec<Waker>) {
+fn forward(from: usize, steering: Steering, frame: &[u8], verified: bool, wakers: &mut Vec<Waker>) {
     match steering {
-        Steering::Here => with(from, |shard| receive(shard, frame, wakers)),
+        Steering::Here => with(from, |shard| receive(shard, frame, verified, wakers)),
         Steering::Everywhere => {
             for index in (0..count()).filter(|&index| index != from) {
                 with(index, |shard| {
@@ -173,7 +207,7 @@ fn forward(from: usize, steering: Steering, frame: &[u8], wakers: &mut Vec<Waker
                 });
             }
         }
-        Steering::Shard(index) => with(index, |shard| receive(shard, frame, wakers)),
+        Steering::Shard(index) => with(index, |shard| receive(shard, frame, verified, wakers)),
         Steering::Connection {
             local,
             remote,
@@ -185,7 +219,7 @@ fn forward(from: usize, steering: Steering, frame: &[u8], wakers: &mut Vec<Waker
                 let delivered = with(index, |shard| {
                     let owns = shard.stack.has_tcp_connection(local, remote);
                     if owns {
-                        receive(shard, frame, wakers);
+                        receive(shard, frame, verified, wakers);
                     }
                     owns
                 });
@@ -193,7 +227,7 @@ fn forward(from: usize, steering: Steering, frame: &[u8], wakers: &mut Vec<Waker
                     return;
                 }
             }
-            with(from, |shard| receive(shard, frame, wakers));
+            with(from, |shard| receive(shard, frame, verified, wakers));
         }
     }
 }
@@ -317,13 +351,14 @@ impl Shard {
         if stack.is_blocked() {
             stack.retry_blocked(now, &mut Sink(Some(&mut device.transmitter())));
         }
-        let received = device.receive(BATCH, |frame, transmitter| {
+        let received = device.receive(BATCH, |frame, verified, transmitter| {
             let steering = stack.steer(frame);
             if matches!(steering, Steering::Here | Steering::Everywhere) {
-                stack.receive(frame, now, &mut Sink(Some(transmitter)), wakers);
+                let sink = &mut Sink(Some(transmitter));
+                receive_into(stack, frame, verified, now, sink, wakers);
             }
             if steering != Steering::Here {
-                forwards.push((steering, frame.to_vec()));
+                forwards.push((steering, frame.to_vec(), verified));
             }
         });
         if due {
