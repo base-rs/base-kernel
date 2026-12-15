@@ -8,7 +8,7 @@ pub mod header;
 mod sequence;
 mod sockets;
 
-pub use connection::{Connection, State};
+pub use connection::{Connection, State, Statistics};
 pub use header::{Flags, Header, Options};
 pub use sequence::Sequence;
 pub use sockets::{Emit, Output, Owner, Shutdown, SocketId, TcpSockets};

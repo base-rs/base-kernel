@@ -4,6 +4,8 @@
 use super::*;
 use alloc::vec;
 
+mod simulation;
+
 const CLIENT: SocketAddrV4 = SocketAddrV4::new(core::net::Ipv4Addr::new(10, 77, 0, 1), 40_000);
 const SERVER: SocketAddrV4 = SocketAddrV4::new(core::net::Ipv4Addr::new(10, 77, 0, 2), 80);
 /// Initial sequence numbers near the wrap, so that every test crosses it.
@@ -485,7 +487,11 @@ fn reassembles_segments_that_arrive_out_of_order() {
     assert!(segments[3].0.flags.contains(Flags::FIN));
     // The last two, then the first, then a duplicate of the last, then the second.
     deliver(&mut server, &segments[2..], 0);
-    assert_eq!(server.out_of_order.len(), 2);
+    assert_eq!(
+        server.out_of_order.len(),
+        1,
+        "adjacent, so held as one range"
+    );
     assert!(!server.fin_received, "the FIN waits for the data before it");
     let duplicates = emitted(&mut server, 0);
     assert_eq!(duplicates.len(), 1);
@@ -521,6 +527,20 @@ fn reassembles_segments_that_arrive_out_of_order() {
     server.receive(&middle, &payload[5..15], 0);
     server.receive(header, &payload[..20], 0);
     assert_eq!(read_all(&mut server).len(), 30);
+    // A held range that in-order data covers entirely adds nothing.
+    let (mut client, mut server) = pair();
+    client.write([&[6; 30][..]]).unwrap();
+    client.set_nodelay(true);
+    let whole = emitted(&mut client, 0);
+    let (header, payload) = &whole[0];
+    let inner = Header {
+        sequence: header.sequence + 10,
+        ..*header
+    };
+    server.receive(&inner, &payload[10..15], 0);
+    server.receive(header, payload, 0);
+    assert!(server.out_of_order.is_empty());
+    assert_eq!(read_all(&mut server), [6; 30]);
 }
 
 #[test]
@@ -541,22 +561,72 @@ fn holds_a_bounded_number_of_segments_out_of_order() {
 }
 
 #[test]
-fn holds_no_more_out_of_order_than_the_window() {
+fn holds_out_of_order_data_as_merged_ranges() {
     let (_, mut server) = pair();
     let start = server.receive_next;
     let window = server.receive_window();
-    // Overlapping segments, each within the window, as large as segments received whole may be.
-    for index in 0..4 {
+    let at = |offset: usize, bytes: &[u8], server: &mut Connection| {
         let header = Header {
-            sequence: start + 1 + index,
+            sequence: start + offset as u32,
             acknowledgment: server.next,
             flags: Flags::ACK,
             window: 100,
             ..Header::default()
         };
-        server.receive(&header, &vec![0; window / 3], 0);
+        server.receive(&header, bytes, 0);
+    };
+    let ranges = |server: &Connection| {
+        server
+            .out_of_order
+            .iter()
+            .map(|(sequence, bytes)| {
+                (
+                    (*sequence - start) as usize,
+                    bytes.iter().copied().collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // Apart, then the next after the first, a retransmission within it, and one before the second that touches it.
+    at(10, &[1; 10], &mut server);
+    at(40, &[4; 10], &mut server);
+    at(20, &[2; 5], &mut server);
+    at(12, &[1; 3], &mut server);
+    at(35, &[3; 5], &mut server);
+    assert_eq!(
+        ranges(&server),
+        [
+            (10, [vec![1; 10], vec![2; 5]].concat()),
+            (35, [vec![3; 5], vec![4; 10]].concat())
+        ]
+    );
+    // One that bridges the two, overlapping both, makes one range.
+    at(24, &[9; 12], &mut server);
+    assert_eq!(
+        ranges(&server),
+        [(
+            10,
+            [
+                vec![1; 10],
+                vec![2; 5],
+                vec![9; 10],
+                vec![3; 5],
+                vec![4; 10]
+            ]
+            .concat()
+        )]
+    );
+    // However they overlap, what is held stays within the window.
+    for index in 0..4 {
+        at(1 + index, &vec![0; window / 3], &mut server);
     }
-    assert_eq!(server.out_of_order.len(), 3);
+    let held: usize = server
+        .out_of_order
+        .iter()
+        .map(|(_, bytes)| bytes.len())
+        .sum();
+    assert!(held <= window);
+    assert_eq!(server.out_of_order.len(), 1);
 }
 
 #[test]

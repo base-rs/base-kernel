@@ -11,6 +11,20 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::net::SocketAddrV4;
 
+/// What a connection has sent and how it recovered from loss, for diagnosis and for measuring the stack's behavior. More may be counted later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Statistics {
+    /// Segments carrying data, and those of them that carried data sent before; and their bytes.
+    pub data_segments: u64,
+    pub retransmitted_segments: u64,
+    pub data_bytes: u64,
+    pub retransmitted_bytes: u64,
+    /// Retransmission timeouts with data in flight, and recoveries begun on duplicate acknowledgments.
+    pub timeouts: u64,
+    pub fast_recoveries: u64,
+}
+
 /// The send and receive buffers' capacities, in bytes.
 pub const BUFFER: usize = 256 * 1024;
 /// The segment size assumed of a peer that does not say (RFC 9293, section 3.7.1).
@@ -111,7 +125,7 @@ pub struct Connection {
     scaling: bool,
     receive_buffer: VecDeque<u8>,
     /// Segments beyond `receive_next`, ordered, waiting for the gap before them to fill.
-    out_of_order: Vec<(Sequence, Vec<u8>)>,
+    out_of_order: Vec<(Sequence, VecDeque<u8>)>,
     /// Where the peer's FIN is, once it has arrived, possibly out of order.
     fin_at: Option<Sequence>,
     fin_received: bool,
@@ -154,6 +168,8 @@ pub struct Connection {
     recover: Option<Sequence>,
     /// Retransmit the first unacknowledged segment at once.
     retransmit_first: bool,
+
+    statistics: Statistics,
 
     // Closing.
     close_deadline: Option<u64>,
@@ -230,6 +246,7 @@ impl Connection {
             recovery: None,
             recover: None,
             retransmit_first: false,
+            statistics: Statistics::default(),
             close_deadline: None,
             orphaned: false,
             nodelay: false,
@@ -284,6 +301,11 @@ impl Connection {
             Some(shift) => self.send_shift = shift.min(14),
             None => self.receive_shift = 0,
         }
+    }
+
+    /// What the connection has sent, and how it recovered from loss.
+    pub fn statistics(&self) -> Statistics {
+        self.statistics
     }
 
     pub fn state(&self) -> State {
@@ -772,6 +794,7 @@ impl Connection {
                 self.recover = Some(self.high);
                 self.retransmit_first = true;
                 self.sample = None;
+                self.statistics.fast_recoveries += 1;
             }
         }
         if self.window_sequence < segment.sequence
@@ -887,25 +910,73 @@ impl Connection {
         }
     }
 
-    /// Keep a segment that arrived beyond a gap, in order, unless too many already wait, or more than the receive window's bytes.
+    /// Keep data that arrived beyond a gap, as disjoint ranges in order, merging it with those it touches or overlaps: so that the window of segments that follows a loss is one range, rather than one entry each, and what is held, being within the receive window and disjoint, never exceeds it. A merge keeps the largest range and copies into it only what lies outside it, at either end, so that small segments cost their own bytes however large the ranges they join. At most `OUT_OF_ORDER_LIMIT` ranges, and so holes, are kept; data that would make another is dropped.
     fn hold(&mut self, sequence: Sequence, data: &[u8]) {
-        // Segments trimmed to the window fit it unless they overlap; a host that receives segments whole may hold up to 64 KiB in each.
-        let held: usize = self.out_of_order.iter().map(|(_, bytes)| bytes.len()).sum();
-        // A retransmission of a segment already held adds nothing.
-        if self.out_of_order.len() == OUT_OF_ORDER_LIMIT
-            || held + data.len() > self.receive_window()
-            || self
-                .out_of_order
-                .iter()
-                .any(|(held, bytes)| *held == sequence && bytes.len() >= data.len())
-        {
+        let offset = |at: Sequence| (at - self.receive_next) as usize;
+        let (start, end) = (offset(sequence), offset(sequence) + data.len());
+        // The ranges from `first` to `last`, exclusive, touch or overlap the data.
+        let first = self
+            .out_of_order
+            .partition_point(|(at, bytes)| offset(*at) + bytes.len() < start);
+        let last = self
+            .out_of_order
+            .partition_point(|(at, _)| offset(*at) <= end);
+        if first == last {
+            if self.out_of_order.len() < OUT_OF_ORDER_LIMIT {
+                self.out_of_order
+                    .insert(first, (sequence, data.iter().copied().collect()));
+            }
             return;
         }
-        let offset = |held: Sequence| held - self.receive_next;
-        let index = self
+        let pieces: Vec<(usize, VecDeque<u8>)> = self
             .out_of_order
-            .partition_point(|(held, _)| offset(*held) < offset(sequence));
-        self.out_of_order.insert(index, (sequence, data.to_vec()));
+            .drain(first..last)
+            .map(|(at, bytes)| (offset(at), bytes))
+            .collect();
+        let largest = (0..pieces.len())
+            .max_by_key(|&index| pieces[index].1.len())
+            .expect("a range touches the data");
+        let mut pieces = pieces;
+        let (base_start, mut base) = pieces.swap_remove(largest);
+        let base_end = base_start + base.len();
+        let merged_start = start.min(
+            pieces
+                .iter()
+                .map(|&(at, _)| at)
+                .fold(base_start, usize::min),
+        );
+        let merged_end = end.max(
+            pieces
+                .iter()
+                .map(|(at, bytes)| at + bytes.len())
+                .fold(base_end, usize::max),
+        );
+        // The bytes outside the base, from the data and the other ranges, which hold the same bytes where they overlap.
+        let outside = |from: usize, to: usize| {
+            let mut bytes = alloc::vec![0; to - from];
+            let mut place = |at: usize, source: &mut dyn Iterator<Item = u8>, length: usize| {
+                let (low, high) = (at.max(from), (at + length).min(to));
+                for (index, byte) in source
+                    .skip(low.saturating_sub(at))
+                    .take(high.saturating_sub(low))
+                    .enumerate()
+                {
+                    bytes[low - from + index] = byte;
+                }
+            };
+            place(start, &mut data.iter().copied(), data.len());
+            for (at, range) in &pieces {
+                place(*at, &mut range.iter().copied(), range.len());
+            }
+            bytes
+        };
+        let front = outside(merged_start, base_start);
+        let back = outside(base_end, merged_end);
+        base.extend(back);
+        base.extend(front.iter().copied());
+        base.rotate_right(front.len());
+        self.out_of_order
+            .insert(first, (self.receive_next + merged_start as u32, base));
     }
 
     /// Move held segments that the gap's filling has reached into the receive buffer. Returns whether any were.
@@ -917,7 +988,7 @@ impl Connection {
             let (sequence, data) = self.out_of_order.remove(0);
             let skip = (self.receive_next - sequence) as usize;
             if skip < data.len() {
-                self.receive_buffer.extend(&data[skip..]);
+                self.receive_buffer.extend(data.range(skip..));
                 self.receive_next = self.receive_next + (data.len() - skip) as u32;
             }
             filled = true;
@@ -1056,6 +1127,7 @@ impl Connection {
             };
             let header = self.header(self.unacknowledged, flags);
             if emit(&header, &pieces(&self.send_buffer, 0, length)) {
+                self.count_sent(self.unacknowledged, length);
                 self.retransmit_first = false;
                 self.acknowledged();
             }
@@ -1111,6 +1183,7 @@ impl Connection {
                 if !emit(&header, &pieces(&self.send_buffer, offset, length)) {
                     break;
                 }
+                self.count_sent(self.next, length);
                 self.acknowledged();
                 let end = self.next + (length + usize::from(fin)) as u32;
                 if self.sample.is_none() && self.next == self.high {
@@ -1160,6 +1233,20 @@ impl Connection {
         .min()
     }
 
+    /// Count a segment of `length` bytes of data from `sequence`, sent again if it starts before the highest sequence number sent.
+    fn count_sent(&mut self, sequence: Sequence, length: usize) {
+        if length == 0 {
+            return;
+        }
+        let statistics = &mut self.statistics;
+        statistics.data_segments += 1;
+        statistics.data_bytes += length as u64;
+        if sequence < self.high {
+            statistics.retransmitted_segments += 1;
+            statistics.retransmitted_bytes += length.min((self.high - sequence) as usize) as u64;
+        }
+    }
+
     /// Run the timers due at `now`: delayed acknowledgments, retransmission and window probes, and the end of TIME-WAIT or of an abandoned FIN-WAIT-2.
     pub fn poll(&mut self, now: u64) {
         if self.ack_deadline.is_some_and(|deadline| now >= deadline) {
@@ -1196,6 +1283,7 @@ impl Connection {
             }
             _ if self.high != self.unacknowledged => {
                 self.retransmissions += 1;
+                self.statistics.timeouts += 1;
                 if self.retransmissions > RETRANSMISSIONS {
                     self.error = Some(Error::TimedOut);
                     self.abort();
