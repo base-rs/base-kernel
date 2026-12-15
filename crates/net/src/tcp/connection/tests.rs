@@ -102,17 +102,15 @@ fn shakes_hands_and_negotiates_options() {
     assert_eq!(header.window, u16::MAX, "a SYN's window is not scaled");
     assert_eq!(
         header.options.timestamp,
-        Some(Timestamp {
-            value: CLIENT_ISS.0,
-            echo: 0
-        }),
-        "the clock starts from the initial sequence number"
+        Some(Timestamp { value: 0, echo: 0 }),
+        "the clock, from the offset the socket table sets, here none"
     );
     assert!(
         emitted(&mut client, 0).is_empty(),
         "one SYN until the timer expires"
     );
     let mut server = Connection::accept(SERVER, CLIENT, header, SERVER_ISS, 9000);
+    server.set_timestamp_offset(7);
     assert_eq!(server.connected(), Ok(false));
     let syn_ack = emitted(&mut server, 0);
     let (reply, _) = &syn_ack[0];
@@ -121,10 +119,7 @@ fn shakes_hands_and_negotiates_options() {
     assert_eq!(reply.options.maximum_segment_size, Some(9000));
     assert_eq!(
         reply.options.timestamp,
-        Some(Timestamp {
-            value: SERVER_ISS.0,
-            echo: CLIENT_ISS.0
-        })
+        Some(Timestamp { value: 7, echo: 0 })
     );
     deliver(&mut client, &syn_ack, 1_000);
     assert_eq!(client.connected(), Ok(true));
@@ -133,7 +128,7 @@ fn shakes_hands_and_negotiates_options() {
     assert_eq!(server.segment_size, SEGMENT - TIMESTAMP_LENGTH);
     let ack = emitted(&mut client, 1_000);
     assert_eq!(ack[0].0.flags, Flags::ACK);
-    assert_eq!(ack[0].0.options.timestamp.unwrap().echo, SERVER_ISS.0);
+    assert_eq!(ack[0].0.options.timestamp.unwrap().echo, 7);
     deliver(&mut server, &ack, 2_000);
     assert_eq!(server.connected(), Ok(true));
     assert_eq!(client.smoothed, Some(1_000), "the SYN was timed");
@@ -176,7 +171,7 @@ fn echoes_the_latest_timestamp_and_rejects_older_ones() {
     client.write([&b"one"[..]]).unwrap();
     let first = emitted(&mut client, 5 * TIMESTAMP_TICK);
     let stamp = first[0].0.options.timestamp.unwrap().value;
-    assert_eq!(stamp, CLIENT_ISS.0 + 5);
+    assert_eq!(stamp, 5);
     deliver(&mut server, &first, 5 * TIMESTAMP_TICK);
     assert_eq!(server.recent, stamp);
     let delayed = server.next_deadline().unwrap();
@@ -232,7 +227,9 @@ fn forgets_a_timestamp_after_24_days() {
     let first = emitted(&mut client, 0);
     deliver(&mut server, &first, 0);
     let recent = server.recent;
-    // Long idle, the peer's clock may have wrapped past what was recorded: its next segment is taken, and its timestamp recorded.
+    server.poll(server.next_deadline().unwrap());
+    emitted(&mut server, ACK_DELAY);
+    // Long idle, the peer's clock may have wrapped past what was recorded: its next segment is taken, and its timestamp, at the window's left edge, recorded.
     let much_later = Header {
         sequence: first[0].0.sequence + 3,
         options: Options {
@@ -247,6 +244,45 @@ fn forgets_a_timestamp_after_24_days() {
     server.receive(&much_later, b"two", TIMESTAMP_LIFETIME);
     assert_eq!(read_all(&mut server), b"onetwo");
     assert_eq!(server.recent, recent.wrapping_sub(1_000));
+}
+
+#[test]
+fn takes_the_handshakes_timestamp_however_long_the_machine_has_run() {
+    // Booted 25 days ago: the timestamp the SYN brought has only just been recorded, so a connection's start reordered is not mistaken for an old duplicate.
+    let boot = 25 * 24 * 3_600 * 1_000_000_000;
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    let syn = emitted(&mut client, boot);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT);
+    deliver(&mut client, &emitted(&mut server, boot), boot);
+    deliver(&mut server, &emitted(&mut client, boot), boot);
+    client.set_nodelay(true);
+    client.write([&b"first"[..]]).unwrap();
+    let first = emitted(&mut client, boot + TIMESTAMP_TICK);
+    client.write([&b"second"[..]]).unwrap();
+    let second = emitted(&mut client, boot + 2 * TIMESTAMP_TICK);
+    deliver(&mut server, &second, boot + 3 * TIMESTAMP_TICK);
+    assert_eq!(
+        server.recent,
+        syn[0].0.options.timestamp.unwrap().value,
+        "held data's timestamp is not the latest"
+    );
+    deliver(&mut server, &first, boot + 3 * TIMESTAMP_TICK);
+    assert_eq!(read_all(&mut server), b"firstsecond");
+}
+
+#[test]
+fn takes_no_timestamp_from_a_segment_whose_acknowledgment_is_refused() {
+    let (mut client, mut server) = pair_with(true);
+    client.set_nodelay(true);
+    client.write([&b"one"[..]]).unwrap();
+    let mut first = emitted(&mut client, TIMESTAMP_TICK);
+    let recent = server.recent;
+    // In sequence, but acknowledging what the server never sent, and from a far future: refused, and its timestamp not taken.
+    first[0].0.acknowledgment = server.high + 1_000;
+    first[0].0.options.timestamp.as_mut().unwrap().value = recent.wrapping_add(1 << 30);
+    deliver(&mut server, &first, TIMESTAMP_TICK);
+    assert_eq!(server.recent, recent);
+    assert!(read_all(&mut server).is_empty());
 }
 
 #[test]
@@ -281,9 +317,17 @@ fn measures_retransmissions_by_their_timestamps() {
     deliver(&mut server, &again, timeout);
     server.poll(server.next_deadline().unwrap());
     let mut acknowledgment = emitted(&mut server, timeout);
+    let before = (client.smoothed, client.variation);
+    // Nor does an echo of zero, as a peer that echoes nothing sends, which would otherwise seem hours old; it still acknowledges.
+    let mut zero = acknowledgment.clone();
+    zero[0].0.options.timestamp.as_mut().unwrap().echo = 0;
+    zero[0].0.acknowledgment = client.unacknowledged + 1;
+    deliver(&mut client, &zero, timeout + TIMESTAMP_TICK);
+    assert_eq!((client.smoothed, client.variation), before);
+    assert_eq!(client.retransmissions, 0, "it acknowledged data");
+    client.retransmissions = 1;
     let stamp = acknowledgment[0].0.options.timestamp.as_mut().unwrap();
     stamp.echo = stamp.echo.wrapping_add(1_000_000);
-    let before = (client.smoothed, client.variation);
     deliver(&mut client, &acknowledgment, timeout + TIMESTAMP_TICK);
     assert_eq!((client.smoothed, client.variation), before);
     assert_eq!(

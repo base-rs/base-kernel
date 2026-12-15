@@ -130,12 +130,12 @@ pub struct Connection {
     receive_shift: u8,
     /// Whether the peer's SYN offered window scaling, so that ours may.
     scaling: bool,
-    /// Whether this side offers timestamps, and whether both sides send them (RFC 7323, section 3); this side's clock's offset from the monotonic one, in ticks, which is the initial sequence number, so that it reveals nothing; and the peer's latest timestamp in sequence (TS.Recent), with when it was recorded, and the acknowledgment last sent (Last.ACK.sent), which decide which segments may update it (section 4.3).
+    /// Whether this side offers timestamps, and whether both sides send them (RFC 7323, section 3); this side's clock's offset from the monotonic one, in ticks (`set_timestamp_offset`); and the peer's latest timestamp in sequence (TS.Recent), with when it was recorded, `None` for its SYN's, and the acknowledgment last sent (Last.ACK.sent), which decide which segments may update it (section 4.3).
     offer_timestamps: bool,
     timestamps: bool,
     timestamp_offset: u32,
     recent: u32,
-    recent_at: u64,
+    recent_at: Option<u64>,
     last_acknowledgment: Sequence,
     receive_buffer: VecDeque<u8>,
     /// Segments beyond `receive_next`, ordered, waiting for the gap before them to fill.
@@ -236,9 +236,9 @@ impl Connection {
             scaling: false,
             offer_timestamps: true,
             timestamps: false,
-            timestamp_offset: initial_send.0,
+            timestamp_offset: 0,
             recent: 0,
-            recent_at: 0,
+            recent_at: None,
             last_acknowledgment: Sequence(0),
             receive_buffer: VecDeque::new(),
             out_of_order: Vec::new(),
@@ -327,6 +327,11 @@ impl Connection {
             Some(shift) => self.send_shift = shift.min(14),
             None => self.receive_shift = 0,
         }
+    }
+
+    /// Offset this side's timestamp clock by `offset` ticks, before the connection sends anything: a keyed hash of its addresses, so that timestamps reveal nothing of the machine's clock, and its connections' clocks cannot be compared (RFC 7323, section 7), as `TcpSockets` sets it.
+    pub fn set_timestamp_offset(&mut self, offset: u32) {
+        self.timestamp_offset = offset;
     }
 
     /// What the connection has sent, and how it recovered from loss.
@@ -619,6 +624,19 @@ impl Connection {
         let length = payload.len()
             + usize::from(flags.contains(Flags::SYN))
             + usize::from(flags.contains(Flags::FIN));
+        // Protection against wrapped sequence numbers (RFC 7323, section 5.3), before the sequence number is judged: a segment whose timestamp is older than the peer's latest is an old duplicate, unless that latest is too old to compare with; a reset is judged by its sequence number alone. A segment without a timestamp is taken, as Linux takes it, though section 3.2 would drop it.
+        if let Some(timestamp) = segment.options.timestamp.filter(|_| self.timestamps)
+            && self.recent_valid(now)
+            && (timestamp.value.wrapping_sub(self.recent) as i32) < 0
+            && !flags.contains(Flags::RST)
+        {
+            if length > 0 {
+                self.ack_pending = true;
+            } else {
+                self.acknowledge_invalid(now);
+            }
+            return;
+        }
         if !self.acceptable(segment.sequence, length) {
             if !flags.contains(Flags::RST) {
                 // A closed window accepts no data, but must still take acknowledgments (RFC 9293, section 3.10.7.4).
@@ -642,29 +660,6 @@ impl Connection {
                 }
             }
             return;
-        }
-        if let Some(timestamp) = segment.options.timestamp.filter(|_| self.timestamps) {
-            // Protection against wrapped sequence numbers (RFC 7323, section 5.3): a segment whose timestamp is older than the peer's latest is an old duplicate, unless that latest is too old to compare with; a reset is judged by its sequence number alone.
-            let valid = now.saturating_sub(self.recent_at) < TIMESTAMP_LIFETIME;
-            if valid
-                && (timestamp.value.wrapping_sub(self.recent) as i32) < 0
-                && !flags.contains(Flags::RST)
-            {
-                if length > 0 {
-                    self.ack_pending = true;
-                } else {
-                    self.acknowledge_invalid(now);
-                }
-                return;
-            }
-            // The latest timestamp of a segment that reaches the left edge of the window, which acknowledgments echo (section 4.3).
-            if !valid
-                || (segment.sequence <= self.last_acknowledgment
-                    && (timestamp.value.wrapping_sub(self.recent) as i32) >= 0)
-            {
-                self.recent = timestamp.value;
-                self.recent_at = now;
-            }
         }
         if flags.contains(Flags::RST) {
             // Only a reset at exactly the next sequence number is believed; others in the window are challenged (RFC 5961, section 3).
@@ -699,6 +694,14 @@ impl Connection {
         if !self.receive_acknowledgment(segment, payload, now) || self.state == State::Closed {
             return;
         }
+        // The timestamp of an accepted segment that reaches the window's left edge is the latest, which acknowledgments echo (section 4.3), as long as it is no older than the last, or that has expired.
+        if let Some(timestamp) = segment.options.timestamp.filter(|_| self.timestamps)
+            && segment.sequence <= self.last_acknowledgment
+            && (!self.recent_valid(now) || (timestamp.value.wrapping_sub(self.recent) as i32) >= 0)
+        {
+            self.recent = timestamp.value;
+            self.recent_at = Some(now);
+        }
         self.receive_payload(segment, payload, now);
     }
 
@@ -725,7 +728,12 @@ impl Connection {
         self.synchronize(segment);
         self.ack_pending = true;
         if flags.contains(Flags::ACK) {
-            self.acknowledge(acknowledgment, None, now);
+            let echo = segment
+                .options
+                .timestamp
+                .filter(|_| self.timestamps)
+                .map(|timestamp| timestamp.echo);
+            self.acknowledge(acknowledgment, echo, now);
             self.state = State::Established;
         } else {
             // Both sides opened at once: answer with a SYN-ACK.
@@ -755,11 +763,13 @@ impl Connection {
             self.sample = None;
         } else if let Some(echo) = echo
             && self.retransmissions > 0
+            && echo != 0
         {
-            // After a retransmission, which Karn's algorithm leaves unmeasured, the timestamp the acknowledgment echoes says which transmission it answers (RFC 7323, section 4).
+            // After a retransmission, which Karn's algorithm leaves unmeasured, the timestamp the acknowledgment echoes says which transmission it answers (RFC 7323, section 4): unless it is zero, as a peer that echoes nothing sends, or from beyond this side's clock or the longest timeout, which no echo of its own could be.
             let ticks = self.timestamp(now).wrapping_sub(echo);
-            if (ticks as i32) >= 0 {
-                self.measure(u64::from(ticks) * TIMESTAMP_TICK);
+            let round_trip = u64::from(ticks) * TIMESTAMP_TICK;
+            if (ticks as i32) >= 0 && round_trip <= MAXIMUM_TIMEOUT {
+                self.measure(round_trip);
             }
         }
         self.retransmissions = 0;
@@ -1109,6 +1119,12 @@ impl Connection {
     }
 
     /// A segment carrying an acknowledgment was sent.
+    /// Whether TS.Recent may still be compared with: recorded less than 24 days ago (RFC 7323, section 5.5).
+    fn recent_valid(&self, now: u64) -> bool {
+        self.recent_at
+            .is_none_or(|at| now.saturating_sub(at) < TIMESTAMP_LIFETIME)
+    }
+
     /// This side's timestamp clock at `now`.
     fn timestamp(&self, now: u64) -> u32 {
         ((now / TIMESTAMP_TICK) as u32).wrapping_add(self.timestamp_offset)
@@ -1132,7 +1148,6 @@ impl Connection {
                 acknowledgment: Sequence(0),
                 flags: Flags::RST,
                 window: 0,
-                options: Options::default(),
                 ..self.header(sequence, Flags::RST, now)
             };
             if emit(&header, &[]) {
