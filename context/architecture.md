@@ -226,14 +226,14 @@ Each milestone ends with something that runs in QEMU and a measurement or test t
    | echo 4096 B | 4 | 1 | 21,470 (43, 110) | 35,994 (26, 67) |
    | HTTP hello | 4 | 1 | 30,531 (30, 52) | 45,162 (20, 38) |
    | echo 64 B | 4 | 32 | 208,641 (145, 330) | 589,324 (49, 122) |
-   | echo 4096 B | 4 | 32 | 153,803 (186, 552) | 107,402 (165, 2,529) |
+   | echo 4096 B | 4 | 32 | 152,854 (186, 689) | 323,718 (96, 179) |
    | HTTP hello | 4 | 32 | 205,034 (147, 307) | 508,024 (57, 121) |
    | echo 64 B | 8 | 32 | 272,494 (79, 582) | 500,134 (44, 202) |
    | echo 64 B | 8 | 128 | 648,912 (163, 546) | 1,120,186 (87, 609) |
    | HTTP hello | 8 | 32 | 277,363 (95, 421) | 652,623 (45, 104) |
    | HTTP hello | 8 | 128 | 544,209 (167, 660) | 1,334,336 (87, 249) |
 
-   The host's load rose from 7 to 25 during these runs, from other work. 4096-byte echo at 32 connections, which reached 321,000 in quieter runs an hour earlier, collapsed in some runs under that load, with affinity more than without (65,000 against 124,000 in one paired round; in four others affinity matched or beat stealing). Why is not yet known. Candidates:
+   The host's load rose from 7 to 25 during these runs, from other work. 4096-byte echo at 32 connections collapsed under that load, to 107,402 (p99 2.5 ms) in the table's first run, and with affinity more than without (65,000 against 124,000 in one paired round). On the host once quieter (load 3 to 8), its row above was measured again: 323,718, and affinity matched or beat stealing in five paired rounds (320,000 to 334,000 against 310,000 to 327,000). Why load makes it collapse is not yet known. Candidates:
    - Tasks on a vCPU the host deschedules wait for it until watchers judge it stuck (1 ms), where they would otherwise have been stolen.
    - Its queue pair's frames and its shards' timers wait for it regardless, for the host's whole timeslice, which a p99 of 2.5 ms fits better than the 1 ms bound.
    - An owner preempted while it holds its shard's lock, across a whole receive batch, leaves other CPUs spinning; they reach no turn boundary, watchers judge them stuck and steal tasks whose connections are in the same shards.
