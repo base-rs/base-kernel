@@ -5,6 +5,7 @@
 
 use super::tcp::{PEER_PORT, listener, neighborly_stack, sent_tcp, syn, tcp_frame};
 use super::*;
+use super::{arp_frame, sent_arp};
 use crate::tcp::{Flags, Header, Sequence};
 
 const BURST: usize = 64_000;
@@ -124,20 +125,46 @@ fn hands_bursts_to_a_device_that_segments() {
 }
 
 #[test]
-fn drops_a_burst_that_would_wait_for_a_neighbor() {
+fn holds_a_burst_for_a_neighbor_whole() {
     let mut stack = neighborly_stack();
     stack.set_segmentation(BURST);
     let mut device = Segmenting::default();
     let client = connected(&mut stack, &mut device);
-    // The peer's link address forgotten, the burst cannot be held to be sent as it is.
+    // The peer's link address forgotten, the burst waits for it, and so does a segment after it.
     stack.neighbors = crate::neighbors::Neighbors::default();
-    let sent = device.sent.len();
     stack
         .tcp_write(client, &[&[7; 4096]], 1, &mut device)
         .unwrap();
+    stack
+        .tcp_write(client, &[&[6; 10]], 1, &mut device)
+        .unwrap();
     assert!(device.bursts.is_empty());
-    assert_eq!(device.sent.len(), sent);
-    assert_eq!(stack.dropped, 1);
+    assert!(sent_arp(device.sent.last().unwrap()).is_request());
+    let sent = device.sent.len();
+    stack.receive(
+        &arp_frame(false, (PEER, PEER_ADDRESS), OUR_ADDRESS, OURS),
+        1,
+        &mut device,
+        &mut Vec::new(),
+    );
+    let (segmentation, frame) = device.bursts.pop().unwrap();
+    assert_eq!(segmentation.size, 536);
+    assert_eq!(payload(&frame).1, &[7; 4096][..]);
+    // Left for the device to complete, as a burst sent at once is: the pseudo-header's sum, not the segment's.
+    let checksum = |frame: &[u8]| {
+        let at = SEGMENT_START + crate::tcp::header::CHECKSUM_OFFSET;
+        u16::from_be_bytes([frame[at], frame[at + 1]])
+    };
+    let mut whole = frame.clone();
+    crate::checksum::complete(
+        &mut whole,
+        SEGMENT_START,
+        crate::tcp::header::CHECKSUM_OFFSET,
+    );
+    assert_ne!(checksum(&frame), checksum(&whole));
+    assert_eq!(device.sent.len(), sent + 1);
+    assert_eq!(payload(device.sent.last().unwrap()).1, &[6; 10][..]);
+    assert_eq!(stack.dropped, 0);
 }
 
 #[test]

@@ -405,6 +405,40 @@ fn hands_a_device_bursts_of_whole_segments_to_cut() {
 }
 
 #[test]
+fn closes_with_a_burst_that_carries_the_rest() {
+    let (mut client, mut server) = pair();
+    client.set_burst(64_000);
+    client.write([&[3u8; 5000][..]]).unwrap();
+    client.close(1);
+    let sent = emitted(&mut client, 1);
+    assert_eq!(lengths(&sent), [5000]);
+    assert!(sent[0].0.flags.contains(Flags::FIN | Flags::PSH));
+    deliver(&mut server, &sent, 1);
+    assert_eq!(read_all(&mut server), [3u8; 5000]);
+    assert_eq!(server.state(), State::CloseWait);
+}
+
+#[test]
+fn retransmits_a_lost_burst_a_segment_at_a_time() {
+    let (mut client, mut server) = pair();
+    client.set_burst(64_000);
+    client.set_nodelay(true);
+    client.write([&[4u8; 8000][..]]).unwrap();
+    assert_eq!(lengths(&emitted(&mut client, 1)), [8000]);
+    // Lost: after the timeout, the congestion window is a segment, and so is what goes again.
+    let timeout = client.next_deadline().unwrap();
+    client.poll(timeout);
+    let again = emitted(&mut client, timeout);
+    assert_eq!(lengths(&again), [SEGMENT]);
+    deliver(&mut server, &again, timeout);
+    // The server's delayed acknowledgment opens the window for the rest, which goes as a burst again.
+    let delayed = server.next_deadline().unwrap();
+    server.poll(delayed);
+    settle(&mut client, &mut server, delayed);
+    assert!(read_all(&mut server) == [4u8; 8000]);
+}
+
+#[test]
 fn holds_a_bursts_short_end_for_nagle() {
     let (mut client, mut server) = pair();
     client.set_burst(64_000);

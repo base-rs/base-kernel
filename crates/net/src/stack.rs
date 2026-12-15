@@ -82,13 +82,20 @@ pub struct Segmentation {
     pub size: usize,
 }
 
+/// An IPv4 packet waiting for its next hop's link address, and how the device is to cut it if it is a TCP burst, whose checksum is then partial as for `send_segmented`.
+#[derive(Debug)]
+pub struct Held {
+    packet: Vec<u8>,
+    segmentation: Option<Segmentation>,
+}
+
 /// Where a TCP or UDP segment starts in a frame the stack sends.
 const SEGMENT_START: usize = ethernet::HEADER_LENGTH + ipv4::MINIMUM_HEADER_LENGTH;
 
 #[derive(Debug, Default)]
 pub struct Stack {
     interface: Option<Interface>,
-    neighbors: Neighbors,
+    neighbors: Neighbors<Held>,
     sockets: UdpSockets,
     tcp: TcpSockets,
     /// TCP segments between this host's addresses, from source to destination, waiting to be delivered.
@@ -162,7 +169,7 @@ fn write_udp_packet(
 /// Where the stack sends packets: the device, through the neighbor table, or itself.
 struct Router<'a, S: FrameSink> {
     interface: Option<Interface>,
-    neighbors: &'a mut Neighbors,
+    neighbors: &'a mut Neighbors<Held>,
     dropped: &'a mut u64,
     loopback: &'a mut VecDeque<(SocketAddrV4, SocketAddrV4, tcp::Header, Vec<u8>)>,
     sink: &'a mut S,
@@ -224,6 +231,12 @@ impl<S: FrameSink> Router<'_, S> {
         };
         // A payload longer than the connection's segments is a burst, for the device to cut.
         let segmented = segment_length - header.length() > segment_size;
+        let segmentation = segmented.then_some(Segmentation {
+            start: SEGMENT_START,
+            offset: tcp::header::CHECKSUM_OFFSET,
+            headers: SEGMENT_START + header.length(),
+            size: segment_size,
+        });
         match self.neighbors.lookup(next_hop) {
             Some(mac) => {
                 let frame = |frame: &mut [u8]| {
@@ -236,29 +249,25 @@ impl<S: FrameSink> Router<'_, S> {
                     write(&mut frame[ethernet::HEADER_LENGTH..], true);
                     Some(ethernet::HEADER_LENGTH + length)
                 };
-                if segmented {
-                    let segmentation = Segmentation {
-                        start: SEGMENT_START,
-                        offset: tcp::header::CHECKSUM_OFFSET,
-                        headers: SEGMENT_START + header.length(),
-                        size: segment_size,
-                    };
-                    self.sink.send_segmented(segmentation, frame)
-                } else {
-                    self.sink
-                        .send_checksummed(SEGMENT_START, tcp::header::CHECKSUM_OFFSET, frame)
+                match segmentation {
+                    Some(segmentation) => self.sink.send_segmented(segmentation, frame),
+                    None => self.sink.send_checksummed(
+                        SEGMENT_START,
+                        tcp::header::CHECKSUM_OFFSET,
+                        frame,
+                    ),
                 }
             }
-            // A held packet is sent as it is, which a burst cannot be: it is dropped, and retransmitted in segments.
-            None if segmented => {
-                *self.dropped += 1;
-                true
-            }
             None => {
+                // A burst is held whole, for the device to cut and checksum when the neighbor answers.
                 let mut packet = vec![0; length];
-                write(&mut packet, false);
+                write(&mut packet, segmented);
+                let held = Held {
+                    packet,
+                    segmentation,
+                };
                 let Resolution::Pending { request, dropped } =
-                    self.neighbors.resolve(next_hop, packet, self.now)
+                    self.neighbors.resolve(next_hop, held, self.now)
                 else {
                     unreachable!("the neighbor's lookup above found no link address")
                 };
@@ -528,8 +537,12 @@ impl Stack {
                 // Held until the neighbor answers, and then sent as it is, so with its checksum.
                 let mut packet = vec![0; PAYLOAD_OFFSET + length];
                 write_udp_packet(&mut packet, source, destination, payload, false);
+                let held = Held {
+                    packet,
+                    segmentation: None,
+                };
                 let Resolution::Pending { request, dropped } =
-                    self.neighbors.resolve(next_hop, packet, now)
+                    self.neighbors.resolve(next_hop, held, now)
                 else {
                     unreachable!("the neighbor's lookup above found no link address")
                 };
@@ -916,17 +929,21 @@ impl Stack {
                     .learn(packet.sender_address, packet.sender_mac, now);
             self.dropped += evicted as u64;
             for held in held {
-                let sent = sink.send(|frame| {
+                let write = |frame: &mut [u8]| {
                     ethernet::Header {
                         destination: packet.sender_mac,
                         source: interface.mac,
                         kind: ethernet::TYPE_IPV4,
                     }
                     .write(frame);
-                    frame[ethernet::HEADER_LENGTH..ethernet::HEADER_LENGTH + held.len()]
-                        .copy_from_slice(&held);
-                    Some(ethernet::HEADER_LENGTH + held.len())
-                });
+                    let length = ethernet::HEADER_LENGTH + held.packet.len();
+                    frame[ethernet::HEADER_LENGTH..length].copy_from_slice(&held.packet);
+                    Some(length)
+                };
+                let sent = match held.segmentation {
+                    Some(segmentation) => sink.send_segmented(segmentation, write),
+                    None => sink.send(write),
+                };
                 if !sent {
                     self.dropped += 1;
                 }
@@ -1048,7 +1065,7 @@ impl Stack {
     }
 
     /// The neighbor table, to inspect.
-    pub fn neighbors(&self) -> &Neighbors {
+    pub fn neighbors(&self) -> &Neighbors<Held> {
         &self.neighbors
     }
 
