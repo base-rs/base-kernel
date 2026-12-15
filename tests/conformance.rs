@@ -364,6 +364,74 @@ mod resolution {
     }
 }
 
+/// Signals, raised as the power button and Ctrl-C raise them, with a subscription held throughout, so that none raised with no other subscriber stops the machine.
+mod signals {
+    use base_kernel::{KernelSignalSubscription, NativeExecutorOptions, Scheduler};
+    use base_scheduler::{Notify, Signals};
+    use base_scheduler_conformance::SignalsFixture;
+    use std::sync::Arc;
+
+    struct Ignore;
+
+    impl Notify<i32> for Ignore {
+        fn notify(&self, _: i32) {}
+    }
+
+    struct Fixture {
+        scheduler: Arc<Scheduler>,
+        _held: KernelSignalSubscription,
+    }
+
+    impl SignalsFixture for Fixture {
+        type Signal = i32;
+        type Scheduler = Scheduler;
+
+        fn scheduler(&self) -> &Arc<Scheduler> {
+            &self.scheduler
+        }
+
+        fn signals(&self) -> [i32; 2] {
+            [2, 15]
+        }
+
+        fn invalid_signal(&self) -> i32 {
+            9
+        }
+
+        /// Delivered before `raise` returns.
+        async fn emit(&self, signal: i32) {
+            base_kernel::raise(signal).unwrap();
+        }
+    }
+
+    fn run_case(test: impl AsyncFnOnce(&Fixture)) {
+        let scheduler = Arc::new(
+            base_kernel::scheduler(NativeExecutorOptions {
+                workers: 2,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let held = scheduler.signal_subscribe(&[2, 15], Ignore).unwrap();
+        let fixture = Fixture {
+            scheduler,
+            _held: held,
+        };
+        fixture.scheduler.block_on(async {
+            test(&fixture).await;
+            fixture.scheduler.shutdown().await;
+        });
+    }
+
+    mod generated {
+        base_scheduler_conformance::signals_tests!(run: super::run_case);
+    }
+
+    mod dispatch {
+        base_scheduler_conformance::signals_dispatch_tests!(run: super::run_case);
+    }
+}
+
 /// `KernelSelector`'s own behavior beyond the shared suites.
 mod selector {
     use super::*;

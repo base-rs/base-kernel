@@ -1,8 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The ACPI tables the kernel reads: the MADT's list of CPUs, and the MCFG's PCI configuration space.
+//! The ACPI tables the kernel reads: the MADT's CPUs, I/O APICs and interrupt source overrides, the MCFG's PCI configuration space, and the FADT's power management registers, with the soft-off sleep type from the DSDT.
 
+use crate::arch::ioapic::Trigger;
 use alloc::vec::Vec;
 use core::ptr::read_unaligned;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -168,4 +169,169 @@ pub fn pci_segments() -> Vec<PciSegment> {
             }
         })
         .collect()
+}
+
+/// The I/O APICs in the MADT: each one's register address and first global system interrupt.
+pub fn io_apics() -> Vec<(u64, u32)> {
+    let Some(madt) = find(b"APIC") else {
+        return Vec::new();
+    };
+    entries(madt, 8)
+        .filter(|&(kind, _)| kind == 1)
+        // SAFETY: Each entry lies within the MADT. I/O APIC: ID, reserved, address, base.
+        .map(|(_, entry)| unsafe {
+            (
+                u64::from(read_unaligned((entry + 4) as *const u32)),
+                read_unaligned((entry + 8) as *const u32),
+            )
+        })
+        .collect()
+}
+
+/// The global system interrupt that ISA IRQ `irq` is, and how it is triggered, if an interrupt source override in the MADT says; what it leaves to the bus's convention is `conforming`'s.
+pub fn isa_override(irq: u8, conforming: Trigger) -> Option<(u32, Trigger)> {
+    let madt = find(b"APIC")?;
+    entries(madt, 8)
+        // SAFETY: Each entry lies within the MADT. Interrupt source override: bus, source, GSI, flags.
+        .find(|&(kind, entry)| {
+            kind == 2 && unsafe { read_unaligned((entry + 3) as *const u8) } == irq
+        })
+        .map(|(_, entry)| {
+            // SAFETY: As above.
+            let (gsi, flags) = unsafe {
+                (
+                    read_unaligned((entry + 4) as *const u32),
+                    read_unaligned((entry + 8) as *const u16),
+                )
+            };
+            // Polarity in bits 0 and 1, and trigger mode in bits 2 and 3: 1 high or edge, 3 low or level, 0 the bus's convention.
+            let trigger = Trigger {
+                active_low: match flags & 3 {
+                    1 => false,
+                    3 => true,
+                    _ => conforming.active_low,
+                },
+                level: match flags >> 2 & 3 {
+                    1 => false,
+                    3 => true,
+                    _ => conforming.level,
+                },
+            };
+            (gsi, trigger)
+        })
+}
+
+/// The FADT's power management registers, as I/O ports.
+#[derive(Clone, Copy, Debug)]
+pub struct Fadt {
+    /// The ISA IRQ the SCI is wired to.
+    pub sci: u8,
+    /// Where to write `acpi_enable` to move from legacy to ACPI mode, if the firmware has a legacy mode.
+    pub smi_command: u16,
+    pub acpi_enable: u8,
+    /// The PM1 event blocks (status, then enable registers, each half of `pm1_event_length`), and control blocks; zero for an absent `b` block.
+    pub pm1a_event: u16,
+    pub pm1b_event: u16,
+    pub pm1a_control: u16,
+    pub pm1b_control: u16,
+    pub pm1_event_length: u8,
+    /// Whether the power button is the fixed-feature one, rather than a device that AML methods drive.
+    pub fixed_power_button: bool,
+    /// The DSDT's address.
+    pub dsdt: u64,
+}
+
+/// The FADT, if ACPI has one with fixed-hardware power management in I/O space; `None` for hardware-reduced ACPI, which drives power through AML.
+pub fn fadt() -> Option<Fadt> {
+    let table = find(b"FACP")?;
+    // SAFETY: Fields within the FADT's length, which is checked for the extended ones.
+    unsafe {
+        let length = read_unaligned(table as *const Header).length as u64;
+        let byte = |offset: u64| read_unaligned((table + offset) as *const u8);
+        let word = |offset: u64| read_unaligned((table + offset) as *const u16);
+        let double = |offset: u64| read_unaligned((table + offset) as *const u32);
+        let quad = |offset: u64| {
+            if offset + 8 <= length {
+                read_unaligned((table + offset) as *const u64)
+            } else {
+                0
+            }
+        };
+        let flags = double(112);
+        const FLAG_POWER_BUTTON: u32 = 1 << 4;
+        const FLAG_HARDWARE_REDUCED: u32 = 1 << 20;
+        if length >= 116 && flags & FLAG_HARDWARE_REDUCED != 0 {
+            return None;
+        }
+        // A 32-bit block address, or else the extended one's if it is in I/O space (address space 1).
+        let block = |legacy: u64, extended: u64| -> u16 {
+            match double(legacy) {
+                0 if extended + 12 <= length && byte(extended) == 1 => quad(extended + 4) as u16,
+                port => port as u16,
+            }
+        };
+        let fadt = Fadt {
+            sci: word(46) as u8,
+            smi_command: double(48) as u16,
+            acpi_enable: byte(52),
+            pm1a_event: block(56, 148),
+            pm1b_event: block(60, 160),
+            pm1a_control: block(64, 172),
+            pm1b_control: block(68, 184),
+            pm1_event_length: byte(88),
+            fixed_power_button: flags & FLAG_POWER_BUTTON == 0,
+            dsdt: match quad(140) {
+                0 => u64::from(double(40)),
+                address => address,
+            },
+        };
+        (fadt.pm1a_event != 0 && fadt.pm1a_control != 0).then_some(fadt)
+    }
+}
+
+/// The soft-off sleep types for PM1a and PM1b control, from the `\_S5` package in the DSDT at `dsdt`, if it has one in the usual form: a name defined at the top of the table as a package of integers.
+pub fn soft_off(dsdt: u64) -> Option<(u8, u8)> {
+    // SAFETY: The DSDT, identity-mapped, within its own length.
+    let aml = unsafe {
+        let length = read_unaligned(dsdt as *const Header).length as usize;
+        core::slice::from_raw_parts(
+            (dsdt as usize + size_of::<Header>()) as *const u8,
+            length.checked_sub(size_of::<Header>())?,
+        )
+    };
+    aml.windows(4)
+        .enumerate()
+        .filter(|&(_, name)| name == b"_S5_")
+        .find_map(|(at, _)| sleep_types(aml, at))
+}
+
+/// The first two integers of the package that the name at `at` defines, if a name operator (with or without the root prefix) precedes it and a package follows.
+fn sleep_types(aml: &[u8], at: usize) -> Option<(u8, u8)> {
+    const NAME: u8 = 0x08;
+    const ROOT: u8 = b'\\';
+    const PACKAGE: u8 = 0x12;
+    match &aml[..at] {
+        [.., NAME] | [.., NAME, ROOT] => {}
+        _ => return None,
+    }
+    let rest = aml.get(at + 4..)?;
+    let (&PACKAGE, rest) = rest.split_first()? else {
+        return None;
+    };
+    // The package length takes as many bytes after the first as its top two bits say; then the number of elements.
+    let (&lead, rest) = rest.split_first()?;
+    let mut rest = rest.get(usize::from(lead >> 6) + 1..)?;
+    let mut integer = || -> Option<u8> {
+        let (&op, tail) = rest.split_first()?;
+        let (value, tail) = match op {
+            // Zero and One.
+            0x00 | 0x01 => (op, tail),
+            // A byte constant.
+            0x0A => (*tail.first()?, tail.get(1..)?),
+            _ => return None,
+        };
+        rest = tail;
+        Some(value)
+    };
+    Some((integer()?, integer()?))
 }

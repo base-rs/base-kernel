@@ -7,7 +7,6 @@ use crate::arch;
 use crate::thread::Thread;
 use crate::thread::scheduler::Queue;
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{AtomicU8, AtomicU64};
@@ -28,8 +27,9 @@ pub struct Cpu {
     pub(crate) current: Cell<*const Thread>,
     /// Device vectors raised since the idle loop last looked, one bit per vector from `interrupt::FIRST_DEVICE_VECTOR`; set by the interrupt stubs.
     pub(crate) interrupts: AtomicU64,
-    /// The thread to wake for each device vector.
-    pub(crate) interrupt_threads: Mutex<[Option<Arc<Thread>>; crate::interrupt::DEVICE_VECTORS]>,
+    /// The thread to wake, or handler to run, for each device vector.
+    pub(crate) interrupt_threads:
+        Mutex<[Option<crate::interrupt::Target>; crate::interrupt::DEVICE_VECTORS]>,
 }
 
 // SAFETY: `idle_stack_pointer` and `current` are accessed only by their own CPU; everything else is synchronized.

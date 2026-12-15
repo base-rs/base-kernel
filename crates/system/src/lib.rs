@@ -23,6 +23,8 @@ pub mod exit;
 pub mod interrupt;
 pub mod memory;
 pub mod network;
+pub mod power;
+pub mod signal;
 pub mod thread;
 pub mod time;
 pub mod tls;
@@ -209,6 +211,11 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
     cpu::init(apic_ids);
     // SAFETY: Entry 0 is the boot CPU's, and FSGSBASE is enabled.
     unsafe { cpu::enter(&cpu::all()[0]) };
+    // The power button and Ctrl-C, on the boot CPU, which takes their interrupts.
+    power::init();
+    if let Err(message) = console::enable_input() {
+        kprintln!("base-kernel: console input: {message}; Ctrl-C does nothing");
+    }
 
     // Kernel parameters come before `--`, and the program's arguments after it. `env=KEY=VALUE` sets an environment variable.
     let command_line = info.command_line;
