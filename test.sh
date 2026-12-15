@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -49,6 +49,46 @@ network_check() {
 		echo "ok   network on $cpus CPUs: $(grep -o '[0-9]* frames received.*' "$log")"
 	else
 		echo "FAIL network on $cpus CPUs: ${problems[*]}"
+		tail -20 "$log" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	rm -f "$log"
+}
+
+# dhcp_check: boot the `network` example on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port.
+dhcp_check() {
+	local log port=17007
+	log=$(mktemp)
+	BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:$port-:7" \
+		timeout 120 cargo boot -q ${PROFILE:-} --example network -- 10 >"$log" 2>&1 &
+	local vm=$!
+	for _ in $(seq 1 600); do
+		grep -q "answering" "$log" && break
+		sleep 0.1
+	done
+	local problems=()
+	grep -q "^base-kernel: network 10.0.2.15/24 via 10.0.2.2, DNS 10.0.2.3, leased from 10.0.2.2" "$log" || problems+=("no lease")
+	# The lease comes before the program starts.
+	[ "$(grep -n "leased from" "$log" | cut -d: -f1)" -lt "$(grep -n "answering" "$log" | cut -d: -f1)" ] 2>/dev/null || problems+=("leased late")
+	# User-mode networking is slow: a megabyte shows the address carries TCP.
+	timeout 30 python3 -I -c '
+import os, socket, sys
+data = os.urandom(1 << 20)
+with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=20) as connection:
+    connection.sendall(data)
+    connection.shutdown(socket.SHUT_WR)
+    echoed = bytearray()
+    while chunk := connection.recv(65536):
+        echoed += chunk
+sys.exit(echoed != data)
+' "$port" || problems+=("TCP echo through the forwarded port failed")
+	wait "$vm"
+	local status=$?
+	[ "$status" -eq 0 ] || problems+=("status $status")
+	if [ ${#problems[@]} -eq 0 ]; then
+		echo "ok   network by DHCP: $(grep -o '10.0.2.15/24.*' "$log")"
+	else
+		echo "FAIL network by DHCP: ${problems[*]}"
 		tail -20 "$log" | sed 's/^/     /'
 		failures=$((failures + 1))
 	fi
@@ -117,6 +157,7 @@ for cpus in 2 4; do
 	fi
 done
 
+dhcp_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"

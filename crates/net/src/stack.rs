@@ -11,9 +11,10 @@
 //!
 //! Frames from the network are not trusted: packets claiming an impossible source, such as a loopback address or this host's own, are dropped (RFC 1122, section 3.2.1.3), and ARP adds a neighbor only from ARP addressed to this host, by a sender that could be a neighbor, at a unicast link address not this host's; otherwise it only refreshes neighbors already in the table (RFC 826).
 
+use crate::dhcp;
 use crate::error::Error;
 use crate::ethernet::{self, MacAddress};
-use crate::ipv4::{self, Address};
+use crate::ipv4::{self, Address, Cidr};
 use crate::neighbors::{Neighbors, Resolution};
 use crate::tcp::{self, Owner, TcpSockets};
 use crate::udp_sockets::{Datagram, SocketId, UdpSockets};
@@ -100,6 +101,9 @@ pub struct Stack {
     tcp: TcpSockets,
     /// TCP segments between this host's addresses, from source to destination, waiting to be delivered.
     loopback: VecDeque<(SocketAddrV4, SocketAddrV4, tcp::Header, Vec<u8>)>,
+    /// The DHCP client that configures the interface, if it is configured so, and the change it last made, for `take_lease_change`.
+    dhcp: Option<dhcp::Client>,
+    lease_change: Option<Option<dhcp::Lease>>,
     /// Datagrams and packets dropped: no receiving socket or a full queue, no transmit buffer, an unresolved or evicted neighbor, or an impossible source address.
     pub dropped: u64,
     /// This stack's place among the host's shards: its index, and how many there are (none counts as one).
@@ -486,6 +490,39 @@ impl Stack {
         if PAYLOAD_OFFSET + length > MTU {
             return Err(Error::MessageTooLong);
         }
+        let source = SocketAddrV4::new(
+            if local.ip().is_unspecified() {
+                ip(interface.address.address)
+            } else {
+                *local.ip()
+            },
+            local.port(),
+        );
+        self.send_datagram(
+            &interface,
+            source,
+            destination,
+            payload,
+            dont_route,
+            now,
+            sink,
+        )?;
+        Ok(length)
+    }
+
+    /// Send a datagram of `payload`, which fits the interface's MTU, from `source` to `destination` over the interface: broadcast, or to its next hop, held for the neighbor if its link address is not yet known.
+    #[allow(clippy::too_many_arguments)]
+    fn send_datagram(
+        &mut self,
+        interface: &Interface,
+        source: SocketAddrV4,
+        destination: SocketAddrV4,
+        payload: &[&[u8]],
+        dont_route: bool,
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<(), Error> {
+        let length: usize = payload.iter().map(|piece| piece.len()).sum();
         let destination_address = address(*destination.ip());
         let broadcast = interface.is_broadcast(destination_address);
         let next_hop = if broadcast || interface.address.contains(destination_address) {
@@ -495,14 +532,6 @@ impl Stack {
         } else {
             interface.gateway.ok_or(Error::Unreachable)?
         };
-        let source = SocketAddrV4::new(
-            if local.ip().is_unspecified() {
-                ip(interface.address.address)
-            } else {
-                *local.ip()
-            },
-            local.port(),
-        );
         let mac = if broadcast {
             Some(MacAddress::BROADCAST)
         } else {
@@ -548,11 +577,73 @@ impl Stack {
                 };
                 self.dropped += dropped as u64;
                 if request {
-                    Self::request(&interface, next_hop, sink);
+                    Self::request(interface, next_hop, sink);
                 }
             }
         }
-        Ok(length)
+        Ok(())
+    }
+
+    // DHCP.
+
+    /// Configure the interface by DHCP from `now`: it has no address until a server grants one, and its address and router follow the lease from then on. `seed`, a random number, makes the client's transactions unpredictable. Other stacks for the same interface, as shards, take the changes through `take_lease_change` and `configure`.
+    pub fn start_dhcp(&mut self, seed: u64, now: u64) {
+        let interface = self
+            .interface
+            .as_mut()
+            .expect("DHCP configures an interface");
+        interface.address = Cidr::UNSPECIFIED;
+        interface.gateway = None;
+        self.dhcp = Some(dhcp::Client::new(interface.mac, seed, now));
+    }
+
+    /// The change DHCP last made to the interface, since the last call: a lease to use, or `None` when it lost one.
+    pub fn take_lease_change(&mut self) -> Option<Option<dhcp::Lease>> {
+        self.lease_change.take()
+    }
+
+    /// Use a lease's address and router for the interface, or, without one, no address.
+    pub fn configure(&mut self, lease: Option<&dhcp::Lease>) {
+        let interface = self
+            .interface
+            .as_mut()
+            .expect("leases configure an interface");
+        (interface.address, interface.gateway) = match lease {
+            Some(lease) => (lease.address, lease.router),
+            None => (Cidr::UNSPECIFIED, None),
+        };
+    }
+
+    fn take_dhcp_event(&mut self, event: Option<dhcp::Event>) {
+        let lease = match event {
+            Some(dhcp::Event::Configured(lease)) => Some(lease),
+            Some(dhcp::Event::Lost) => None,
+            None => return,
+        };
+        self.configure(lease.as_ref());
+        self.lease_change = Some(lease);
+    }
+
+    /// Send what the DHCP client has to send at `now`.
+    fn transmit_dhcp(&mut self, now: u64, sink: &mut impl FrameSink) {
+        let (Some(client), Some(interface)) = (&mut self.dhcp, self.interface) else {
+            return;
+        };
+        let Some(transmission) = client.transmission(now) else {
+            return;
+        };
+        let source = SocketAddrV4::new(ip(transmission.source), dhcp::CLIENT_PORT);
+        let destination = SocketAddrV4::new(ip(transmission.destination), dhcp::SERVER_PORT);
+        // A message lost for want of a buffer or a route is sent again on the client's schedule.
+        let _ = self.send_datagram(
+            &interface,
+            source,
+            destination,
+            &[&transmission.payload],
+            false,
+            now,
+            sink,
+        );
     }
 
     // TCP.
@@ -917,7 +1008,9 @@ impl Stack {
         let Some(packet) = arp::Packet::parse(packet) else {
             return;
         };
-        let for_us = packet.target_address == interface.address.address;
+        // An interface without an address yet answers for none.
+        let for_us =
+            packet.target_address == interface.address.address && interface.is_configured();
         // RFC 826's merge rule: refresh a neighbor already in the table, including one being resolved, and add one only from ARP addressed to this host, a request or an unsolicited reply. Either way, the sender must be a possible neighbor.
         let known = self.neighbors.contains(packet.sender_address);
         // A group or all-zero link address, or this host's own, cannot be a neighbor's.
@@ -980,6 +1073,29 @@ impl Stack {
             return;
         };
         let broadcast = interface.is_broadcast(header.destination);
+        // DHCP's replies, which an interface without an address takes whatever they are addressed to, having been sent to its link address or broadcast.
+        if self.dhcp.is_some()
+            && header.protocol == ipv4::PROTOCOL_UDP
+            && (header.destination == interface.address.address
+                || broadcast
+                || !interface.is_configured())
+        {
+            let payload = &packet[header.header_length..header.total_length];
+            if let Some((udp, data)) = (if verified {
+                udp::Header::parse_verified(payload)
+            } else {
+                udp::Header::parse(header.source, header.destination, payload)
+            }) && udp.destination_port == dhcp::CLIENT_PORT
+            {
+                let event = self
+                    .dhcp
+                    .as_mut()
+                    .and_then(|client| client.receive(data, now));
+                self.take_dhcp_event(event);
+                self.transmit_dhcp(now, sink);
+                return;
+            }
+        }
         if header.destination != interface.address.address && !broadcast {
             return;
         }
@@ -1051,9 +1167,12 @@ impl Stack {
         }
     }
 
-    /// Do the timed work due at `now`: TCP's timers; and ask again for neighbors that have not answered, and forget those that never did or have not been heard from.
+    /// Do the timed work due at `now`: TCP's timers; DHCP's retransmissions and lease; and ask again for neighbors that have not answered, and forget those that never did or have not been heard from.
     pub fn poll(&mut self, now: u64, sink: &mut impl FrameSink) {
         self.tcp(now, sink, |tcp, emit| tcp.poll(now, emit));
+        let event = self.dhcp.as_mut().and_then(|client| client.poll(now));
+        self.take_dhcp_event(event);
+        self.transmit_dhcp(now, sink);
         let Some(interface) = self.interface else {
             return;
         };
@@ -1071,10 +1190,17 @@ impl Stack {
 
     /// When `poll` next has work.
     pub fn next_deadline(&self) -> Option<u64> {
-        [self.neighbors.next_deadline(), self.tcp.next_deadline()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.neighbors.next_deadline(),
+            self.tcp.next_deadline(),
+            self.dhcp
+                .as_ref()
+                .map(dhcp::Client::next_deadline)
+                .filter(|&deadline| deadline < u64::MAX),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 

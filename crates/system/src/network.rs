@@ -8,13 +8,16 @@
 //! The device chooses which queue receives a frame. Each shard's stack steers the frames it receives (`Stack::steer`): those for its own connections, listeners and pings it handles; the owner then hands the rest, copied, to the shards they belong to, taking one shard's lock at a time: UDP to shard 0, which holds every UDP socket; ARP to every shard, which each learn their neighbors from; and TCP for a connection the shard lacks to the shard that has it, looking first in the shard of its local port, or else back to the shard that received it, which answers it as a segment for no connection. A tap device delivers a flow's frames to the queue that last transmitted on it, which is its shard's, so forwarding is rare.
 //!
 //! Operations run through `with`, which wakes the tasks they made ready, and drops the owned output TCP has finished with, after releasing the lock.
+//!
+//! Configured by DHCP, the interface's address comes from shard 0's stack, which runs the client because it holds every UDP socket; `with` hands each change of lease to the other shards once shard 0 is released.
 
 use crate::drivers::net::virtio::{QueuePair, Transmitter};
 use crate::interrupt::{self, Registration};
 use crate::thread::{Thread, scheduler};
-use crate::{arch, cpu, thread, time};
+use crate::{arch, cpu, kprintln, thread, time};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use base_kernel_net::dhcp::Lease;
 use base_kernel_net::tcp::Owner;
 use base_kernel_net::{FrameSink, Interface, Stack, Steering};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +34,14 @@ pub const UDP: usize = 0;
 pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
 /// Frames a shard received for another, and handed on.
 pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
+
+/// The lease DHCP holds for the interface, if it configures it.
+static LEASE: Mutex<Option<Lease>> = Mutex::new(None);
+
+/// The lease the interface's address comes from, if DHCP configures it and holds one: with its router and DNS servers.
+pub fn lease() -> Option<Lease> {
+    LEASE.lock().clone()
+}
 
 /// One shard of the network: a stack, and the device queue pair it receives from and transmits on.
 pub struct Shard {
@@ -117,16 +128,27 @@ impl FrameSink for Sink<'_, '_> {
 
 static SHARDS: Once<Vec<Mutex<Shard>>> = Once::new();
 
-/// Set up the network: a shard for each of the device's queue pairs, configured as `interface`, if the image has a device; otherwise one for each CPU, for loopback.
-pub(crate) fn init(device: Option<(Vec<QueuePair>, Interface)>) {
+/// Set up the network: a shard for each of the device's queue pairs, configured as `interface`, or by DHCP if `dhcp`, if the image has a device; otherwise one for each CPU, for loopback.
+pub(crate) fn init(device: Option<(Vec<QueuePair>, Interface, bool)>) {
     SHARDS.call_once(|| match device {
-        Some((pairs, interface)) if !pairs.is_empty() => {
+        Some((pairs, interface, dhcp)) if !pairs.is_empty() => {
             let count = pairs.len();
-            pairs
+            let mut shards: Vec<_> = pairs
                 .into_iter()
                 .enumerate()
                 .map(|(index, pair)| shard(index, count, Some(interface), Some(pair)))
-                .collect()
+                .collect();
+            if dhcp {
+                for shard in &mut shards {
+                    shard.get_mut().stack.configure(None);
+                }
+                let seed = arch::rdrand().unwrap_or(0);
+                shards[UDP]
+                    .get_mut()
+                    .stack
+                    .start_dhcp(seed, time::monotonic_nanoseconds());
+            }
+            shards
         }
         _ => loopback(),
     });
@@ -167,16 +189,45 @@ pub fn wake(wakers: &mut Vec<Waker>) {
 /// Run `operation` on locked shard `index`; then, with the lock released, wake the tasks it made ready, and drop the owned output TCP has finished with.
 pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
     let (mut wakers, mut released) = (Vec::new(), Vec::<Owner>::new());
-    let result = {
+    let (result, change) = {
         let mut shard = lock(index);
         let result = operation(&mut shard);
         wakers.append(&mut shard.woken);
         shard.stack.take_effects(&mut wakers, &mut released);
-        result
+        (result, shard.stack.take_lease_change())
     };
     wake(&mut wakers);
     drop(released);
+    if let Some(lease) = change {
+        configure(index, lease);
+    }
     result
+}
+
+/// Give every shard but `from`, whose DHCP client obtained or lost it, `lease`'s configuration.
+fn configure(from: usize, lease: Option<Lease>) {
+    match &lease {
+        Some(lease) => {
+            use core::fmt::Write;
+            let mut text = alloc::format!("base-kernel: network {}", lease.address);
+            if let Some(router) = lease.router {
+                let _ = write!(text, " via {router}");
+            }
+            for (index, server) in lease.dns.iter().enumerate() {
+                let _ = write!(text, "{} {server}", if index == 0 { ", DNS" } else { "," });
+            }
+            kprintln!(
+                "{text}, leased from {} for {} s",
+                lease.server,
+                lease.seconds
+            );
+        }
+        None => kprintln!("base-kernel: network: lease lost; asking again"),
+    }
+    for index in (0..count()).filter(|&index| index != from) {
+        lock(index).stack.configure(lease.as_ref());
+    }
+    *LEASE.lock() = lease;
 }
 
 /// For shard `index`'s owner: poll it (see `Shard::poll`), then hand the frames it received for other shards to them, adding the readers they woke to `wakers`. Returns whether frames arrived.

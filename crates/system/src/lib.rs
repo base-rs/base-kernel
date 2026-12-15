@@ -83,7 +83,10 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
     array
 }
 
-/// Set up the network: loopback always, and a virtio-net device if there is one and an `ip=ADDRESS/PREFIX` parameter gives its address, with `gateway=ADDRESS` optionally naming a router; with a queue pair, and so a shard of the network, for each CPU, as far as the device has them.
+/// How long boot waits for DHCP's first lease before starting the program, which may then find itself without an address until one is granted.
+const DHCP_WAIT: u64 = 10_000_000_000;
+
+/// Set up the network: loopback always, and a virtio-net device if there is one, configured by `ip=ADDRESS/PREFIX`, with `gateway=ADDRESS` optionally naming a router, or by DHCP with `ip=dhcp` or without `ip=`; with a queue pair, and so a shard of the network, for each CPU, as far as the device has them. With DHCP, boot waits up to `DHCP_WAIT` for a lease.
 fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     use drivers::net::virtio::{self, VirtioNet};
     let parameter = |name: &[u8]| {
@@ -105,20 +108,17 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
         return;
     };
     let mac = base_kernel_net::ethernet::MacAddress(device.mac());
-    let address =
-        match parameter(b"ip=").map(|text| (text, base_kernel_net::ipv4::Cidr::parse(text))) {
-            Some((_, Some(address))) => address,
-            Some((text, None)) => {
+    let address = match parameter(b"ip=") {
+        None | Some("dhcp") => None,
+        Some(text) => match base_kernel_net::ipv4::Cidr::parse(text) {
+            Some(address) => Some(address),
+            None => {
                 kprintln!("base-kernel: network {mac}: cannot parse ip={text}");
                 network::init(None);
                 return;
             }
-            None => {
-                kprintln!("base-kernel: network {mac}: no address; set ip=ADDRESS/PREFIX");
-                network::init(None);
-                return;
-            }
-        };
+        },
+    };
     let gateway = parameter(b"gateway=").and_then(|text| {
         let gateway = base_kernel_net::ipv4::Address::parse(text);
         if gateway.is_none() {
@@ -130,20 +130,39 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     });
     let pairs = device.into_pairs();
     let queues = pairs.len();
-    match gateway {
-        Some(gateway) => {
+    match (address, gateway) {
+        (None, _) => kprintln!("base-kernel: network {mac} by DHCP, {queues} queue pairs"),
+        (Some(address), Some(gateway)) => {
             kprintln!("base-kernel: network {mac} {address} via {gateway}, {queues} queue pairs")
         }
-        None => kprintln!("base-kernel: network {mac} {address}, {queues} queue pairs"),
+        (Some(address), None) => {
+            kprintln!("base-kernel: network {mac} {address}, {queues} queue pairs")
+        }
     }
     network::init(Some((
         pairs,
         base_kernel_net::Interface {
             mac,
-            address,
-            gateway,
+            address: address.unwrap_or(base_kernel_net::ipv4::Cidr::UNSPECIFIED),
+            gateway: gateway.filter(|_| address.is_some()),
         },
+        address.is_none(),
     )));
+    if address.is_none() {
+        // No owner polls the shards before the program starts: poll them all, since the device chooses which queue receives the server's broadcasts.
+        let deadline = time::monotonic_nanoseconds() + DHCP_WAIT;
+        let mut wakers = alloc::vec::Vec::new();
+        while network::lease().is_none() && time::monotonic_nanoseconds() < deadline {
+            for index in 0..network::count() {
+                network::poll(index, &mut wakers);
+            }
+            wakers.clear();
+            core::hint::spin_loop();
+        }
+        if network::lease().is_none() {
+            kprintln!("base-kernel: network {mac}: no DHCP lease yet; starting without an address");
+        }
+    }
 }
 
 /// Called by the startup trampoline on each application processor, in 64-bit mode on its idle stack.
