@@ -56,7 +56,7 @@ fn pair_with(timestamps: bool) -> (Connection, Connection) {
     let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
     client.offer_timestamps = timestamps;
     let syn = emitted(&mut client, 0);
-    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT, 0);
     settle(&mut client, &mut server, 0);
     assert_eq!(
         (client.state(), server.state()),
@@ -109,7 +109,7 @@ fn shakes_hands_and_negotiates_options() {
         emitted(&mut client, 0).is_empty(),
         "one SYN until the timer expires"
     );
-    let mut server = Connection::accept(SERVER, CLIENT, header, SERVER_ISS, 9000);
+    let mut server = Connection::accept(SERVER, CLIENT, header, SERVER_ISS, 9000, 0);
     server.set_timestamp_offset(7);
     assert_eq!(server.connected(), Ok(false));
     let syn_ack = emitted(&mut server, 0);
@@ -153,7 +153,7 @@ fn sends_timestamps_only_if_both_offer_them() {
         },
         ..Header::default()
     };
-    let mut server = Connection::accept(SERVER, CLIENT, &syn, SERVER_ISS, SEGMENT);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn, SERVER_ISS, SEGMENT, 0);
     assert_eq!(emitted(&mut server, 0)[0].0.options.timestamp, None);
     assert!(!server.timestamps);
     assert_eq!(server.segment_size, SEGMENT);
@@ -252,7 +252,7 @@ fn takes_the_handshakes_timestamp_however_long_the_machine_has_run() {
     let boot = 25 * 24 * 3_600 * 1_000_000_000;
     let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
     let syn = emitted(&mut client, boot);
-    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT, boot);
     deliver(&mut client, &emitted(&mut server, boot), boot);
     deliver(&mut server, &emitted(&mut client, boot), boot);
     client.set_nodelay(true);
@@ -268,6 +268,26 @@ fn takes_the_handshakes_timestamp_however_long_the_machine_has_run() {
     );
     deliver(&mut server, &first, boot + 3 * TIMESTAMP_TICK);
     assert_eq!(read_all(&mut server), b"firstsecond");
+}
+
+#[test]
+fn takes_a_silent_peers_timestamp_after_24_days() {
+    // A bare handshake, after which the server says nothing for 25 days: the timestamp its SYN-ACK brought has expired, so its next segment is taken.
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    let syn = emitted(&mut client, 0);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT, 0);
+    deliver(&mut client, &emitted(&mut server, 0), 0);
+    deliver(&mut server, &emitted(&mut client, 0), 0);
+    assert!(client.timestamps && server.timestamps);
+    let later = 25 * 24 * 3_600 * 1_000_000_000;
+    server.set_nodelay(true);
+    server.write([&b"news"[..]]).unwrap();
+    let mut news = emitted(&mut server, later);
+    // Its clock has wrapped past half its range since: older, by comparison.
+    let stamp = news[0].0.options.timestamp.as_mut().unwrap();
+    stamp.value = client.recent.wrapping_sub(1);
+    deliver(&mut client, &news, later);
+    assert_eq!(read_all(&mut client), b"news");
 }
 
 #[test]
@@ -350,6 +370,7 @@ fn scales_windows_only_if_both_offer_to() {
         },
         SERVER_ISS,
         SEGMENT,
+        0,
     );
     let syn_ack = emitted(&mut server, 0);
     assert_eq!(syn_ack[0].0.options.window_scale, None);
@@ -388,6 +409,7 @@ fn scales_windows_only_if_both_offer_to() {
         },
         SERVER_ISS,
         SEGMENT,
+        0,
     );
     assert_eq!(wide.send_shift, 14);
     assert_eq!(
@@ -975,6 +997,7 @@ fn retries_the_handshake_then_gives_up() {
         },
         SERVER_ISS,
         SEGMENT,
+        0,
     );
     emitted(&mut server, 0);
     for _ in 1..SYN_ATTEMPTS {
@@ -994,7 +1017,7 @@ fn retries_the_handshake_then_gives_up() {
 fn sends_the_syn_ack_again_when_the_syn_repeats() {
     let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
     let syn = emitted(&mut client, 0);
-    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT, 0);
     emitted(&mut server, 0);
     deliver(&mut server, &syn, 5);
     let again = emitted(&mut server, 5);
@@ -1109,6 +1132,7 @@ fn resets_in_reply_to_unacceptable_acknowledgments_while_connecting() {
         },
         SERVER_ISS,
         SEGMENT,
+        0,
     );
     emitted(&mut server, 0);
     server.receive(
@@ -1409,7 +1433,7 @@ fn shuts_down_reading_and_unfinished_connections() {
     // Shutting down a half-open connection sends its FIN once the handshake completes.
     let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
     let syn = emitted(&mut client, 0);
-    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT, 0);
     server.shutdown_write();
     assert_eq!(server.state(), State::SynReceived);
     settle(&mut client, &mut server, 0);
@@ -1482,6 +1506,7 @@ fn forgets_a_half_open_connection_that_the_peer_resets() {
         },
         SERVER_ISS,
         SEGMENT,
+        0,
     );
     emitted(&mut server, 0);
     server.receive(

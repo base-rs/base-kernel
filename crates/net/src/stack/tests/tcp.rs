@@ -1501,7 +1501,7 @@ fn offsets_each_connections_timestamps_by_a_keyed_hash() {
     // A day after boot, a millisecond apart.
     let now = 86_400_000_000_000;
     let mut frames = Frames::default();
-    let mut syn = |port: u16, now: u64, frames: &mut Frames, stack: &mut Stack| {
+    let syn = |port: u16, now: u64, frames: &mut Frames, stack: &mut Stack| {
         let client = stack.tcp_open();
         stack
             .tcp_connect(client, socket_address(PEER_ADDRESS, port), now, frames)

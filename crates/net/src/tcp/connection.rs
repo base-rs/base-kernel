@@ -130,12 +130,12 @@ pub struct Connection {
     receive_shift: u8,
     /// Whether the peer's SYN offered window scaling, so that ours may.
     scaling: bool,
-    /// Whether this side offers timestamps, and whether both sides send them (RFC 7323, section 3); this side's clock's offset from the monotonic one, in ticks (`set_timestamp_offset`); and the peer's latest timestamp in sequence (TS.Recent), with when it was recorded, `None` for its SYN's, and the acknowledgment last sent (Last.ACK.sent), which decide which segments may update it (section 4.3).
+    /// Whether this side offers timestamps, and whether both sides send them (RFC 7323, section 3); this side's clock's offset from the monotonic one, in ticks (`set_timestamp_offset`); and the peer's latest timestamp in sequence (TS.Recent), with when it was recorded, and the acknowledgment last sent (Last.ACK.sent), which decide which segments may update it (section 4.3).
     offer_timestamps: bool,
     timestamps: bool,
     timestamp_offset: u32,
     recent: u32,
-    recent_at: Option<u64>,
+    recent_at: u64,
     last_acknowledgment: Sequence,
     receive_buffer: VecDeque<u8>,
     /// Segments beyond `receive_next`, ordered, waiting for the gap before them to fill.
@@ -238,7 +238,7 @@ impl Connection {
             timestamps: false,
             timestamp_offset: 0,
             recent: 0,
-            recent_at: None,
+            recent_at: 0,
             last_acknowledgment: Sequence(0),
             receive_buffer: VecDeque::new(),
             out_of_order: Vec::new(),
@@ -293,17 +293,18 @@ impl Connection {
         syn: &Header,
         initial_send: Sequence,
         segment_limit: usize,
+        now: u64,
     ) -> Self {
         let mut connection = Self {
             state: State::SynReceived,
             ..Self::new(local, remote, initial_send, segment_limit)
         };
-        connection.synchronize(syn);
+        connection.synchronize(syn, now);
         connection
     }
 
     /// Take the peer's SYN: its initial sequence number, window, segment size and window scaling.
-    fn synchronize(&mut self, syn: &Header) {
+    fn synchronize(&mut self, syn: &Header, now: u64) {
         self.receive_next = syn.sequence + 1;
         self.window = usize::from(syn.window);
         self.largest_window = self.window;
@@ -318,6 +319,7 @@ impl Connection {
         if let Some(timestamp) = syn.options.timestamp.filter(|_| self.offer_timestamps) {
             self.timestamps = true;
             self.recent = timestamp.value;
+            self.recent_at = now;
             self.segment_size -= TIMESTAMP_LENGTH;
         }
         self.congestion_window = INITIAL_SEGMENTS * self.segment_size;
@@ -700,7 +702,7 @@ impl Connection {
             && (!self.recent_valid(now) || (timestamp.value.wrapping_sub(self.recent) as i32) >= 0)
         {
             self.recent = timestamp.value;
-            self.recent_at = Some(now);
+            self.recent_at = now;
         }
         self.receive_payload(segment, payload, now);
     }
@@ -725,7 +727,7 @@ impl Connection {
         if !flags.contains(Flags::SYN) {
             return;
         }
-        self.synchronize(segment);
+        self.synchronize(segment, now);
         self.ack_pending = true;
         if flags.contains(Flags::ACK) {
             let echo = segment
@@ -1085,7 +1087,7 @@ impl Connection {
         let syn = flags.contains(Flags::SYN);
         let shift = if syn { 0 } else { self.receive_shift };
         let window = (self.receive_window() >> shift).min(usize::from(u16::MAX));
-        let offering = self.state == State::SynSent && self.offer_timestamps;
+        let offering = syn && self.state == State::SynSent && self.offer_timestamps;
         let timestamp = (self.timestamps || offering).then(|| Timestamp {
             value: self.timestamp(now),
             echo: if self.timestamps { self.recent } else { 0 },
@@ -1121,8 +1123,7 @@ impl Connection {
     /// A segment carrying an acknowledgment was sent.
     /// Whether TS.Recent may still be compared with: recorded less than 24 days ago (RFC 7323, section 5.5).
     fn recent_valid(&self, now: u64) -> bool {
-        self.recent_at
-            .is_none_or(|at| now.saturating_sub(at) < TIMESTAMP_LIFETIME)
+        now.saturating_sub(self.recent_at) < TIMESTAMP_LIFETIME
     }
 
     /// This side's timestamp clock at `now`.

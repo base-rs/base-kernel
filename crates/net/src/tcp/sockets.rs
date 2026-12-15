@@ -947,7 +947,7 @@ impl TcpSockets {
         }
         *pending += 1;
         let initial = self.initial_sequence(local, remote, now);
-        let mut connection = Connection::accept(local, remote, syn, initial, segment_limit);
+        let mut connection = Connection::accept(local, remote, syn, initial, segment_limit, now);
         connection.set_timestamp_offset(self.timestamp_offset(local, remote));
         if self.burst > segment_limit {
             connection.set_burst(self.burst);
