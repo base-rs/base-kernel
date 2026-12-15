@@ -46,9 +46,15 @@ fn settle(a: &mut Connection, b: &mut Connection, now: u64) -> usize {
     }
 }
 
-/// A connected pair, after the three-way handshake at time zero.
+/// A connected pair, after the three-way handshake at time zero, without timestamps, so that segments carry `SEGMENT` bytes.
 fn pair() -> (Connection, Connection) {
+    pair_with(false)
+}
+
+/// A connected pair, with timestamps if `timestamps`.
+fn pair_with(timestamps: bool) -> (Connection, Connection) {
     let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    client.offer_timestamps = timestamps;
     let syn = emitted(&mut client, 0);
     let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT);
     settle(&mut client, &mut server, 0);
@@ -94,6 +100,14 @@ fn shakes_hands_and_negotiates_options() {
     assert_eq!(header.options.maximum_segment_size, Some(SEGMENT as u16));
     assert_eq!(header.options.window_scale, Some(shift_for(BUFFER)));
     assert_eq!(header.window, u16::MAX, "a SYN's window is not scaled");
+    assert_eq!(
+        header.options.timestamp,
+        Some(Timestamp {
+            value: CLIENT_ISS.0,
+            echo: 0
+        }),
+        "the clock starts from the initial sequence number"
+    );
     assert!(
         emitted(&mut client, 0).is_empty(),
         "one SYN until the timer expires"
@@ -105,12 +119,21 @@ fn shakes_hands_and_negotiates_options() {
     assert_eq!(reply.flags, Flags::SYN | Flags::ACK);
     assert_eq!(reply.acknowledgment, CLIENT_ISS + 1);
     assert_eq!(reply.options.maximum_segment_size, Some(9000));
+    assert_eq!(
+        reply.options.timestamp,
+        Some(Timestamp {
+            value: SERVER_ISS.0,
+            echo: CLIENT_ISS.0
+        })
+    );
     deliver(&mut client, &syn_ack, 1_000);
     assert_eq!(client.connected(), Ok(true));
-    assert_eq!(client.segment_size, SEGMENT, "the smaller of the two");
-    assert_eq!(server.segment_size, SEGMENT);
+    // The smaller of the two, less the timestamps that every segment carries.
+    assert_eq!(client.segment_size, SEGMENT - TIMESTAMP_LENGTH);
+    assert_eq!(server.segment_size, SEGMENT - TIMESTAMP_LENGTH);
     let ack = emitted(&mut client, 1_000);
     assert_eq!(ack[0].0.flags, Flags::ACK);
+    assert_eq!(ack[0].0.options.timestamp.unwrap().echo, SERVER_ISS.0);
     deliver(&mut server, &ack, 2_000);
     assert_eq!(server.connected(), Ok(true));
     assert_eq!(client.smoothed, Some(1_000), "the SYN was timed");
@@ -120,6 +143,153 @@ fn shakes_hands_and_negotiates_options() {
         (shift_for(BUFFER), shift_for(BUFFER))
     );
     assert!(client.writable() && !client.readable());
+}
+
+#[test]
+fn sends_timestamps_only_if_both_offer_them() {
+    // A peer that offers none: neither side sends them, and segments keep their room.
+    let syn = Header {
+        sequence: Sequence(7),
+        flags: Flags::SYN,
+        window: 1000,
+        options: Options {
+            maximum_segment_size: Some(SEGMENT as u16),
+            ..Options::default()
+        },
+        ..Header::default()
+    };
+    let mut server = Connection::accept(SERVER, CLIENT, &syn, SERVER_ISS, SEGMENT);
+    assert_eq!(emitted(&mut server, 0)[0].0.options.timestamp, None);
+    assert!(!server.timestamps);
+    assert_eq!(server.segment_size, SEGMENT);
+    // This side, told not to offer them, takes none that the peer offers.
+    let (client, server) = pair_with(false);
+    assert!(!client.timestamps && !server.timestamps);
+    let (client, server) = pair_with(true);
+    assert!(client.timestamps && server.timestamps);
+}
+
+#[test]
+fn echoes_the_latest_timestamp_and_rejects_older_ones() {
+    let (mut client, mut server) = pair_with(true);
+    client.set_nodelay(true);
+    client.write([&b"one"[..]]).unwrap();
+    let first = emitted(&mut client, 5 * TIMESTAMP_TICK);
+    let stamp = first[0].0.options.timestamp.unwrap().value;
+    assert_eq!(stamp, CLIENT_ISS.0 + 5);
+    deliver(&mut server, &first, 5 * TIMESTAMP_TICK);
+    assert_eq!(server.recent, stamp);
+    let delayed = server.next_deadline().unwrap();
+    server.poll(delayed);
+    let acknowledgment = emitted(&mut server, delayed);
+    assert_eq!(acknowledgment[0].0.options.timestamp.unwrap().echo, stamp);
+    // Data beyond a gap is held, but its timestamp is not the one to echo: it does not reach the window's left edge.
+    let later = Header {
+        sequence: first[0].0.sequence + 100,
+        options: Options {
+            timestamp: Some(Timestamp {
+                value: stamp + 50,
+                echo: 0,
+            }),
+            ..Options::default()
+        },
+        ..first[0].0
+    };
+    server.receive(&later, b"x", 6 * TIMESTAMP_TICK);
+    assert_eq!(server.recent, stamp);
+    // An old duplicate, in sequence but with an older timestamp, is dropped and answered.
+    emitted(&mut server, 6 * TIMESTAMP_TICK);
+    let old = Header {
+        sequence: first[0].0.sequence + 3,
+        options: Options {
+            timestamp: Some(Timestamp {
+                value: stamp - 1,
+                echo: 0,
+            }),
+            ..Options::default()
+        },
+        ..first[0].0
+    };
+    server.receive(&old, b"two", 7 * TIMESTAMP_TICK);
+    assert!(server.ack_pending, "answered");
+    assert_eq!(read_all(&mut server), b"one", "not taken");
+    // So is one carrying nothing, if only so often; a reset is judged by its sequence number.
+    server.receive(&old, &[], 8 * TIMESTAMP_TICK);
+    let reset = Header {
+        flags: Flags::RST,
+        ..old
+    };
+    server.receive(&reset, &[], 9 * TIMESTAMP_TICK);
+    assert_eq!(server.state(), State::Closed);
+    assert_eq!(server.error(), Some(Error::ConnectionReset));
+}
+
+#[test]
+fn forgets_a_timestamp_after_24_days() {
+    let (mut client, mut server) = pair_with(true);
+    client.set_nodelay(true);
+    client.write([&b"one"[..]]).unwrap();
+    let first = emitted(&mut client, 0);
+    deliver(&mut server, &first, 0);
+    let recent = server.recent;
+    // Long idle, the peer's clock may have wrapped past what was recorded: its next segment is taken, and its timestamp recorded.
+    let much_later = Header {
+        sequence: first[0].0.sequence + 3,
+        options: Options {
+            timestamp: Some(Timestamp {
+                value: recent.wrapping_sub(1_000),
+                echo: 0,
+            }),
+            ..Options::default()
+        },
+        ..first[0].0
+    };
+    server.receive(&much_later, b"two", TIMESTAMP_LIFETIME);
+    assert_eq!(read_all(&mut server), b"onetwo");
+    assert_eq!(server.recent, recent.wrapping_sub(1_000));
+}
+
+#[test]
+fn measures_retransmissions_by_their_timestamps() {
+    let (mut client, mut server) = pair_with(true);
+    client.set_nodelay(true);
+    client.write([&b"lost"[..]]).unwrap();
+    emitted(&mut client, 0);
+    // Lost, and sent again when the timer expires: Karn's algorithm cannot time it, but the echo can.
+    let timeout = client.next_deadline().unwrap();
+    client.poll(timeout);
+    let again = emitted(&mut client, timeout);
+    assert_eq!(client.sample, None);
+    deliver(&mut server, &again, timeout + 30 * TIMESTAMP_TICK);
+    server.poll(server.next_deadline().unwrap());
+    let acknowledgment = emitted(&mut server, timeout + 30 * TIMESTAMP_TICK);
+    let before = client.smoothed;
+    deliver(&mut client, &acknowledgment, timeout + 50 * TIMESTAMP_TICK);
+    assert_ne!(client.smoothed, before);
+    assert_eq!(
+        client.variation,
+        (3 * before.unwrap() / 2 + before.unwrap().abs_diff(50 * TIMESTAMP_TICK)) / 4
+    );
+    // An echo of a time this side has not reached measures nothing.
+    let (mut client, mut server) = pair_with(true);
+    client.set_nodelay(true);
+    client.write([&b"lost"[..]]).unwrap();
+    emitted(&mut client, 0);
+    let timeout = client.next_deadline().unwrap();
+    client.poll(timeout);
+    let again = emitted(&mut client, timeout);
+    deliver(&mut server, &again, timeout);
+    server.poll(server.next_deadline().unwrap());
+    let mut acknowledgment = emitted(&mut server, timeout);
+    let stamp = acknowledgment[0].0.options.timestamp.as_mut().unwrap();
+    stamp.echo = stamp.echo.wrapping_add(1_000_000);
+    let before = (client.smoothed, client.variation);
+    deliver(&mut client, &acknowledgment, timeout + TIMESTAMP_TICK);
+    assert_eq!((client.smoothed, client.variation), before);
+    assert_eq!(
+        client.unacknowledged, client.high,
+        "acknowledged all the same"
+    );
 }
 
 #[test]
@@ -168,6 +338,7 @@ fn scales_windows_only_if_both_offer_to() {
             options: Options {
                 maximum_segment_size: Some(0),
                 window_scale: Some(20),
+                timestamp: None,
             },
             ..Header::default()
         },

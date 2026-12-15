@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! TCP headers (RFC 9293, section 3.1), with the checksum over the IPv4 pseudo-header, and the options the stack uses: the maximum segment size, and window scaling (RFC 7323).
+//! TCP headers (RFC 9293, section 3.1), with the checksum over the IPv4 pseudo-header, and the options the stack uses: the maximum segment size, and window scaling and timestamps (RFC 7323).
 
 use super::Sequence;
 use crate::checksum;
@@ -46,6 +46,15 @@ pub struct Options {
     pub maximum_segment_size: Option<u16>,
     /// The shift the sender applies to the windows it advertises, offered with SYN.
     pub window_scale: Option<u8>,
+    /// The sender's clock, and the latest of the receiver's that it has seen: offered with SYN, and then on every segment.
+    pub timestamp: Option<Timestamp>,
+}
+
+/// A timestamp option's values (RFC 7323, section 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timestamp {
+    pub value: u32,
+    pub echo: u32,
 }
 
 impl Options {
@@ -57,6 +66,9 @@ impl Options {
         }
         if self.window_scale.is_some() {
             length += 4;
+        }
+        if self.timestamp.is_some() {
+            length += 12;
         }
         length
     }
@@ -84,6 +96,12 @@ impl Options {
                     options.maximum_segment_size = Some(u16::from_be_bytes([bytes[2], bytes[3]]))
                 }
                 (3, 3) => options.window_scale = Some(bytes[2]),
+                (8, 10) => {
+                    options.timestamp = Some(Timestamp {
+                        value: u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]),
+                        echo: u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]),
+                    })
+                }
                 _ => {}
             }
             bytes = &bytes[length..];
@@ -102,6 +120,13 @@ impl Options {
         if let Some(shift) = self.window_scale {
             // A no-operation pads the three-byte option to a word.
             bytes[offset..offset + 4].copy_from_slice(&[1, 3, 3, shift]);
+            offset += 4;
+        }
+        if let Some(timestamp) = self.timestamp {
+            // Two no-operations align the ten-byte option, as Linux sends it.
+            bytes[offset..offset + 4].copy_from_slice(&[1, 1, 8, 10]);
+            bytes[offset + 4..offset + 8].copy_from_slice(&timestamp.value.to_be_bytes());
+            bytes[offset + 8..offset + 12].copy_from_slice(&timestamp.echo.to_be_bytes());
         }
     }
 }
@@ -252,9 +277,13 @@ mod tests {
         let options = Options {
             maximum_segment_size: Some(1460),
             window_scale: Some(7),
+            timestamp: Some(Timestamp {
+                value: 0x0102_0304,
+                echo: 0xFFFF_FFFF,
+            }),
         };
         let sent = header(options);
-        assert_eq!(sent.length(), 28);
+        assert_eq!(sent.length(), 40);
         let bytes = segment(&sent, &[b"hello,", b" wor", b"ld"]);
         assert_eq!(
             Header::parse(SOURCE, DESTINATION, &bytes),
@@ -309,7 +338,8 @@ mod tests {
             parse(&[1, 1, 3, 3, 9, 2, 4, 0x05, 0xB4, 0, 2, 4, 0, 1]),
             Options {
                 maximum_segment_size: Some(1460),
-                window_scale: Some(9)
+                window_scale: Some(9),
+                timestamp: None,
             },
             "no-operations, then the end of the options"
         );

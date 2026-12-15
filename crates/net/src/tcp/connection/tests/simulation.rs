@@ -143,7 +143,7 @@ impl Transfer {
 
 /// Send `bytes` from one connection to another, through `forward`, with acknowledgments back through `reverse`, and return how it went once the receiver has read every byte, intact. Fails if that takes longer than `limit`.
 pub(super) fn transfer(bytes: usize, forward: Link, reverse: Link, limit: u64) -> Transfer {
-    let (mut sender, mut receiver) = pair();
+    let (mut sender, mut receiver) = pair_with(true);
     sender.set_nodelay(true);
     let data: Vec<u8> = (0..bytes).map(|index| (index % 251) as u8).collect();
     let (mut forward, mut reverse) = (Direction::new(forward), Direction::new(reverse));

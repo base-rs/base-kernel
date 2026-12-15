@@ -281,6 +281,8 @@ Each milestone ends with something that runs in QEMU and a measurement or test t
 
    NewReno's one repair a round trip, after slow start overflows a queue, is what SACK is to improve.
 
+   Then timestamps (RFC 7323), offered on every SYN and sent on every segment when both sides offer them, as Linux does by default: the clock ticks in milliseconds from the connection's initial sequence number, so that it reveals nothing of the machine's; TS.Recent, the peer's latest timestamp, is taken from segments that reach the window's left edge; a segment with an older one is an old duplicate, dropped and answered (PAWS), unless it is a reset or TS.Recent is 24 days old; and the echo of an acknowledgment after a retransmission, which Karn's algorithm leaves untimed, measures its round trip. Round trips are otherwise still measured in nanoseconds, once a window, which the millisecond timestamps could not match within a data center. Segments carry 12 bytes fewer, 1,448 with an MSS of 1,460, so the simulator, which uses timestamps from here on, reports slightly different numbers. Against Linux on the tap, its segment size falls from 1,460 to 1,448, as it does only when both sides send timestamps.
+
 Then, in this order: IPv6, configured by SLAAC; files (read-only image, virtio-blk), QUIC over zero-copy UDP with segmentation offload, Firecracker and Cloud Hypervisor, aarch64, public-cloud devices.
 
 ## Testing
