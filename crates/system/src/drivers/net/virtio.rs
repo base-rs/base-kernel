@@ -36,7 +36,7 @@ const HEADER_NEEDS_CHECKSUM: u8 = 1;
 const HEADER_DATA_VALID: u8 = 2;
 /// In the header's `gso_type`: a TCP segment over IPv4, to cut at `gso_size` (offset 4) after `hdr_len` bytes of headers (offset 2).
 const HEADER_SEGMENT_TCP4: u8 = 1;
-/// The large transmit buffers for segmented frames, per queue pair, and their size: a frame of up to 64 KiB of headers and payload, after the header. The device returns each once it has taken the frame, not once the peer has it, so they bound bursts waiting to be sent, not data in flight; with all of them lent, connections wait for one as for a full queue.
+/// The large transmit buffers for segmented frames, per queue pair, and their size: a frame of up to 64 KiB of headers and payload, after the header. The device returns each once it has taken the frame, not once the peer has it, so they bound bursts waiting to be sent, not data in flight (unless the host's vhost-net copies nothing, with its `experimental_zcopytx`, and returns them only once the host has sent the data); with all of them lent, connections wait for one as for a full queue.
 const LARGE_BUFFERS: u16 = 16;
 const LARGE_SIZE: usize = 66 * 1024;
 /// The most payload a segmented frame carries, which `LARGE_SIZE` has room for after the virtio, Ethernet, IPv4 and longest TCP headers.

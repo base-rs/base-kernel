@@ -259,7 +259,7 @@ impl<S: FrameSink> Router<'_, S> {
                 }
             }
             None => {
-                // A burst is held whole, for the device to cut and checksum when the neighbor answers.
+                // A burst is held whole, for the device to cut and checksum when the neighbor answers. Up to `PENDING_LIMIT` of them per neighbor: held packets have no byte budget yet.
                 let mut packet = vec![0; length];
                 write(&mut packet, segmented);
                 let held = Held {

@@ -154,7 +154,7 @@ impl Transport {
         }
     }
 
-    /// Negotiate `wanted` features: returns those the device also offers, without any feature in `dependencies` whose required features it does not offer all of, or `None` if the device rejects them.
+    /// Negotiate `wanted` features: returns those the device also offers, without any feature in `dependencies` whose required features it does not offer all of (checked against those offered, so not through chains of dependencies), or `None` if the device rejects them.
     pub fn negotiate(&self, wanted: u64, dependencies: &[(u64, u64)]) -> Option<u64> {
         self.reset();
         self.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
