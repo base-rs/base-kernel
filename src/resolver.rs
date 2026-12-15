@@ -27,9 +27,19 @@ pub struct ResolverContext<'a> {
     closed: &'a AtomicBool,
 }
 
+// Resolvers hold a context across awaits in futures that must be `Send`: it must stay `Send` and `Sync`.
+struct Shareable<T: Send + Sync>(std::marker::PhantomData<T>);
+const _: Option<Shareable<ResolverContext<'static>>> = None;
+
 impl<'a> ResolverContext<'a> {
     pub(crate) fn new(closed: &'a AtomicBool) -> Self {
         Self { closed }
+    }
+
+    /// A context of no selector, which never closes: for calling a resolver directly, as its tests do.
+    pub fn detached() -> ResolverContext<'static> {
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        ResolverContext { closed: &OPEN }
     }
 
     /// Whether the selector has closed, so that a lookup should end.

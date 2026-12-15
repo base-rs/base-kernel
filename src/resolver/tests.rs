@@ -326,6 +326,14 @@ fn tells_resolvers_whether_the_selector_has_closed() {
     assert!(!context.is_closed());
     closed.store(true, Ordering::Release);
     assert!(context.is_closed());
+    assert!(!ResolverContext::detached().is_closed());
+    let direct = block_on(Literals.resolve(
+        &ResolverContext::detached(),
+        Some("10.1.2.3"),
+        hints(),
+        &Cancellation::never(),
+    ));
+    assert_eq!(direct.unwrap(), Some(vec!["10.1.2.3:0".parse().unwrap()]));
 }
 
 #[test]
