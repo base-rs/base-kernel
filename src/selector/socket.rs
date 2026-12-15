@@ -338,7 +338,7 @@ impl<R: NameResolver> SocketOpen for KernelSelector<R> {
         cancellation: &Cancellation,
     ) -> OperationResult<KernelSocket> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let kind = match (domain, kind, protocol) {
             (SocketDomain::Ipv4, SocketType::Datagram, None | Some(SocketProtocol::Udp)) => {
                 Kind::Udp(network::with(network::UDP, |network| {
@@ -365,7 +365,7 @@ impl<R: NameResolver> SocketBind for KernelSelector<R> {
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let address = ipv4(address)?;
         match &socket.kind {
             Kind::Udp(id) => network::with(network::UDP, |network| {
@@ -427,7 +427,7 @@ impl<R: NameResolver> SocketListen for KernelSelector<R> {
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket.require_tcp()?;
         let backlog = usize::try_from(backlog).unwrap_or(0);
         let (home, id, local, nodelay) = place
@@ -498,7 +498,7 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
         cancellation: &Cancellation,
     ) -> OperationResult<(KernelSocket, SocketAddress)> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket.require_tcp()?;
         let mut listeners = place.listeners();
         let home = network::home();
@@ -509,7 +509,7 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
         let mut cancelled = pin!(cancellation.cancelled());
         let mut waiting: Vec<Waiting> = listeners.iter().copied().map(Waiting::new).collect();
         poll_fn(|context| {
-            if let Err(error) = self.check_open() {
+            if let Err(error) = self.core.check_open() {
                 return Poll::Ready(Err(error.into()));
             }
             for (&(shard, id), waiting) in listeners.iter().zip(&mut waiting) {
@@ -538,7 +538,7 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
                 }
             }
             // `close` marks the selector closed before waking waiters: look again now that every copy holds the waker, so that a close since the check above is not missed.
-            if let Err(error) = self.check_open() {
+            if let Err(error) = self.core.check_open() {
                 return Poll::Ready(Err(error.into()));
             }
             if watched
@@ -562,7 +562,7 @@ impl<R: NameResolver> SocketConnect for KernelSelector<R> {
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket.require_tcp()?;
         let address = ipv4(address)?;
         place
@@ -572,12 +572,13 @@ impl<R: NameResolver> SocketConnect for KernelSelector<R> {
                 })
             })
             .map_err(io_error)?;
-        wait_for(self, place, cancellation, |network, id| {
-            match network.stack().tcp_connected(id) {
-                Ok(true) => Attempt::Done(Ok(())),
-                Ok(false) => Attempt::Writable,
-                Err(error) => Attempt::Done(Err(io_error(error).into())),
-            }
+        wait_for(&self.core, place, cancellation, |network, id| match network
+            .stack()
+            .tcp_connected(id)
+        {
+            Ok(true) => Attempt::Done(Ok(())),
+            Ok(false) => Attempt::Writable,
+            Err(error) => Attempt::Done(Err(io_error(error).into())),
         })
         .await
     }
@@ -595,13 +596,13 @@ fn direction(how: Shutdown) -> tcp::Shutdown {
 impl<R: NameResolver> SocketShutdown for KernelSelector<R> {
     /// Shut down after the owned output already handed over, waiting for it to be copied for sending.
     async fn socket_shutdown(&self, socket: &KernelSocket, how: Shutdown) -> io::Result<()> {
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket
             .place()
             .ok_or_else(|| io_error(base_kernel_net::Error::NotConnected))?;
         let how = direction(how);
         let result = wait_for(
-            self,
+            &self.core,
             place,
             &Cancellation::never(),
             |network, id| match network
@@ -630,7 +631,7 @@ impl<R: NameResolver> SocketSetOption<TcpNoDelay> for KernelSelector<R> {
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket.require_tcp()?;
         for (shard, id) in place.listeners() {
             network::with(shard, |network| {
@@ -650,7 +651,7 @@ impl<R: NameResolver> SocketGetOption<TcpNoDelay> for KernelSelector<R> {
         cancellation: &Cancellation,
     ) -> OperationResult<bool> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let (shard, id) = socket.require_tcp()?.get();
         Ok(network::with(shard, |network| network.stack().tcp_nodelay(id)).map_err(io_error)?)
     }

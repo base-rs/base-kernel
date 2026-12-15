@@ -392,9 +392,9 @@ impl<R: NameResolver> SocketPacketReading for KernelSelector<R> {
         &'scheduler self,
         socket: &KernelSocket,
     ) -> io::Result<KernelPacketReader<'scheduler>> {
-        self.check_open()?;
+        self.core.check_open()?;
         Ok(KernelPacketReader {
-            selector: self,
+            selector: &self.core,
             id: socket.require_udp()?,
             pool: None,
             closed: false,
@@ -406,9 +406,9 @@ impl<R: NameResolver> SocketPacketReading for KernelSelector<R> {
         socket: &KernelSocket,
         pool: HeapBufferPool,
     ) -> io::Result<KernelPacketReader<'scheduler>> {
-        self.check_open()?;
+        self.core.check_open()?;
         Ok(KernelPacketReader {
-            selector: self,
+            selector: &self.core,
             id: socket.require_udp()?,
             pool: Some(pool),
             closed: false,
@@ -422,9 +422,9 @@ impl<R: NameResolver> SocketPacketWriting for KernelSelector<R> {
         &'scheduler self,
         socket: &KernelSocket,
     ) -> io::Result<KernelPacketWriter<'scheduler>> {
-        self.check_open()?;
+        self.core.check_open()?;
         Ok(KernelPacketWriter {
-            selector: self,
+            selector: &self.core,
             id: socket.require_udp()?,
             closed: false,
         })

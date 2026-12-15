@@ -27,7 +27,6 @@ use base_scheduler_native::{Selector, SelectorDriver, SelectorWorker};
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
-use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Wake, Waker};
@@ -67,18 +66,10 @@ pub struct KernelSelector<R = Literals> {
 }
 
 /// What a selector's sockets and handles need of it, whatever its resolver.
-pub struct Core {
+pub(crate) struct Core {
     closed: Arc<AtomicBool>,
     drivers: Vec<Arc<DriverShared>>,
     default_pool: OnceLock<HeapBufferPool>,
-}
-
-impl<R> Deref for KernelSelector<R> {
-    type Target = Core;
-
-    fn deref(&self) -> &Core {
-        &self.core
-    }
 }
 
 impl KernelSelector {
@@ -179,7 +170,11 @@ impl<R: NameResolver> base_scheduler::AddressResolution for KernelSelector<R> {
         hints: base_scheduler::AddressHints,
         cancellation: &base_scheduler::Cancellation,
     ) -> impl Future<Output = base_scheduler::OperationResult<Self::Addresses>> + Send {
-        resolver::address_resolve(&self.resolver, name, service, hints, cancellation)
+        let context = resolver::ResolverContext::new(&self.core.closed);
+        async move {
+            resolver::address_resolve(&self.resolver, &context, name, service, hints, cancellation)
+                .await
+        }
     }
 }
 

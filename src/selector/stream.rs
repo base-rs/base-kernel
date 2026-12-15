@@ -389,9 +389,9 @@ impl<R: NameResolver> SocketStreamReading for KernelSelector<R> {
         &'scheduler self,
         socket: &KernelSocket,
     ) -> io::Result<KernelStreamReader<'scheduler>> {
-        self.check_open()?;
+        self.core.check_open()?;
         Ok(KernelStreamReader {
-            selector: self,
+            selector: &self.core,
             place: socket.require_tcp()?.clone(),
             pool: None,
             closed: false,
@@ -403,9 +403,9 @@ impl<R: NameResolver> SocketStreamReading for KernelSelector<R> {
         socket: &KernelSocket,
         pool: HeapBufferPool,
     ) -> io::Result<KernelStreamReader<'scheduler>> {
-        self.check_open()?;
+        self.core.check_open()?;
         Ok(KernelStreamReader {
-            selector: self,
+            selector: &self.core,
             place: socket.require_tcp()?.clone(),
             pool: Some(pool),
             closed: false,
@@ -426,9 +426,9 @@ impl<R: NameResolver> SocketStreamWriting for KernelSelector<R> {
         &'scheduler self,
         socket: &KernelSocket,
     ) -> io::Result<KernelStreamWriter<'scheduler, B>> {
-        self.check_open()?;
+        self.core.check_open()?;
         Ok(KernelStreamWriter {
-            selector: self,
+            selector: &self.core,
             place: socket.require_tcp()?.clone(),
             closed: false,
             _buffer: PhantomData,

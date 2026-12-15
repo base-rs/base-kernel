@@ -224,13 +224,13 @@ mod stream_helpers {
 
 /// Name resolution through a resolver plugged into the selector: a table that records what reaches it, behind which the selector's own validation, services and expansion run.
 mod resolution {
-    use base_kernel::{Literals, NameResolver, Scheduler};
+    use base_kernel::{Literals, NameResolver, ResolverContext, Scheduler};
     use base_scheduler::{
         AddressHints, AddressInfo, AddressResolveError, AddressResolveErrorKind, Cancellation,
         SocketProtocol, SocketType,
     };
     use base_scheduler_conformance::AddressResolutionFixture;
-    use std::net::IpAddr;
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -249,15 +249,16 @@ mod resolution {
     impl NameResolver for Table {
         async fn resolve(
             &self,
+            context: &ResolverContext<'_>,
             name: Option<&str>,
             hints: AddressHints,
             cancellation: &Cancellation,
-        ) -> Result<Option<Vec<IpAddr>>, AddressResolveError> {
+        ) -> Result<Option<Vec<SocketAddr>>, AddressResolveError> {
             *self.0.hints.lock().unwrap() = Some(hints);
             self.0.lookups.fetch_add(1, Ordering::SeqCst);
             match name {
                 Some(NAME) => Ok(Some(
-                    ["10.0.0.1", "fd00::2", "10.0.0.1"]
+                    ["10.0.0.1:0", "[fd00::2]:0", "10.0.0.1:0"]
                         .map(|address| address.parse().unwrap())
                         .to_vec(),
                 )),
@@ -267,7 +268,7 @@ mod resolution {
                     message: "table failure".into(),
                     system_error: None,
                 }),
-                _ => Literals.resolve(name, hints, cancellation).await,
+                _ => Literals.resolve(context, name, hints, cancellation).await,
             }
         }
     }

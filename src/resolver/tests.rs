@@ -15,15 +15,20 @@ struct Table {
 impl NameResolver for Table {
     async fn resolve(
         &self,
+        _: &ResolverContext<'_>,
         name: Option<&str>,
         _: AddressHints,
         _: &Cancellation,
-    ) -> Result<Option<Vec<IpAddr>>, AddressResolveError> {
+    ) -> Result<Option<Vec<SocketAddr>>, AddressResolveError> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         match name {
             Some("example.test") => Ok(Some(vec![
-                "10.0.0.1".parse().unwrap(),
-                "::2".parse().unwrap(),
+                "10.0.0.1:0".parse().unwrap(),
+                "[::2]:0".parse().unwrap(),
+            ])),
+            // With a port, flow information and a scope, of which the port is replaced.
+            Some("scoped.test") => Ok(Some(vec![
+                SocketAddrV6::new("fe80::1".parse().unwrap(), 9, 5, 3).into(),
             ])),
             Some("fail.test") => Err(AddressResolveError {
                 kind: AddressResolveErrorKind::TemporaryFailure,
@@ -42,10 +47,11 @@ struct Nothing;
 impl NameResolver for Nothing {
     async fn resolve(
         &self,
+        _: &ResolverContext<'_>,
         _: Option<&str>,
         _: AddressHints,
         _: &Cancellation,
-    ) -> Result<Option<Vec<IpAddr>>, AddressResolveError> {
+    ) -> Result<Option<Vec<SocketAddr>>, AddressResolveError> {
         Ok(None)
     }
 }
@@ -58,6 +64,7 @@ fn resolve(
 ) -> OperationResult<Vec<AddressInfo>> {
     block_on(address_resolve(
         resolver,
+        &ResolverContext::new(&AtomicBool::new(false)),
         name,
         service,
         hints,
@@ -232,6 +239,7 @@ fn validates_before_resolving() {
     cancelled.cancel();
     let result = block_on(address_resolve(
         &chain,
+        &ResolverContext::new(&AtomicBool::new(false)),
         Some("example.test"),
         PORT,
         hints(),
@@ -278,6 +286,46 @@ fn maps_services_to_ports() {
         )),
         Ok(AddressResolveErrorKind::ServiceUnavailable)
     );
+}
+
+#[test]
+fn keeps_ipv6_scopes_and_flow_information() {
+    let scoped = |name| {
+        resolve(&(Literals, Table::default()), Some(name), PORT, hints())
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.address)
+            .collect::<Vec<_>>()
+    };
+    let expected: SocketAddr = SocketAddrV6::new("fe80::1".parse().unwrap(), 80, 0, 2).into();
+    assert_eq!(scoped("fe80::1%2"), [expected, expected]);
+    let expected: SocketAddr = SocketAddrV6::new("fe80::1".parse().unwrap(), 80, 5, 3).into();
+    assert_eq!(scoped("scoped.test"), [expected, expected]);
+    // A numeric scope is a literal; an interface's name is not.
+    let numeric = AddressHints {
+        numeric_host: true,
+        ..hints()
+    };
+    assert_eq!(
+        entries(resolve(&Literals, Some("fe80::1%2"), PORT, numeric)).len(),
+        2
+    );
+    for name in ["fe80::1%eth0", "10.0.0.1%2", "fe80::1%"] {
+        assert_eq!(
+            failure_kind(resolve(&Literals, Some(name), PORT, numeric)),
+            Ok(AddressResolveErrorKind::NameNotFound),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn tells_resolvers_whether_the_selector_has_closed() {
+    let closed = AtomicBool::new(false);
+    let context = ResolverContext::new(&closed);
+    assert!(!context.is_closed());
+    closed.store(true, Ordering::Release);
+    assert!(context.is_closed());
 }
 
 #[test]
