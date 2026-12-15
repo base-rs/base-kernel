@@ -35,12 +35,13 @@ pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
 /// Frames a shard received for another, and handed on.
 pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
 
-/// The lease DHCP holds for the interface, if it configures it.
-static LEASE: Mutex<Option<Lease>> = Mutex::new(None);
+/// The lease DHCP holds for the interface, if it configures it, as the other shards have it: with the number of the change that brought it, which shard 0 numbers in order as it makes them, so that a change handed on late cannot undo a later one.
+static LEASE: Mutex<(u64, Option<Lease>)> = Mutex::new((0, None));
+static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// The lease the interface's address comes from, if DHCP configures it and holds one: with its router and DNS servers.
 pub fn lease() -> Option<Lease> {
-    LEASE.lock().clone()
+    LEASE.lock().1.clone()
 }
 
 /// One shard of the network: a stack, and the device queue pair it receives from and transmits on.
@@ -194,20 +195,31 @@ pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
         let result = operation(&mut shard);
         wakers.append(&mut shard.woken);
         shard.stack.take_effects(&mut wakers, &mut released);
-        (result, shard.stack.take_lease_change())
+        let change = shard.stack.take_lease_change();
+        // Numbered while the shard that made them is locked, so in order.
+        let change = change.map(|lease| (CHANGES.fetch_add(1, Ordering::Relaxed) + 1, lease));
+        (result, change)
     };
     wake(&mut wakers);
     drop(released);
-    if let Some(lease) = change {
-        configure(index, lease);
+    if let Some((number, lease)) = change {
+        configure(index, number, lease);
     }
     result
 }
 
-/// Give every shard but `from`, whose DHCP client obtained or lost it, `lease`'s configuration.
-fn configure(from: usize, lease: Option<Lease>) {
-    match &lease {
-        Some(lease) => {
+/// Give every shard but `from`, whose DHCP client obtained or lost it, `lease`'s configuration, unless a later change came first. Holds `LEASE` while it locks the shards one at a time, which no holder of a shard's lock takes.
+fn configure(from: usize, number: u64, lease: Option<Lease>) {
+    let mut current = LEASE.lock();
+    if number <= current.0 {
+        return;
+    }
+    // A renewal that changes nothing is not worth a line.
+    let same =
+        |a: &Lease, b: &Lease| (a.address, a.router, &a.dns) == (b.address, b.router, &b.dns);
+    match (&lease, &current.1) {
+        (Some(lease), Some(previous)) if same(lease, previous) => {}
+        (Some(lease), _) => {
             use core::fmt::Write;
             let mut text = alloc::format!("base-kernel: network {}", lease.address);
             if let Some(router) = lease.router {
@@ -222,12 +234,12 @@ fn configure(from: usize, lease: Option<Lease>) {
                 lease.seconds
             );
         }
-        None => kprintln!("base-kernel: network: lease lost; asking again"),
+        (None, _) => kprintln!("base-kernel: network: lease lost; asking again"),
     }
     for index in (0..count()).filter(|&index| index != from) {
         lock(index).stack.configure(lease.as_ref());
     }
-    *LEASE.lock() = lease;
+    *current = (number, lease);
 }
 
 /// For shard `index`'s owner: poll it (see `Shard::poll`), then hand the frames it received for other shards to them, adding the readers they woke to `wakers`. Returns whether frames arrived.

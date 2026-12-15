@@ -435,6 +435,27 @@ fn refuses_an_acknowledgment_of_an_unusable_address() {
 }
 
 #[test]
+fn holds_a_lease_for_a_minute_at_least() {
+    let mut client = Client::new(MAC, 7, 0);
+    client.transmission(0).unwrap();
+    client.receive(&granted(&client, OFFER), 0);
+    client.transmission(0).unwrap();
+    let fleeting = reply(
+        &client,
+        ACK,
+        &[
+            (OPTION_SERVER, &SERVER.0),
+            (OPTION_LEASE_TIME, &0u32.to_be_bytes()),
+        ],
+    );
+    let Some(Event::Configured(lease)) = client.receive(&fleeting, 0) else {
+        panic!("not configured");
+    };
+    assert_eq!(lease.seconds, MINIMUM_LEASE);
+    assert_eq!(client.next_deadline(), 30 * SECOND);
+}
+
+#[test]
 fn takes_a_classful_prefix_without_a_subnet_mask() {
     for (first, prefix) in [(10, 8), (172, 16), (192, 24)] {
         let reply = Reply {

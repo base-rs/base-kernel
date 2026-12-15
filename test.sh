@@ -57,8 +57,9 @@ network_check() {
 
 # dhcp_check: boot the `network` example on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port.
 dhcp_check() {
-	local log port=17007
+	local log port
 	log=$(mktemp)
+	port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 	BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:$port-:7" \
 		timeout 120 cargo boot -q ${PROFILE:-} --example network -- 10 >"$log" 2>&1 &
 	local vm=$!
@@ -69,7 +70,7 @@ dhcp_check() {
 	local problems=()
 	grep -q "^base-kernel: network 10.0.2.15/24 via 10.0.2.2, DNS 10.0.2.3, leased from 10.0.2.2" "$log" || problems+=("no lease")
 	# The lease comes before the program starts.
-	[ "$(grep -n "leased from" "$log" | cut -d: -f1)" -lt "$(grep -n "answering" "$log" | cut -d: -f1)" ] 2>/dev/null || problems+=("leased late")
+	[ "$(grep -n -m1 "leased from" "$log" | cut -d: -f1)" -lt "$(grep -n -m1 "answering" "$log" | cut -d: -f1)" ] 2>/dev/null || problems+=("leased late")
 	# User-mode networking is slow: a megabyte shows the address carries TCP.
 	timeout 30 python3 -I -c '
 import os, socket, sys

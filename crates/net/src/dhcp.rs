@@ -59,6 +59,8 @@ const LAST_RETRY: u64 = 64 * SECOND;
 const REQUEST_ATTEMPTS: u32 = 4;
 /// The shortest wait between requests to renew or rebind (RFC 2131, section 4.4.5).
 const RENEWAL_RETRY: u64 = 60 * SECOND;
+/// The shortest lease used, so that a server granting none or a few seconds cannot keep the client cycling without backoff.
+pub const MINIMUM_LEASE: u32 = 60;
 
 /// An interface's configuration from a lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,7 +187,7 @@ impl Reply {
                 .filter(Address::is_routable)
                 .collect(),
             server,
-            seconds: self.lease.unwrap_or(INFINITE),
+            seconds: self.lease.unwrap_or(INFINITE).max(MINIMUM_LEASE),
         })
     }
 }
