@@ -11,7 +11,7 @@ pub const PROTOCOL_UDP: u8 = 17;
 pub const PROTOCOL_TCP: u8 = 6;
 const DEFAULT_TTL: u8 = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Address(pub [u8; 4]);
 
 impl Address {
@@ -46,6 +46,14 @@ impl core::fmt::Display for Address {
 pub struct Cidr {
     pub address: Address,
     pub prefix: u8,
+}
+
+impl Cidr {
+    /// No address yet: an interface's while DHCP acquires one, through which only broadcast is reachable.
+    pub const UNSPECIFIED: Self = Self {
+        address: Address([0; 4]),
+        prefix: 32,
+    };
 }
 
 impl Cidr {

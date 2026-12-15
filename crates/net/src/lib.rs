@@ -5,7 +5,7 @@
 //!
 //! Independent of the kernel and its devices, so that they build, test and fuzz on the host: a [`Stack`] takes received frames and the time, writes the frames to send through a [`FrameSink`], and says when its timers next need it. The kernel's network module (`base_kernel_system::network`) connects it to devices and sockets.
 //!
-//! So far: Ethernet, ARP with a neighbor table, IPv4 without fragmentation, ICMP echo, UDP sockets, and TCP, over an Ethernet interface and loopback.
+//! So far: Ethernet, ARP with a neighbor table, IPv4 without fragmentation, ICMP echo, UDP sockets, TCP, and a DHCP client, over an Ethernet interface and loopback.
 
 #![no_std]
 
@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod arp;
 pub mod checksum;
+pub mod dhcp;
 mod error;
 pub mod ethernet;
 pub mod icmp;
@@ -49,6 +50,11 @@ pub struct Interface {
 }
 
 impl Interface {
+    /// Whether the interface has an address, rather than `Cidr::UNSPECIFIED`.
+    pub fn is_configured(&self) -> bool {
+        self.address != Cidr::UNSPECIFIED
+    }
+
     /// Whether `address` is a broadcast address on this interface: the limited broadcast, or the network's.
     pub fn is_broadcast(&self, address: ipv4::Address) -> bool {
         address == ipv4::Address::BROADCAST || Some(address) == self.address.broadcast()

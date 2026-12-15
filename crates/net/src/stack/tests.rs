@@ -10,6 +10,7 @@ use alloc::task::Wake;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod checksums;
+mod dhcp;
 mod segmentation;
 mod shards;
 mod tcp;
