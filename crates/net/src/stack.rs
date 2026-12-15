@@ -58,6 +58,28 @@ pub trait FrameSink {
             Some(length)
         })
     }
+
+    /// Transmit a frame as `send_checksummed` does, whose TCP segment the device cuts as `segmentation` says, each piece with its checksum completed. `write` is given room for up to the burst passed to `Stack::set_segmentation`, and only a sink that can do this is given one there: the default panics.
+    fn send_segmented(
+        &mut self,
+        segmentation: Segmentation,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        let _ = (segmentation, write);
+        unimplemented!("segmentation was not set up for this sink");
+    }
+}
+
+/// How a device is to cut a TCP segment larger than the connection's segment size into segments of that size (TCP segmentation offload; see `FrameSink::send_segmented`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segmentation {
+    /// Where the TCP segment starts in the frame, and where its checksum is within it, as for `FrameSink::send_checksummed`.
+    pub start: usize,
+    pub offset: usize,
+    /// The length of the Ethernet, IPv4 and TCP headers that every segment repeats.
+    pub headers: usize,
+    /// The payload of each segment but the last.
+    pub size: usize,
 }
 
 /// Where a TCP or UDP segment starts in a frame the stack sends.
@@ -155,6 +177,7 @@ impl<S: FrameSink> Router<'_, S> {
         remote: SocketAddrV4,
         header: &tcp::Header,
         payload: &[&[u8]],
+        segment_size: usize,
     ) -> bool {
         let interface = match self.interface {
             _ if is_local(self.interface, *remote.ip()) => {
@@ -199,19 +222,37 @@ impl<S: FrameSink> Router<'_, S> {
                 offset += piece.len();
             }
         };
+        // A payload longer than the connection's segments is a burst, for the device to cut.
+        let segmented = segment_length - header.length() > segment_size;
         match self.neighbors.lookup(next_hop) {
             Some(mac) => {
-                self.sink
-                    .send_checksummed(SEGMENT_START, tcp::header::CHECKSUM_OFFSET, |frame| {
-                        ethernet::Header {
-                            destination: mac,
-                            source: interface.mac,
-                            kind: ethernet::TYPE_IPV4,
-                        }
-                        .write(frame);
-                        write(&mut frame[ethernet::HEADER_LENGTH..], true);
-                        Some(ethernet::HEADER_LENGTH + length)
-                    })
+                let frame = |frame: &mut [u8]| {
+                    ethernet::Header {
+                        destination: mac,
+                        source: interface.mac,
+                        kind: ethernet::TYPE_IPV4,
+                    }
+                    .write(frame);
+                    write(&mut frame[ethernet::HEADER_LENGTH..], true);
+                    Some(ethernet::HEADER_LENGTH + length)
+                };
+                if segmented {
+                    let segmentation = Segmentation {
+                        start: SEGMENT_START,
+                        offset: tcp::header::CHECKSUM_OFFSET,
+                        headers: SEGMENT_START + header.length(),
+                        size: segment_size,
+                    };
+                    self.sink.send_segmented(segmentation, frame)
+                } else {
+                    self.sink
+                        .send_checksummed(SEGMENT_START, tcp::header::CHECKSUM_OFFSET, frame)
+                }
+            }
+            // A held packet is sent as it is, which a burst cannot be: it is dropped, and retransmitted in segments.
+            None if segmented => {
+                *self.dropped += 1;
+                true
             }
             None => {
                 let mut packet = vec![0; length];
@@ -237,7 +278,8 @@ fn is_local(interface: Option<Interface>, ip: Ipv4Addr) -> bool {
 }
 
 /// How a TCP operation sends segments.
-type TcpEmit<'a> = dyn FnMut(SocketAddrV4, SocketAddrV4, &tcp::Header, &[&[u8]]) -> bool + 'a;
+type TcpEmit<'a> =
+    dyn FnMut(SocketAddrV4, SocketAddrV4, &tcp::Header, &[&[u8]], usize) -> bool + 'a;
 
 impl Stack {
     pub fn new(interface: Option<Interface>) -> Self {
@@ -518,9 +560,12 @@ impl Stack {
                 sink: &mut *sink,
                 now,
             };
-            operation(&mut self.tcp, &mut |local, remote, header, payload| {
-                router.send_tcp(local, remote, header, payload)
-            })
+            operation(
+                &mut self.tcp,
+                &mut |local, remote, header, payload, size| {
+                    router.send_tcp(local, remote, header, payload, size)
+                },
+            )
         };
         while let Some((source, destination, header, payload)) = self.loopback.pop_front() {
             let mut router = Router {
@@ -538,12 +583,21 @@ impl Stack {
                 &payload,
                 LOOPBACK_SEGMENT_LIMIT,
                 now,
-                &mut |local, remote, header, payload| {
-                    router.send_tcp(local, remote, header, payload)
+                &mut |local, remote, header, payload, size| {
+                    router.send_tcp(local, remote, header, payload, size)
                 },
             );
         }
         result
+    }
+
+    /// Let TCP connections over the interface hand the sink segments of up to `burst` bytes, which it cuts into segments of each connection's size (`FrameSink::send_segmented`): for a device with TCP segmentation offload. Connections made from then on take it. At most what an IPv4 packet carries after the longest headers.
+    pub fn set_segmentation(&mut self, burst: usize) {
+        assert!(
+            burst <= 65_535 - ipv4::MINIMUM_HEADER_LENGTH - tcp::header::HEADER_LIMIT,
+            "a burst of {burst} bytes does not fit an IPv4 packet"
+        );
+        self.tcp.set_burst(burst);
     }
 
     /// Seed TCP's ephemeral ports and initial sequence numbers, with random numbers.

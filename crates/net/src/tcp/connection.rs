@@ -97,6 +97,8 @@ pub struct Connection {
     segment_size: usize,
     /// The largest segment the route carries, offered to the peer.
     segment_limit: usize,
+    /// The most to hand over in one emitted segment, for a device that cuts it into segments of `segment_size` (TCP segmentation offload); no more than one segment when zero or smaller.
+    burst: usize,
     send_buffer: VecDeque<u8>,
     /// Sending is shut down: a FIN follows the buffered data.
     fin_queued: bool,
@@ -195,6 +197,7 @@ impl Connection {
             send_shift: 0,
             segment_size: segment_limit.min(DEFAULT_SEGMENT_SIZE),
             segment_limit,
+            burst: 0,
             send_buffer: VecDeque::new(),
             fin_queued: false,
             fin_sent: false,
@@ -289,6 +292,16 @@ impl Connection {
 
     pub fn error(&self) -> Option<Error> {
         self.error
+    }
+
+    /// Let one emitted segment carry up to `bytes`, for a device that cuts it into segments of `segment_size` before sending them, each with the same header but its own sequence number, and with PSH and FIN only on the last.
+    pub fn set_burst(&mut self, bytes: usize) {
+        self.burst = bytes;
+    }
+
+    /// The size of the segments sent, which an emitted segment longer than it is cut into.
+    pub fn segment_size(&self) -> usize {
+        self.segment_size
     }
 
     pub fn set_nodelay(&mut self, nodelay: bool) {
@@ -1054,7 +1067,19 @@ impl Connection {
                     .window
                     .min(self.congestion_window)
                     .saturating_sub(in_flight);
-                let length = available.min(allowance).min(self.segment_size);
+                let mut length = available
+                    .min(allowance)
+                    .min(self.segment_size.max(self.burst));
+                // A burst carries whole segments, and a short one at its end only where that segment would go at once on its own: the last of the data, with no short segment unacknowledged unless Nagle's algorithm is off.
+                let tail = length % self.segment_size;
+                if length > self.segment_size
+                    && tail > 0
+                    && !(length == available
+                        && (self.nodelay
+                            || self.short_end.is_none_or(|end| end <= self.unacknowledged)))
+                {
+                    length -= tail;
+                }
                 let fin = fin_due && length == available;
                 if length == 0 && !fin {
                     break;
@@ -1088,7 +1113,7 @@ impl Connection {
                 if self.sample.is_none() && self.next == self.high {
                     self.sample = Some((end, now));
                 }
-                if length > 0 && length < self.segment_size {
+                if !length.is_multiple_of(self.segment_size) {
                     self.short_end = Some(end);
                 }
                 self.next = end;

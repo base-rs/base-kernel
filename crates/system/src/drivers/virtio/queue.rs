@@ -129,6 +129,30 @@ impl Queue {
         }
     }
 
+    /// Give the device `length` bytes at `address` in place of buffer `index`, for a frame too large for it, until `restore`. Takes effect at the next `publish`.
+    pub fn post_at(&mut self, index: u16, address: u64, length: u32) {
+        // SAFETY: Within the descriptor table; the device reads the descriptor only once it is posted.
+        unsafe {
+            write_volatile(
+                &raw mut (*self.descriptors.add(usize::from(index))).address,
+                address,
+            )
+        };
+        self.post(index, length);
+    }
+
+    /// Point descriptor `index` at its own buffer again, after `post_at`, once the device has returned it.
+    pub fn restore(&mut self, index: u16) {
+        let address = self.buffers as u64 + u64::from(index) * u64::from(self.buffer_size);
+        // SAFETY: As for `post_at`; the device has returned the descriptor.
+        unsafe {
+            write_volatile(
+                &raw mut (*self.descriptors.add(usize::from(index))).address,
+                address,
+            )
+        };
+    }
+
     /// Give buffer `index` to the device, `length` bytes of it for the device to read (ignored for device-written buffers). Takes effect at the next `publish`.
     pub fn post(&mut self, index: u16, length: u32) {
         // SAFETY: Within the rings; the device reads these entries only after `publish`.

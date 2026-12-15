@@ -57,6 +57,9 @@ fn shard(
 ) -> Mutex<Shard> {
     let mut stack = Stack::new(interface);
     stack.set_shard(index, count);
+    if device.as_ref().is_some_and(QueuePair::segments) {
+        stack.set_segmentation(crate::drivers::net::virtio::SEGMENTATION_BURST);
+    }
     // Unpredictable ephemeral ports and TCP sequence numbers, from the processor's random number generator.
     let random = || arch::rdrand().unwrap_or(0);
     stack.seed_ephemeral_ports(random());
@@ -97,6 +100,18 @@ impl FrameSink for Sink<'_, '_> {
                 Some(length)
             }),
         }
+    }
+
+    fn send_segmented(
+        &mut self,
+        segmentation: base_kernel_net::Segmentation,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        // Only a shard whose queue pair segments is given bursts to send.
+        self.0
+            .as_mut()
+            .expect("a device")
+            .send_segmented(segmentation, write)
     }
 }
 
