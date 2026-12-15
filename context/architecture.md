@@ -233,7 +233,13 @@ Each milestone ends with something that runs in QEMU and a measurement or test t
    | HTTP hello | 8 | 32 | 277,363 (95, 421) | 652,623 (45, 104) |
    | HTTP hello | 8 | 128 | 544,209 (167, 660) | 1,334,336 (87, 249) |
 
-   The host's load rose from 7 to 25 during these runs, from other work. 4096-byte echo at 32 connections, which reached 321,000 in quieter runs an hour earlier, collapsed in some runs under that load, with affinity more than without: when the host deschedules a vCPU, its shards' tasks wait for it until watchers judge it stuck (1 ms), where they would otherwise have been stolen. It is to be measured again on a quiet host.
+   The host's load rose from 7 to 25 during these runs, from other work. 4096-byte echo at 32 connections, which reached 321,000 in quieter runs an hour earlier, collapsed in some runs under that load, with affinity more than without (65,000 against 124,000 in one paired round; in four others affinity matched or beat stealing). Why is not yet known. Candidates:
+   - Tasks on a vCPU the host deschedules wait for it until watchers judge it stuck (1 ms), where they would otherwise have been stolen.
+   - Its queue pair's frames and its shards' timers wait for it regardless, for the host's whole timeslice, which a p99 of 2.5 ms fits better than the 1 ms bound.
+   - An owner preempted while it holds its shard's lock, across a whole receive batch, leaves other CPUs spinning; they reach no turn boundary, watchers judge them stuck and steal tasks whose connections are in the same shards.
+   - Without segmentation offload, 4096 bytes takes three frames each way where Linux sends one, tripling the work of vhost threads that share the loaded host CPUs, and filling transmit rings, which makes connections wait for transmit interrupts.
+
+   To tell them apart, a collapsed run needs the guest's steal time, watchers' judgements, shard lock spins, transmit-queue waits and receive batch sizes, and a rerun on a quiet host. Watching also costs idle vCPUs a turn about once a millisecond while affine workers hold tasks (a few uncontended shard locks and a halt and timer exit), which belongs in that measurement too.
 
 Then: IPv6, DHCP and DNS, files (read-only image, virtio-blk), graceful shutdown from ACPI power-off, QUIC over zero-copy UDP with segmentation offload, Firecracker and Cloud Hypervisor, aarch64, public-cloud devices.
 
