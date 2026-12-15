@@ -579,7 +579,12 @@ fn holds_out_of_order_data_as_merged_ranges() {
         server
             .out_of_order
             .iter()
-            .map(|(sequence, bytes)| ((*sequence - start) as usize, bytes.clone()))
+            .map(|(sequence, bytes)| {
+                (
+                    (*sequence - start) as usize,
+                    bytes.iter().copied().collect::<Vec<_>>(),
+                )
+            })
             .collect::<Vec<_>>()
     };
     // Apart, then the next after the first, a retransmission within it, and one before the second that touches it.

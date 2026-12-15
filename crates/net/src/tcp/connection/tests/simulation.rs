@@ -149,6 +149,7 @@ pub(super) fn transfer(bytes: usize, forward: Link, reverse: Link, limit: u64) -
     let (mut forward, mut reverse) = (Direction::new(forward), Direction::new(reverse));
     let (mut written, mut received) = (0, Vec::with_capacity(bytes));
     let mut now = 0;
+    let mut last = 0;
     loop {
         while written < bytes {
             match sender.write([&data[written..]]) {
@@ -183,6 +184,8 @@ pub(super) fn transfer(bytes: usize, forward: Link, reverse: Link, limit: u64) -
         .flatten()
         .min()
         .expect("something to wait for");
+        assert!(now >= last, "time goes forward");
+        last = now;
         assert!(
             now < limit,
             "{} of {bytes} bytes after {} ms",
