@@ -5,7 +5,7 @@
 //!
 //! Each Native worker enters one `KernelDriver`. Its turn parks the worker's kernel thread until the deadline or the driver's waker, which unparks it: a wake-up from another CPU costs an interrupt only if that CPU has halted.
 //!
-//! The drivers own the network's shards between them, driver `i` of `n` those whose index divided by `n` leaves `i`: its turn polls each shard's queue pair for frames and the shard's timers, and before parking asks the queue pairs to interrupt, so that a frame arriving meanwhile unparks it.
+//! The drivers own the network's shards between them, driver `i` of `n` those whose index divided by `n` leaves `i`: its turn polls each shard's queue pair for frames and the shard's timers, and before parking asks the queue pairs to interrupt, so that a frame arriving meanwhile unparks it. A worker that owns shards declares itself affine to Native, which then leaves the tasks its turns wake on it, unless it stalls: those tasks' connections are in its shards, and run elsewhere they would contend for the shards' locks.
 //!
 //! Sockets (`socket`) and their packet and stream handles (`packet`, `stream`) operate on the kernel's network directly, from any worker: an operation runs as far as it can under its socket's shard's lock, and otherwise waits for its socket's waker. TCP over loopback is delivered within the operation that sends it. Owned stream output belongs to its socket once submitted, which releases it when it is copied for sending, abandoned by its writer, or closed with the socket; other operations retain no storage beyond their own futures, so closing the selector retires everything at once.
 
@@ -213,6 +213,11 @@ impl SelectorWorker for KernelWorker {
 
     fn close(&mut self) {
         self.shared.closed.store(true, Ordering::Release);
+    }
+
+    /// A worker that owns network shards keeps the tasks its turns wake: their connections are in its shards, whose locks a task on another CPU would contend for. Native takes them from it only if it stalls.
+    fn affine(&self) -> bool {
+        !self.shards.is_empty()
     }
 
     fn turn(&mut self, timeout: Option<Duration>) -> io::Result<bool> {
