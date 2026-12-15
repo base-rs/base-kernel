@@ -76,9 +76,21 @@ pub struct QueuePair {
     verifies: bool,
     /// Large buffers for segmented frames, if the device segments.
     large: Option<Large>,
-    /// Whether received frames may span several buffers, and where they are gathered.
+    /// Whether received frames may span several buffers; the frame being gathered from them, which may continue in the next `receive`; and the buffer to gather the next one in.
     mergeable: bool,
+    gather: Option<Gather>,
     gathered: Vec<u8>,
+}
+
+/// A received frame spread across several buffers, gathered so far.
+struct Gather {
+    frame: Vec<u8>,
+    /// The buffers still to come.
+    remaining: u16,
+    /// Whether its checksums need no verifying, as its first buffer's header says.
+    verified: bool,
+    /// Whether it is within `GATHER_LIMIT` so far; one that is not is dropped, its buffers returned uncopied.
+    fits: bool,
 }
 
 /// Large transmit buffers, and which transmit descriptor points at each one in use.
@@ -247,6 +259,7 @@ impl VirtioNet {
                     verifies: features & FEATURE_GUEST_CHECKSUM != 0,
                     large,
                     mergeable: features & FEATURE_MERGEABLE != 0,
+                    gather: None,
                     gathered: if features & FEATURE_MERGEABLE != 0 {
                         Vec::with_capacity(GATHER_LIMIT)
                     } else {
@@ -307,20 +320,13 @@ impl QueuePair {
         mut handle: impl FnMut(&[u8], bool, &mut Transmitter<'_>),
     ) -> usize {
         let mut count = 0;
+        let mut posted = false;
         while count < limit {
             let Some(used) = self.receive.take_used() else {
                 break;
             };
             let length = (used.length as usize).min(BUFFER_SIZE as usize);
             let buffer = self.receive.buffer(used.index);
-            // A received checksum is valid, or, from the host itself, left for a device to complete, which no device on the way will.
-            let verified =
-                self.verifies && buffer[0] & (HEADER_NEEDS_CHECKSUM | HEADER_DATA_VALID) != 0;
-            let spread = if self.mergeable {
-                u16::from_le_bytes([buffer[10], buffer[11]])
-            } else {
-                1
-            };
             let mut transmitter = Transmitter {
                 queue: &mut self.transmit,
                 free: &mut self.free,
@@ -328,38 +334,54 @@ impl QueuePair {
                 checksums: self.checksums,
                 large: self.large.as_mut(),
             };
-            if spread <= 1 {
-                // The device-written buffer is not touched by the device again until it is posted below.
-                handle(
-                    buffer.get(HEADER_LENGTH..length).unwrap_or(&[]),
-                    verified,
-                    &mut transmitter,
-                );
-                self.receive.post(used.index, 0);
-            } else {
-                // Gathered, each buffer returned to the device once copied: the device publishes all of a frame's buffers at once.
-                self.gathered.clear();
-                self.gathered
-                    .extend_from_slice(buffer.get(HEADER_LENGTH..length).unwrap_or(&[]));
-                self.receive.post(used.index, 0);
-                let mut complete = true;
-                for _ in 1..spread {
-                    let Some(used) = self.receive.take_used() else {
-                        complete = false;
-                        break;
-                    };
-                    let length = (used.length as usize).min(BUFFER_SIZE as usize);
-                    self.gathered
-                        .extend_from_slice(&self.receive.buffer(used.index)[..length]);
-                    self.receive.post(used.index, 0);
+            if let Some(gather) = &mut self.gather {
+                // The next of a frame's buffers, which the device may publish separately from its first: gathered while the frame fits, and the frame handed up after its last.
+                if gather.fits && gather.frame.len() + length <= GATHER_LIMIT {
+                    gather.frame.extend_from_slice(&buffer[..length]);
+                } else {
+                    gather.fits = false;
                 }
-                if complete && self.gathered.len() <= GATHER_LIMIT {
-                    handle(&self.gathered, verified, &mut transmitter);
+                gather.remaining -= 1;
+                if gather.remaining == 0 {
+                    if gather.fits {
+                        handle(&gather.frame, gather.verified, &mut transmitter);
+                    }
+                    count += 1;
+                }
+            } else {
+                // A received checksum is valid, or, from the host itself, left for a device to complete, which no device on the way will.
+                let verified =
+                    self.verifies && buffer[0] & (HEADER_NEEDS_CHECKSUM | HEADER_DATA_VALID) != 0;
+                let frame = buffer.get(HEADER_LENGTH..length).unwrap_or(&[]);
+                let spread = if self.mergeable {
+                    u16::from_le_bytes([buffer[10], buffer[11]])
+                } else {
+                    1
+                };
+                if spread <= 1 {
+                    // The device-written buffer is not touched by the device again until it is posted below.
+                    handle(frame, verified, &mut transmitter);
+                    count += 1;
+                } else {
+                    let mut gathered = core::mem::take(&mut self.gathered);
+                    gathered.clear();
+                    gathered.extend_from_slice(frame);
+                    self.gather = Some(Gather {
+                        frame: gathered,
+                        remaining: spread - 1,
+                        verified,
+                        fits: true,
+                    });
                 }
             }
-            count += 1;
+            // A frame gathered whole leaves its buffer for the next.
+            if let Some(gather) = self.gather.take_if(|gather| gather.remaining == 0) {
+                self.gathered = gather.frame;
+            }
+            self.receive.post(used.index, 0);
+            posted = true;
         }
-        if count > 0 {
+        if posted {
             self.receive.publish();
         }
         count

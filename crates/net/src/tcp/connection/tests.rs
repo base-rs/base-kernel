@@ -541,6 +541,25 @@ fn holds_a_bounded_number_of_segments_out_of_order() {
 }
 
 #[test]
+fn holds_no_more_out_of_order_than_the_window() {
+    let (_, mut server) = pair();
+    let start = server.receive_next;
+    let window = server.receive_window();
+    // Overlapping segments, each within the window, as large as segments received whole may be.
+    for index in 0..4 {
+        let header = Header {
+            sequence: start + 1 + index,
+            acknowledgment: server.next,
+            flags: Flags::ACK,
+            window: 100,
+            ..Header::default()
+        };
+        server.receive(&header, &vec![0; window / 3], 0);
+    }
+    assert_eq!(server.out_of_order.len(), 3);
+}
+
+#[test]
 fn retransmits_on_three_duplicate_acknowledgments_and_recovers() {
     let (mut client, mut server) = pair();
     client.write([&vec![9; 8 * SEGMENT][..]]).unwrap();
