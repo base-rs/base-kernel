@@ -399,7 +399,7 @@ impl Client {
         Some(Event::Configured(lease))
     }
 
-    /// Set T1, T2 and the expiry from a lease of `seconds` granted at `now`: T1 and T2 at half and seven eighths of it unless the server says otherwise, and in order.
+    /// Set T1, T2 and the expiry from a lease of `seconds` granted at `now`: T1 and T2 at half and seven eighths of it unless the server says otherwise, in order, and not before half the shortest lease, so that a server's zero cannot keep the client renewing without backoff.
     fn set_timers(&mut self, seconds: u32, renewal: Option<u32>, rebinding: Option<u32>, now: u64) {
         if seconds == INFINITE {
             (self.renew_at, self.rebind_at, self.expires_at) = (u64::MAX, u64::MAX, u64::MAX);
@@ -407,8 +407,11 @@ impl Client {
         }
         let at = |seconds: u64| now.saturating_add(seconds * SECOND);
         let lease = u64::from(seconds);
-        let rebind = rebinding.map_or(lease * 7 / 8, u64::from).min(lease);
-        let renew = renewal.map_or(lease / 2, u64::from).min(rebind);
+        let earliest = u64::from(MINIMUM_LEASE / 2);
+        let rebind = rebinding
+            .map_or(lease * 7 / 8, u64::from)
+            .clamp(earliest, lease);
+        let renew = renewal.map_or(lease / 2, u64::from).clamp(earliest, rebind);
         (self.renew_at, self.rebind_at, self.expires_at) = (at(renew), at(rebind), at(lease));
     }
 

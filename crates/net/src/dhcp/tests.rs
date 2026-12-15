@@ -453,6 +453,31 @@ fn holds_a_lease_for_a_minute_at_least() {
     };
     assert_eq!(lease.seconds, MINIMUM_LEASE);
     assert_eq!(client.next_deadline(), 30 * SECOND);
+    // Nor do a server's zero renewal and rebinding times send it straight back to asking.
+    client.poll(30 * SECOND);
+    client.transmission(30 * SECOND).unwrap();
+    let hasty = reply(
+        &client,
+        ACK,
+        &[
+            (OPTION_LEASE_TIME, &3_600u32.to_be_bytes()),
+            (OPTION_RENEWAL_TIME, &0u32.to_be_bytes()),
+            (OPTION_REBINDING_TIME, &0u32.to_be_bytes()),
+        ],
+    );
+    client.receive(&hasty, 30 * SECOND);
+    assert_eq!(client.next_deadline(), 60 * SECOND);
+    assert!(client.transmission(30 * SECOND).is_none());
+    client.poll(60 * SECOND);
+    assert!(
+        client.transmission(60 * SECOND).is_some(),
+        "renewing, a renewal's wait later"
+    );
+    assert_eq!(
+        client.next_deadline(),
+        60 * SECOND,
+        "and rebinding at once, at the earliest T2"
+    );
 }
 
 #[test]

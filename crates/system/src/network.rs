@@ -39,7 +39,7 @@ pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
 static LEASE: Mutex<(u64, Option<Lease>)> = Mutex::new((0, None));
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
-/// The lease the interface's address comes from, if DHCP configures it and holds one: with its router and DNS servers.
+/// The lease the interface's address comes from, if DHCP configures it and holds one: with its router and DNS servers. Not to be called while holding a shard's lock, since applying a change holds this lease's lock while it takes the shards'.
 pub fn lease() -> Option<Lease> {
     LEASE.lock().1.clone()
 }
