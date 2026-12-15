@@ -16,7 +16,7 @@ pub const FIRST_DEVICE_VECTOR: u8 = 0x50;
 /// One bit each in `Cpu::interrupts`.
 pub const DEVICE_VECTORS: usize = 64;
 
-/// A device vector registered to wake a thread; dropping it frees the vector.
+/// A device vector registered to wake a thread or run a handler; dropping it frees the vector. A handler's must not be dropped while its device may interrupt: an interrupt taken but not yet handled would never be acknowledged, and would hold back its priority and those below.
 pub struct Registration {
     cpu: usize,
     slot: usize,

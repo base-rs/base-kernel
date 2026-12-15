@@ -11,9 +11,10 @@ use crate::arch::{inw, outb, outw};
 use crate::{cpu, interrupt, kprintln, signal, time};
 use spin::Once;
 
-/// In PM1 status and enable: the power button; and in status, waking.
+/// In PM1 status and enable: the power button; and in status, waking, and every fixed event's status, as ACPICA clears them (timer, bus master, global lock, power and sleep buttons, RTC, PCI Express wake, waking).
 const POWER_BUTTON: u16 = 1 << 8;
 const WAKE: u16 = 1 << 15;
+const ALL_STATUS: u16 = 0xC731;
 /// In PM1 control: SCI enabled (ACPI mode), the sleep type's position, and sleep enable.
 const SCI_ENABLED: u16 = 1 << 0;
 const SLEEP_TYPE_SHIFT: u16 = 10;
@@ -67,7 +68,7 @@ pub fn init() {
     // Only the power button may raise the SCI: other PM1 events and general-purpose events, which the firmware may have left enabled and the kernel does not handle, are disabled and cleared, so that none holds the level-triggered SCI asserted.
     for event in blocks(fadt) {
         outw(event + u16::from(fadt.pm1_event_length / 2), 0);
-        outw(event, u16::MAX);
+        outw(event, ALL_STATUS);
     }
     for (block, length) in [(fadt.gpe0, fadt.gpe0_length), (fadt.gpe1, fadt.gpe1_length)] {
         if block != 0 {
@@ -131,21 +132,23 @@ pub fn off() {
     for event in blocks(fadt) {
         outw(event, WAKE);
     }
-    let values: alloc::vec::Vec<(u16, u16)> = [(fadt.pm1a_control, *a), (fadt.pm1b_control, *b)]
-        .into_iter()
-        .filter(|&(control, _)| control != 0)
-        .map(|(control, sleep_type)| {
-            let value = inw(control) & !(SLEEP_TYPE_MASK | SLEEP_ENABLE);
-            (
-                control,
-                value | u16::from(sleep_type & 7) << SLEEP_TYPE_SHIFT,
-            )
-        })
-        .collect();
-    for &(control, value) in &values {
-        outw(control, value);
+    // Without allocating: exits from panics and faults come here, perhaps with the heap's lock held or the heap exhausted.
+    let values = [(fadt.pm1a_control, *a), (fadt.pm1b_control, *b)].map(|(control, sleep_type)| {
+        let value = if control != 0 { inw(control) } else { 0 };
+        let value = value & !(SLEEP_TYPE_MASK | SLEEP_ENABLE);
+        (
+            control,
+            value | u16::from(sleep_type & 7) << SLEEP_TYPE_SHIFT,
+        )
+    });
+    for (control, value) in values {
+        if control != 0 {
+            outw(control, value);
+        }
     }
-    for &(control, value) in &values {
-        outw(control, value | SLEEP_ENABLE);
+    for (control, value) in values {
+        if control != 0 {
+            outw(control, value | SLEEP_ENABLE);
+        }
     }
 }
