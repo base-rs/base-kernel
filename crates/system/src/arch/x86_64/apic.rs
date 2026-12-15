@@ -50,6 +50,12 @@ pub fn disable_legacy_pic() {
     super::outb(0xA1, 0xFF);
 }
 
+/// Acknowledge the interrupt in service with the highest priority.
+pub fn end_of_interrupt() {
+    // SAFETY: Writing zero to the x2APIC's EOI register only ends the interrupt in service.
+    unsafe { wrmsr(0x80B, 0) };
+}
+
 /// Interrupt this CPU when the TSC reaches `tsc`; zero disarms the timer.
 pub fn set_deadline(tsc: u64) {
     // SAFETY: Arming the timer only delivers `TIMER_VECTOR`.

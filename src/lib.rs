@@ -15,8 +15,8 @@ mod selector;
 
 #[cfg(target_os = "hermit")]
 pub use selector::{
-    KernelDriver, KernelPacketReader, KernelPacketWriter, KernelSelector, KernelSocket,
-    KernelStreamReader, KernelStreamWriter, KernelWorker,
+    KernelDriver, KernelPacketReader, KernelPacketWriter, KernelSelector, KernelSignalSubscription,
+    KernelSocket, KernelStreamReader, KernelStreamWriter, KernelWorker, raise,
 };
 
 /// Allocation goes straight to the kernel's heap, rather than through the standard library's system allocator.

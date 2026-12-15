@@ -7,6 +7,7 @@ pub mod apic;
 mod boot;
 pub mod exceptions;
 pub mod gdt;
+pub mod ioapic;
 pub mod smp;
 pub mod switch;
 
@@ -28,6 +29,26 @@ pub fn outl(port: u16, value: u32) {
     unsafe {
         asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags))
     };
+}
+
+/// Write a 16-bit value to an I/O port.
+#[inline]
+pub fn outw(port: u16, value: u16) {
+    // SAFETY: As for `outb`.
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags))
+    };
+}
+
+/// Read a 16-bit value from an I/O port.
+#[inline]
+pub fn inw(port: u16) -> u16 {
+    let value: u16;
+    // SAFETY: As for `outb`.
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags))
+    };
+    value
 }
 
 /// Read a byte from an I/O port.

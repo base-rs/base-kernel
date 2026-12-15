@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -96,6 +96,71 @@ sys.exit(echoed != data)
 	rm -f "$log"
 }
 
+# boot_stopping EXAMPLE LOG INPUT [ARGUMENTS...]: boot EXAMPLE in the background with its output in LOG, emptied first, its serial input from the FIFO INPUT, and its monitor on the socket MONITOR names, and wait until it is running; sets `vm`.
+boot_stopping() {
+	local example="$1" log="$2" input="$3"
+	shift 3
+	: >"$log"
+	BASE_KERNEL_CPUS=2 BASE_KERNEL_MONITOR="$MONITOR" \
+		timeout 60 cargo boot -q ${PROFILE:-} --example "$example" -- "$@" <"$input" >"$log" 2>&1 &
+	vm=$!
+	for _ in $(seq 1 600); do
+		grep -q "waiting for a signal\|answering" "$log" && break
+		sleep 0.1
+	done
+}
+
+# press_power_button: send `system_powerdown` through the monitor on the socket MONITOR names.
+press_power_button() {
+	python3 -I -c '
+import socket, sys
+with socket.socket(socket.AF_UNIX) as monitor:
+    monitor.connect(sys.argv[1])
+    monitor.sendall(b"system_powerdown\n")
+    monitor.recv(4096)
+' "$MONITOR"
+}
+
+# stop_check: the power button raises SIGTERM and Ctrl-C on the console SIGINT, which `stop` handles, exiting with their numbers; `network`, which handles neither, stops with status 0 when the button is pressed; and a program's exit powers the machine off without the debug exit device.
+stop_check() {
+	local log input problems=() status
+	log=$(mktemp)
+	input=$(mktemp -u)
+	# A short path: a socket's is limited to 108 bytes.
+	MONITOR=$(mktemp -u /tmp/bk-monitor.XXXXXX)
+	mkfifo "$input"
+	# Held open, so that the machine's serial input does not end.
+	exec 3<>"$input"
+	boot_stopping stop "$log" "$input"
+	press_power_button
+	wait "$vm"
+	status=$?
+	[ "$status" -eq 15 ] || problems+=("the power button: status $status, expected 15")
+	boot_stopping stop "$log" "$input"
+	printf '\x03' >&3
+	wait "$vm"
+	status=$?
+	[ "$status" -eq 2 ] || problems+=("Ctrl-C: status $status, expected 2")
+	boot_stopping network "$log" "$input" 30
+	press_power_button
+	wait "$vm"
+	status=$?
+	{ [ "$status" -eq 0 ] && grep -q "signal 15, which the program does not handle" "$log"; } ||
+		problems+=("an unhandled power button: status $status, expected 0")
+	BASE_KERNEL_DEBUG_EXIT=0 timeout 60 cargo boot -q ${PROFILE:-} -p base-kernel-system --example hello >"$log" 2>&1 </dev/null
+	status=$?
+	[ "$status" -eq 0 ] || problems+=("powering off at exit: QEMU's status $status, expected 0")
+	exec 3>&-
+	if [ ${#problems[@]} -eq 0 ]; then
+		echo "ok   stopping: the power button and Ctrl-C, handled and not, and powering off at exit"
+	else
+		echo "FAIL stopping: ${problems[*]}"
+		tail -20 "$log" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	rm -f "$log" "$MONITOR" "$input"
+}
+
 # send_check CPUS: boot the `udp_send` example on the tap device, sending a burst larger than the transmit queue from a thread that never polls the device, and a datagram to an absent host: every datagram must arrive, and the stack must give up on the absent host.
 send_check() {
 	local cpus="$1" log received count=2000
@@ -159,6 +224,7 @@ for cpus in 2 4; do
 done
 
 dhcp_check
+stop_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"
