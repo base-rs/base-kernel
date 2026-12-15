@@ -5,8 +5,8 @@
 //!
 //! Reads wait for data, its end, or an error, then copy what is there. Borrowed writes copy what fits into the connection's send buffer, after any owned output; owned output (`submit`) is handed to the socket, which copies it as room appears, without the writer, and releases it when it is copied. Closing a writer abandons the owned output not yet copied.
 
-use super::KernelSelector;
 use super::socket::{Attempt, KernelSocket, Place, io_error, wait_for};
+use super::{Core, KernelSelector, NameResolver};
 use base_kernel_net::{Error, tcp};
 use base_kernel_system::network;
 use base_scheduler::{
@@ -35,7 +35,7 @@ fn read_now(place: &Place, buffers: &mut [&mut [u8]], peek: bool) -> Result<usiz
 
 /// A stream reader bound to the kernel selector.
 pub struct KernelStreamReader<'scheduler> {
-    selector: &'scheduler KernelSelector,
+    selector: &'scheduler Core,
     place: Arc<Place>,
     pool: Option<HeapBufferPool>,
     closed: bool,
@@ -216,7 +216,7 @@ impl SocketStreamReader for KernelStreamReader<'_> {
 
 /// A stream writer bound to the kernel selector, whose owned output is `B`.
 pub struct KernelStreamWriter<'scheduler, B> {
-    selector: &'scheduler KernelSelector,
+    selector: &'scheduler Core,
     place: Arc<Place>,
     closed: bool,
     _buffer: PhantomData<fn() -> B>,
@@ -384,7 +384,7 @@ impl<B: IoBuf> SocketStreamWriter for KernelStreamWriter<'_, B> {
 }
 
 #[allow(refining_impl_trait)]
-impl SocketStreamReading for KernelSelector {
+impl<R: NameResolver> SocketStreamReading for KernelSelector<R> {
     fn socket_stream_reader<'scheduler>(
         &'scheduler self,
         socket: &KernelSocket,
@@ -414,7 +414,7 @@ impl SocketStreamReading for KernelSelector {
 }
 
 #[allow(refining_impl_trait)]
-impl SocketStreamWriting for KernelSelector {
+impl<R: NameResolver> SocketStreamWriting for KernelSelector<R> {
     fn socket_stream_writer<'scheduler>(
         &'scheduler self,
         socket: &KernelSocket,

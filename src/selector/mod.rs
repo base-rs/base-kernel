@@ -7,12 +7,15 @@
 //!
 //! The drivers own the network's shards between them, driver `i` of `n` those whose index divided by `n` leaves `i`: its turn polls each shard's queue pair for frames and the shard's timers, and before parking asks the queue pairs to interrupt, so that a frame arriving meanwhile unparks it. A worker that owns shards declares itself affine to Native, which then leaves the tasks its turns wake on it, unless it stalls: those tasks' connections are in its shards, and run elsewhere they would contend for the shards' locks.
 //!
+//! Names resolve through a `NameResolver` chosen as the selector's type parameter (`resolver`), `Literals` by default.
+//!
 //! Sockets (`socket`) and their packet and stream handles (`packet`, `stream`) operate on the kernel's network directly, from any worker: an operation runs as far as it can under its socket's shard's lock, and otherwise waits for its socket's waker. TCP over loopback is delivered within the operation that sends it. Owned stream output belongs to its socket once submitted, which releases it when it is copied for sending, abandoned by its writer, or closed with the socket; other operations retain no storage beyond their own futures, so closing the selector retires everything at once.
 
 mod packet;
 mod socket;
 mod stream;
 
+use crate::resolver::{self, Literals, NameResolver};
 pub use packet::{KernelPacketReader, KernelPacketWriter};
 pub use socket::KernelSocket;
 pub use stream::{KernelStreamReader, KernelStreamWriter};
@@ -24,6 +27,7 @@ use base_scheduler_native::{Selector, SelectorDriver, SelectorWorker};
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Wake, Waker};
@@ -56,16 +60,37 @@ impl Wake for DriverShared {
 const DEFAULT_POOL_BUFFERS: usize = 64;
 const DEFAULT_POOL_BUFFER_SIZE: usize = 64 * 1024;
 
-/// Native's selector on our kernel.
-pub struct KernelSelector {
+/// Native's selector on our kernel, resolving names with `R`.
+pub struct KernelSelector<R = Literals> {
+    core: Core,
+    resolver: R,
+}
+
+/// What a selector's sockets and handles need of it, whatever its resolver.
+pub struct Core {
     closed: Arc<AtomicBool>,
     drivers: Vec<Arc<DriverShared>>,
     default_pool: OnceLock<HeapBufferPool>,
 }
 
+impl<R> Deref for KernelSelector<R> {
+    type Target = Core;
+
+    fn deref(&self) -> &Core {
+        &self.core
+    }
+}
+
 impl KernelSelector {
-    /// A selector with one driver for each of `workers` Native workers, which own the network's shards between them.
+    /// A selector with one driver for each of `workers` Native workers, which own the network's shards between them, resolving only literal addresses and `localhost`.
     pub fn with_workers(workers: usize) -> (Self, Vec<KernelDriver>) {
+        Self::with_resolver(workers, Literals)
+    }
+}
+
+impl<R: NameResolver> KernelSelector<R> {
+    /// A selector as `with_workers` makes, resolving names with `resolver`.
+    pub fn with_resolver(workers: usize, resolver: R) -> (Self, Vec<KernelDriver>) {
         let closed = Arc::new(AtomicBool::new(false));
         let drivers: Vec<Arc<DriverShared>> = (0..workers)
             .map(|_| {
@@ -86,16 +111,19 @@ impl KernelSelector {
             .collect();
         (
             Self {
-                closed,
-                drivers,
-                default_pool: OnceLock::new(),
+                core: Core {
+                    closed,
+                    drivers,
+                    default_pool: OnceLock::new(),
+                },
+                resolver,
             },
             handles,
         )
     }
 }
 
-impl KernelSelector {
+impl Core {
     pub(crate) fn check_open(&self) -> io::Result<()> {
         if self.closed.load(Ordering::Acquire) {
             Err(io::Error::new(
@@ -115,9 +143,7 @@ impl KernelSelector {
         let pool = HeapBufferPool::new(DEFAULT_POOL_BUFFERS, DEFAULT_POOL_BUFFER_SIZE)?;
         Ok(self.default_pool.get_or_init(|| pool).clone())
     }
-}
 
-impl Selector for KernelSelector {
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         for driver in &self.drivers {
@@ -129,6 +155,12 @@ impl Selector for KernelSelector {
             network::wake(&mut wakers);
         }
     }
+}
+
+impl<R: NameResolver> Selector for KernelSelector<R> {
+    fn close(&self) {
+        self.core.close();
+    }
 
     fn shutdown(&self) -> impl Future<Output = ()> + Send {
         self.close();
@@ -137,9 +169,23 @@ impl Selector for KernelSelector {
     }
 }
 
-impl Drop for KernelSelector {
+impl<R: NameResolver> base_scheduler::AddressResolution for KernelSelector<R> {
+    type Addresses = Vec<base_scheduler::AddressInfo>;
+
+    fn address_resolve(
+        &self,
+        name: Option<&str>,
+        service: base_scheduler::AddressService<'_>,
+        hints: base_scheduler::AddressHints,
+        cancellation: &base_scheduler::Cancellation,
+    ) -> impl Future<Output = base_scheduler::OperationResult<Self::Addresses>> + Send {
+        resolver::address_resolve(&self.resolver, name, service, hints, cancellation)
+    }
+}
+
+impl<R> Drop for KernelSelector<R> {
     fn drop(&mut self) {
-        self.close();
+        self.core.close();
     }
 }
 

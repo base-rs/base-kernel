@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! `base-scheduler-conformance` datagram and stream suites, run against `KernelSelector` in a base-kernel image over loopback, and `KernelSelector`'s own cases.
+//! `base-scheduler-conformance` datagram, stream and address resolution suites, run against `KernelSelector` in a base-kernel image over loopback, and `KernelSelector`'s own cases.
 //!
 //! The target aborts on panic, so each case boots on its own; see `conformance.sh`.
 
@@ -219,6 +219,147 @@ mod stream_helpers {
     #[test]
     fn long_scatters() {
         run_stream_case(socket_stream_writing::long_scatters);
+    }
+}
+
+/// Name resolution through a resolver plugged into the selector: a table that records what reaches it, behind which the selector's own validation, services and expansion run.
+mod resolution {
+    use base_kernel::{Literals, NameResolver, Scheduler};
+    use base_scheduler::{
+        AddressHints, AddressInfo, AddressResolveError, AddressResolveErrorKind, Cancellation,
+        SocketProtocol, SocketType,
+    };
+    use base_scheduler_conformance::AddressResolutionFixture;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const NAME: &str = "conformance.test";
+    const FAILURE: &str = "failure.test";
+
+    #[derive(Default)]
+    struct Record {
+        hints: Mutex<Option<AddressHints>>,
+        lookups: AtomicUsize,
+    }
+
+    /// Answers `NAME` with a duplicate and both families, fails `FAILURE`, and hands the rest to `Literals`, recording every lookup.
+    struct Table(Arc<Record>);
+
+    impl NameResolver for Table {
+        async fn resolve(
+            &self,
+            name: Option<&str>,
+            hints: AddressHints,
+            cancellation: &Cancellation,
+        ) -> Result<Option<Vec<IpAddr>>, AddressResolveError> {
+            *self.0.hints.lock().unwrap() = Some(hints);
+            self.0.lookups.fetch_add(1, Ordering::SeqCst);
+            match name {
+                Some(NAME) => Ok(Some(
+                    ["10.0.0.1", "fd00::2", "10.0.0.1"]
+                        .map(|address| address.parse().unwrap())
+                        .to_vec(),
+                )),
+                Some(FAILURE) => Err(AddressResolveError {
+                    kind: AddressResolveErrorKind::TemporaryFailure,
+                    code: Some(42),
+                    message: "table failure".into(),
+                    system_error: None,
+                }),
+                _ => Literals.resolve(name, hints, cancellation).await,
+            }
+        }
+    }
+
+    struct Fixture {
+        scheduler: Scheduler<Table>,
+        record: Arc<Record>,
+        expected: Vec<AddressInfo>,
+    }
+
+    impl AddressResolutionFixture for Fixture {
+        type Scheduler = Scheduler<Table>;
+
+        fn scheduler(&self) -> &Scheduler<Table> {
+            &self.scheduler
+        }
+
+        fn name(&self) -> &str {
+            NAME
+        }
+
+        fn service_name(&self) -> &str {
+            "http"
+        }
+
+        fn expected(&self) -> &[AddressInfo] {
+            &self.expected
+        }
+
+        fn failure_name(&self) -> &str {
+            FAILURE
+        }
+
+        fn assert_error(&self, error: &AddressResolveError) {
+            assert_eq!(error.kind, AddressResolveErrorKind::TemporaryFailure);
+            assert_eq!(error.code, Some(42));
+            assert_eq!(error.message, "table failure");
+            assert!(error.system_error.is_none());
+        }
+
+        fn assert_hints(&self, hints: AddressHints) {
+            assert_eq!(*self.record.hints.lock().unwrap(), Some(hints));
+        }
+
+        fn lookups(&self) -> usize {
+            self.record.lookups.load(Ordering::SeqCst)
+        }
+    }
+
+    fn run_case(test: impl AsyncFnOnce(&Fixture)) {
+        let record = Arc::new(Record::default());
+        let scheduler = base_kernel::scheduler_with_resolver(
+            base_kernel::NativeExecutorOptions {
+                workers: 2,
+                ..Default::default()
+            },
+            Table(record.clone()),
+        )
+        .unwrap();
+        // Each address, for each transport, in the table's order.
+        let expected = ["10.0.0.1", "fd00::2", "10.0.0.1"]
+            .into_iter()
+            .flat_map(|address| {
+                let address = std::net::SocketAddr::new(address.parse().unwrap(), 80);
+                [
+                    (SocketType::Stream, SocketProtocol::Tcp),
+                    (SocketType::Datagram, SocketProtocol::Udp),
+                ]
+                .map(|(socket_type, protocol)| AddressInfo {
+                    address,
+                    socket_type,
+                    protocol: Some(protocol),
+                })
+            })
+            .collect();
+        let fixture = Fixture {
+            scheduler,
+            record,
+            expected,
+        };
+        fixture.scheduler.block_on(async {
+            test(&fixture).await;
+            fixture.scheduler.shutdown().await;
+        });
+    }
+
+    mod generated {
+        base_scheduler_conformance::address_resolution_tests!(run: super::run_case);
+    }
+
+    mod ipv4 {
+        base_scheduler_conformance::address_resolution_ip_tests!(run: super::run_case, domain: base_scheduler::SocketDomain::Ipv4);
     }
 }
 
