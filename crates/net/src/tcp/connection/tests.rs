@@ -365,6 +365,97 @@ fn takes_acknowledgments_while_its_own_window_is_closed() {
     assert_eq!(server.receive_buffer.len(), BUFFER, "and the data refused");
 }
 
+fn lengths(segments: &[Segment]) -> Vec<usize> {
+    segments.iter().map(|(_, payload)| payload.len()).collect()
+}
+
+#[test]
+fn hands_a_device_bursts_of_whole_segments_to_cut() {
+    let (mut client, mut server) = pair();
+    client.set_burst(64_000);
+    client.set_nodelay(true);
+    assert_eq!(client.segment_size(), SEGMENT);
+    client.write([&[1u8; 4096][..]]).unwrap();
+    let first = emitted(&mut client, 1);
+    assert_eq!(
+        lengths(&first),
+        [4096],
+        "the last of the data goes, short end and all"
+    );
+    assert!(first[0].0.flags.contains(Flags::PSH));
+    // With that in flight, the congestion window of ten segments cuts the next burst short of a whole one: its short end waits.
+    client.write([&[2u8; 20_000][..]]).unwrap();
+    let cut = emitted(&mut client, 1);
+    assert_eq!(
+        lengths(&cut),
+        [10 * SEGMENT - 4096 - (10 * SEGMENT - 4096) % SEGMENT]
+    );
+    assert!(!cut[0].0.flags.contains(Flags::PSH));
+    deliver(&mut server, &first, 1);
+    deliver(&mut server, &cut, 1);
+    let mut received = read_all(&mut server);
+    assert_eq!(&received[..4096], &[1u8; 4096][..]);
+    settle(&mut client, &mut server, 2);
+    received.extend(read_all(&mut server));
+    assert_eq!(
+        received.len(),
+        24_096,
+        "the rest follows as acknowledgments open the window"
+    );
+}
+
+#[test]
+fn closes_with_a_burst_that_carries_the_rest() {
+    let (mut client, mut server) = pair();
+    client.set_burst(64_000);
+    client.write([&[3u8; 5000][..]]).unwrap();
+    client.close(1);
+    let sent = emitted(&mut client, 1);
+    assert_eq!(lengths(&sent), [5000]);
+    assert!(sent[0].0.flags.contains(Flags::FIN | Flags::PSH));
+    deliver(&mut server, &sent, 1);
+    assert_eq!(read_all(&mut server), [3u8; 5000]);
+    assert_eq!(server.state(), State::CloseWait);
+}
+
+#[test]
+fn retransmits_a_lost_burst_a_segment_at_a_time() {
+    let (mut client, mut server) = pair();
+    client.set_burst(64_000);
+    client.set_nodelay(true);
+    client.write([&[4u8; 8000][..]]).unwrap();
+    assert_eq!(lengths(&emitted(&mut client, 1)), [8000]);
+    // Lost: after the timeout, the congestion window is a segment, and so is what goes again.
+    let timeout = client.next_deadline().unwrap();
+    client.poll(timeout);
+    let again = emitted(&mut client, timeout);
+    assert_eq!(lengths(&again), [SEGMENT]);
+    deliver(&mut server, &again, timeout);
+    // The server's delayed acknowledgment opens the window for the rest, which goes as a burst again.
+    let delayed = server.next_deadline().unwrap();
+    server.poll(delayed);
+    settle(&mut client, &mut server, delayed);
+    assert!(read_all(&mut server) == [4u8; 8000]);
+}
+
+#[test]
+fn holds_a_bursts_short_end_for_nagle() {
+    let (mut client, mut server) = pair();
+    client.set_burst(64_000);
+    client.write([&[1u8; 100][..]]).unwrap();
+    let short = emitted(&mut client, 1);
+    assert_eq!(lengths(&short), [100]);
+    // Behind an unacknowledged short segment, a burst sends its whole segments and holds the short end.
+    client.write([&[2u8; 4096][..]]).unwrap();
+    let burst = emitted(&mut client, 1);
+    assert_eq!(lengths(&burst), [2 * SEGMENT]);
+    deliver(&mut server, &short, 1);
+    deliver(&mut server, &burst, 1);
+    let acknowledgment = emitted(&mut server, 1);
+    deliver(&mut client, &acknowledgment, 1);
+    assert_eq!(lengths(&emitted(&mut client, 1)), [4096 - 2 * SEGMENT]);
+}
+
 #[test]
 fn delays_short_segments_while_data_is_in_flight_unless_told_not_to() {
     let (mut client, _) = pair();

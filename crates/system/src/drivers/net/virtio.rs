@@ -3,7 +3,7 @@
 
 //! virtio-net (virtio 1.x, section 5.1), with as many queue pairs as asked for and the device offers.
 //!
-//! The driver posts buffers and returns used ones; it has no protocol knowledge. Every frame is preceded by a 12-byte `virtio_net_hdr`. With `VIRTIO_NET_F_CSUM`, a transmitted frame's header can ask the device to complete its TCP or UDP checksum; with `VIRTIO_NET_F_GUEST_CSUM`, a received frame's header says whether the device verified its checksum, or that it has none yet, coming from the host, which then needs no verifying.
+//! The driver posts buffers and returns used ones; it has no protocol knowledge. With `VIRTIO_NET_F_HOST_TSO4`, a transmitted TCP segment may be up to about 64 KiB, which the device cuts into segments of the size its header gives: such frames are written into one of a few large buffers, which a transmit descriptor points at until the device returns it. Every frame is preceded by a 12-byte `virtio_net_hdr`. With `VIRTIO_NET_F_CSUM`, a transmitted frame's header can ask the device to complete its TCP or UDP checksum; with `VIRTIO_NET_F_GUEST_CSUM`, a received frame's header says whether the device verified its checksum, or that it has none yet, coming from the host, which then needs no verifying.
 //!
 //! With `VIRTIO_NET_F_MQ`, the device has up to `max_virtqueue_pairs` receive and transmit queue pairs, of which the driver enables some through the control queue; each pair is a `QueuePair`, for one shard of the network, raising its own MSI-X entry. Which pair the device delivers a frame to is its choice: a tap device sends a flow's frames to the queue that last transmitted on it, or else by a hash of the flow.
 
@@ -16,6 +16,8 @@ use core::ptr::read_volatile;
 
 /// The device completes transmitted frames' checksums.
 const FEATURE_CHECKSUM: u64 = 1 << 0;
+/// The device cuts transmitted TCP segments over IPv4 into segments of a given size (requires `FEATURE_CHECKSUM`).
+const FEATURE_SEGMENTATION: u64 = 1 << 11;
 /// Received frames' headers say whether their checksums need verifying.
 const FEATURE_GUEST_CHECKSUM: u64 = 1 << 1;
 const FEATURE_MAC: u64 = 1 << 5;
@@ -32,6 +34,13 @@ const HEADER_LENGTH: usize = 12;
 const HEADER_NEEDS_CHECKSUM: u8 = 1;
 /// In a received header's flags: the device verified the checksum.
 const HEADER_DATA_VALID: u8 = 2;
+/// In the header's `gso_type`: a TCP segment over IPv4, to cut at `gso_size` (offset 4) after `hdr_len` bytes of headers (offset 2).
+const HEADER_SEGMENT_TCP4: u8 = 1;
+/// The large transmit buffers for segmented frames, per queue pair, and their size: a frame of up to 64 KiB of headers and payload, after the header. The device returns each once it has taken the frame, not once the peer has it, so they bound bursts waiting to be sent, not data in flight (unless the host's vhost-net copies nothing, with its `experimental_zcopytx`, and returns them only once the host has sent the data); with all of them lent, connections wait for one as for a full queue.
+const LARGE_BUFFERS: u16 = 16;
+const LARGE_SIZE: usize = 66 * 1024;
+/// The most payload a segmented frame carries, which `LARGE_SIZE` has room for after the virtio, Ethernet, IPv4 and longest TCP headers.
+pub const SEGMENTATION_BURST: usize = 65_535 - 20 - 60;
 /// Room for a 1514-byte frame and the header, without mergeable receive buffers.
 const BUFFER_SIZE: u32 = 2048;
 const QUEUE_SIZE: u16 = 256;
@@ -59,6 +68,36 @@ pub struct QueuePair {
     /// Whether the device completes transmitted checksums, and says which received ones need no verifying.
     checksums: bool,
     verifies: bool,
+    /// Large buffers for segmented frames, if the device segments.
+    large: Option<Large>,
+}
+
+/// Large transmit buffers, and which transmit descriptor points at each one in use.
+struct Large {
+    buffers: Vec<u64>,
+    free: Vec<u16>,
+    /// By transmit descriptor: the large buffer it points at, if any.
+    lent: Vec<Option<u16>>,
+}
+
+impl Large {
+    fn new(descriptors: u16) -> Result<Self, &'static str> {
+        let layout =
+            core::alloc::Layout::from_size_align(LARGE_SIZE, 4096).expect("a valid layout");
+        let buffers = (0..LARGE_BUFFERS)
+            .map(|_| {
+                let buffer = crate::memory::allocate(layout);
+                (!buffer.is_null())
+                    .then_some(buffer as u64)
+                    .ok_or("out of memory for large transmit buffers")
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            buffers,
+            free: (0..LARGE_BUFFERS).rev().collect(),
+            lent: alloc::vec![None; usize::from(descriptors)],
+        })
+    }
 }
 
 /// Allocate queue `index` of at most `size` entries, with buffers of `buffer_size` bytes, and enable it, raising MSI-X entry `entry`.
@@ -94,6 +133,7 @@ impl VirtioNet {
         let wanted = FEATURE_VERSION_1
             | FEATURE_MAC
             | FEATURE_CHECKSUM
+            | FEATURE_SEGMENTATION
             | FEATURE_GUEST_CHECKSUM
             | if pairs > 1 {
                 FEATURE_CONTROL_QUEUE | FEATURE_MULTIQUEUE
@@ -101,7 +141,13 @@ impl VirtioNet {
                 0
             };
         let features = transport
-            .negotiate(wanted)
+            .negotiate(
+                wanted,
+                &[
+                    (FEATURE_SEGMENTATION, FEATURE_CHECKSUM),
+                    (FEATURE_MULTIQUEUE, FEATURE_CONTROL_QUEUE),
+                ],
+            )
             .ok_or("feature negotiation failed")?;
         let mac = if features & FEATURE_MAC != 0 {
             // SAFETY: The device configuration was mapped by the transport; the MAC address is its first field.
@@ -112,8 +158,7 @@ impl VirtioNet {
             // A locally administered address.
             [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
         };
-        let multiqueue = features & (FEATURE_CONTROL_QUEUE | FEATURE_MULTIQUEUE)
-            == FEATURE_CONTROL_QUEUE | FEATURE_MULTIQUEUE;
+        let multiqueue = features & FEATURE_MULTIQUEUE != 0;
         // The control queue follows every receive and transmit queue the device has.
         let (pairs, control) = if multiqueue {
             // SAFETY: As above; the most queue pairs is a 16-bit field.
@@ -160,10 +205,16 @@ impl VirtioNet {
             )?;
         }
         let transport = Arc::new(transport);
+        let segments = features & FEATURE_SEGMENTATION != 0;
+        let large = queues
+            .iter()
+            .map(|(_, transmit)| segments.then(|| Large::new(transmit.size)).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
         let pairs = queues
             .into_iter()
+            .zip(large)
             .zip(0..)
-            .map(|((mut receive, transmit), entry)| {
+            .map(|(((mut receive, transmit), large), entry)| {
                 for index in 0..receive.size {
                     receive.post(index, 0);
                 }
@@ -178,6 +229,7 @@ impl VirtioNet {
                     pending: false,
                     checksums: features & FEATURE_CHECKSUM != 0,
                     verifies: features & FEATURE_GUEST_CHECKSUM != 0,
+                    large,
                 }
             })
             .collect();
@@ -248,6 +300,7 @@ impl QueuePair {
                 free: &mut self.free,
                 pending: &mut self.pending,
                 checksums: self.checksums,
+                large: self.large.as_mut(),
             };
             handle(frame, verified, &mut transmitter);
             self.receive.post(used.index, 0);
@@ -266,7 +319,13 @@ impl QueuePair {
             free: &mut self.free,
             pending: &mut self.pending,
             checksums: self.checksums,
+            large: self.large.as_mut(),
         }
+    }
+
+    /// Whether the device cuts large TCP segments (see `Transmitter::send_segmented`).
+    pub fn segments(&self) -> bool {
+        self.large.is_some()
     }
 
     /// Notify the device of frames posted since the last flush.
@@ -280,6 +339,12 @@ impl QueuePair {
     pub fn reclaim(&mut self) -> usize {
         let mut count = 0;
         while let Some(used) = self.transmit.take_used() {
+            if let Some(large) = &mut self.large
+                && let Some(buffer) = large.lent[usize::from(used.index)].take()
+            {
+                large.free.push(buffer);
+                self.transmit.restore(used.index);
+            }
             self.free.push(used.index);
             count += 1;
         }
@@ -321,6 +386,7 @@ pub struct Transmitter<'a> {
     free: &'a mut Vec<u16>,
     pending: &'a mut bool,
     checksums: bool,
+    large: Option<&'a mut Large>,
 }
 
 impl Transmitter<'_> {
@@ -342,6 +408,38 @@ impl Transmitter<'_> {
             header[6..8].copy_from_slice(&(start as u16).to_le_bytes());
             header[8..10].copy_from_slice(&(offset as u16).to_le_bytes());
         })
+    }
+
+    /// Transmit a TCP segment of up to `SEGMENTATION_BURST` bytes of payload, which the device cuts as `segmentation` says, completing each piece's checksum, into one of the large buffers. Returns `false` if no transmit descriptor or large buffer is free. Only for a device that `QueuePair::segments`.
+    pub fn send_segmented(
+        &mut self,
+        segmentation: base_kernel_net::Segmentation,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        let large = self.large.as_mut().expect("the device segments");
+        let (Some(&index), Some(&buffer)) = (self.free.last(), large.free.last()) else {
+            return false;
+        };
+        let address = large.buffers[usize::from(buffer)];
+        // SAFETY: A large buffer not in use, which the device does not touch until it is posted.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, LARGE_SIZE) };
+        let header = &mut bytes[..HEADER_LENGTH];
+        header.fill(0);
+        header[0] = HEADER_NEEDS_CHECKSUM;
+        header[1] = HEADER_SEGMENT_TCP4;
+        header[2..4].copy_from_slice(&(segmentation.headers as u16).to_le_bytes());
+        header[4..6].copy_from_slice(&(segmentation.size as u16).to_le_bytes());
+        header[6..8].copy_from_slice(&(segmentation.start as u16).to_le_bytes());
+        header[8..10].copy_from_slice(&(segmentation.offset as u16).to_le_bytes());
+        if let Some(length) = write(&mut bytes[HEADER_LENGTH..]) {
+            self.free.pop();
+            large.free.pop();
+            large.lent[usize::from(index)] = Some(buffer);
+            self.queue
+                .post_at(index, address, (HEADER_LENGTH + length) as u32);
+            *self.pending = true;
+        }
+        true
     }
 
     /// Transmit the frame that `write` writes into the buffer it is given (up to 1514 bytes), returning its length; `write` returning `None` sends nothing. Returns `false` if no transmit buffer is free.

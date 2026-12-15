@@ -21,11 +21,11 @@ pub const LIFETIME: u64 = 300_000_000_000;
 /// The most neighbors the table holds.
 pub const CAPACITY: usize = 512;
 
-#[derive(Debug, Default)]
-struct Entry {
+#[derive(Debug)]
+struct Entry<P> {
     mac: Option<MacAddress>,
     /// IPv4 packets waiting for `mac`.
-    pending: VecDeque<Vec<u8>>,
+    pending: VecDeque<P>,
     /// When `mac` was learned or the last request was sent, and how many requests have been.
     updated: u64,
     attempts: u32,
@@ -33,7 +33,19 @@ struct Entry {
     used: bool,
 }
 
-impl Entry {
+impl<P> Default for Entry<P> {
+    fn default() -> Self {
+        Self {
+            mac: None,
+            pending: VecDeque::new(),
+            updated: 0,
+            attempts: 0,
+            used: false,
+        }
+    }
+}
+
+impl<P> Entry<P> {
     /// When the entry next needs attention: a retry, or expiry.
     fn deadline(&self) -> u64 {
         match (self.mac, self.attempts) {
@@ -43,9 +55,18 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Neighbors {
-    entries: BTreeMap<Address, Entry>,
+/// The table, holding packets of type `P` for neighbors being resolved.
+#[derive(Debug)]
+pub struct Neighbors<P = Vec<u8>> {
+    entries: BTreeMap<Address, Entry<P>>,
+}
+
+impl<P> Default for Neighbors<P> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
 }
 
 /// What resolving a neighbor needs from the caller.
@@ -66,7 +87,7 @@ pub struct Expiry {
     pub dropped: usize,
 }
 
-impl Neighbors {
+impl<P> Neighbors<P> {
     pub fn lookup(&self, address: Address) -> Option<MacAddress> {
         self.entries.get(&address).and_then(|entry| entry.mac)
     }
@@ -92,7 +113,7 @@ impl Neighbors {
     }
 
     /// Record that `address` is at `mac`, at `now`, returning the packets that were waiting for it, and the packets dropped to make room.
-    pub fn learn(&mut self, address: Address, mac: MacAddress, now: u64) -> (Vec<Vec<u8>>, usize) {
+    pub fn learn(&mut self, address: Address, mac: MacAddress, now: u64) -> (Vec<P>, usize) {
         let dropped = if self.entries.contains_key(&address) {
             0
         } else {
@@ -107,7 +128,7 @@ impl Neighbors {
     }
 
     /// Resolve `address` for `packet`: its link address if known, or else hold the packet until it is.
-    pub fn resolve(&mut self, address: Address, packet: Vec<u8>, now: u64) -> Resolution {
+    pub fn resolve(&mut self, address: Address, packet: P, now: u64) -> Resolution {
         if let Some(entry) = self.entries.get_mut(&address)
             && let Some(mac) = entry.mac
         {
@@ -246,7 +267,7 @@ mod tests {
 
     #[test]
     fn learned_neighbors_expire_unless_refreshed() {
-        let mut neighbors = Neighbors::default();
+        let mut neighbors = Neighbors::<Vec<u8>>::default();
         neighbors.learn(PEER, MAC, 0);
         assert_eq!(neighbors.expire(LIFETIME - 1), Expiry::default());
         neighbors.learn(PEER, MAC, LIFETIME - 1);

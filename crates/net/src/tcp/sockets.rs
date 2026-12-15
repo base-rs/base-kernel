@@ -155,9 +155,9 @@ struct Slot {
 /// The address pair that names a connection.
 type Endpoints = (SocketAddrV4, SocketAddrV4);
 
-/// How the stack sends a segment: from the local address to the remote one, returning `false` when the device has no room for it.
-pub trait Emit: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]]) -> bool {}
-impl<F: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]]) -> bool + ?Sized> Emit for F {}
+/// How the stack sends a segment: from the local address to the remote one, with the connection's segment size, into which a longer payload is cut (see `TcpSockets::set_burst`), returning `false` when the device has no room for it.
+pub trait Emit: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]], usize) -> bool {}
+impl<F: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]], usize) -> bool + ?Sized> Emit for F {}
 
 #[derive(Default)]
 pub struct TcpSockets {
@@ -172,6 +172,8 @@ pub struct TcpSockets {
     random: u64,
     /// The ephemeral ports this table chooses from: those whose remainder divided by the second is the first (see `set_partition`).
     partition: (u16, u16),
+    /// The most one emitted segment carries over a route with smaller segments (see `set_burst`).
+    burst: usize,
     key: [u64; 2],
     /// Connections that had segments to send when the device had no room: they try again when it has.
     blocked: Vec<u32>,
@@ -259,6 +261,11 @@ impl TcpSockets {
     pub fn seed(&mut self, seed: [u64; 3]) {
         self.random = seed[0];
         self.key = [seed[1], seed[2]];
+    }
+
+    /// Let connections over routes whose segments are smaller than `bytes` emit segments of up to `bytes`, which the device cuts into segments of the connection's size (TCP segmentation offload; see `Connection::set_burst`). Connections made from then on take it.
+    pub fn set_burst(&mut self, bytes: usize) {
+        self.burst = bytes;
     }
 
     /// Choose ephemeral ports only among those whose remainder divided by `count` is `index`, so that tables sharing a host's ports between them, one per shard, never choose the same one.
@@ -480,6 +487,9 @@ impl TcpSockets {
         let initial = self.initial_sequence(local, remote, now);
         let socket = at(&mut self.slots, id.index);
         let mut connection = Connection::connect(local, remote, initial, segment_limit);
+        if self.burst > segment_limit {
+            connection.set_burst(self.burst);
+        }
         connection.set_nodelay(socket.nodelay);
         socket.kind = Kind::Connection {
             connection: Box::new(connection),
@@ -892,7 +902,7 @@ impl TcpSockets {
                     destination_port: remote.port(),
                     ..reset
                 };
-                emit(local, remote, &reset, &[]);
+                emit(local, remote, &reset, &[], segment_limit);
             }
         }
     }
@@ -925,6 +935,9 @@ impl TcpSockets {
         *pending += 1;
         let initial = self.initial_sequence(local, remote, now);
         let mut connection = Connection::accept(local, remote, syn, initial, segment_limit);
+        if self.burst > segment_limit {
+            connection.set_burst(self.burst);
+        }
         connection.set_nodelay(nodelay);
         let index = self.free.pop().unwrap_or_else(|| {
             self.slots.push(Slot::default());
@@ -959,9 +972,10 @@ impl TcpSockets {
             connection.close(now);
         }
         let (local, remote) = (connection.local, connection.remote);
+        let segment_size = connection.segment_size();
         let mut blocked = false;
         connection.transmit(now, &mut |header, payload| {
-            let sent = emit(local, remote, header, payload);
+            let sent = emit(local, remote, header, payload, segment_size);
             blocked |= !sent;
             sent
         });
@@ -1103,7 +1117,7 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             1460,
             0,
-            &mut |_, _, _: &Header, _: &[&[u8]]| true,
+            &mut |_, _, _: &Header, _: &[&[u8]], _| true,
         );
         assert_eq!(result, Err(Error::InvalidSocket));
     }
