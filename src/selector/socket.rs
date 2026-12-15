@@ -5,7 +5,7 @@
 //!
 //! UDP sockets live in shard `network::UDP`. A TCP socket opens in the running CPU's shard, and moves, while unbound, to shard `p % n` when bound to port `p` of `n` shards, so that every binding of a port is in one shard; binding, listening or connecting settles it where it is. A listener listens in every shard, as the same address, since the device chooses which shard a connection's first segment reaches; `accept` takes from the running CPU's shard first. Handles look up where their socket is at each operation.
 
-use super::KernelSelector;
+use super::{Core, KernelSelector, NameResolver};
 use base_kernel_net::{SocketId, tcp};
 use base_kernel_system::network;
 use base_scheduler::{
@@ -271,7 +271,7 @@ pub(crate) enum Attempt<T> {
 
 /// Run `attempt` on the socket's locked shard until it is done, registering with the socket and waiting whenever it is not, as long as the selector stays open and `cancellation` does not fire.
 pub(crate) async fn wait_for<T>(
-    selector: &KernelSelector,
+    selector: &Core,
     place: &Place,
     cancellation: &Cancellation,
     mut attempt: impl FnMut(&mut network::Shard, tcp::SocketId) -> Attempt<T>,
@@ -317,11 +317,11 @@ pub(crate) async fn wait_for<T>(
     .await
 }
 
-impl SocketOperation for KernelSelector {
+impl<R: NameResolver> SocketOperation for KernelSelector<R> {
     type Socket = KernelSocket;
 }
 
-impl BufferPooling for KernelSelector {
+impl<R: NameResolver> BufferPooling for KernelSelector<R> {
     type Pool = HeapBufferPool;
 
     fn buffer_pool(&self, options: BufferPoolOptions) -> io::Result<HeapBufferPool> {
@@ -329,7 +329,7 @@ impl BufferPooling for KernelSelector {
     }
 }
 
-impl SocketOpen for KernelSelector {
+impl<R: NameResolver> SocketOpen for KernelSelector<R> {
     async fn socket_open(
         &self,
         domain: SocketDomain,
@@ -338,7 +338,7 @@ impl SocketOpen for KernelSelector {
         cancellation: &Cancellation,
     ) -> OperationResult<KernelSocket> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let kind = match (domain, kind, protocol) {
             (SocketDomain::Ipv4, SocketType::Datagram, None | Some(SocketProtocol::Udp)) => {
                 Kind::Udp(network::with(network::UDP, |network| {
@@ -357,7 +357,7 @@ impl SocketOpen for KernelSelector {
     }
 }
 
-impl SocketBind for KernelSelector {
+impl<R: NameResolver> SocketBind for KernelSelector<R> {
     async fn socket_bind(
         &self,
         socket: &KernelSocket,
@@ -365,7 +365,7 @@ impl SocketBind for KernelSelector {
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let address = ipv4(address)?;
         match &socket.kind {
             Kind::Udp(id) => network::with(network::UDP, |network| {
@@ -388,7 +388,7 @@ impl SocketBind for KernelSelector {
     }
 }
 
-impl SocketLocalAddress for KernelSelector {
+impl<R: NameResolver> SocketLocalAddress for KernelSelector<R> {
     /// The bound address, or the unspecified address and port zero for an unbound socket, as POSIX reports.
     fn socket_local_address(&self, socket: &KernelSocket) -> io::Result<SocketAddress> {
         let local = match &socket.kind {
@@ -407,7 +407,7 @@ impl SocketLocalAddress for KernelSelector {
     }
 }
 
-impl SocketPeerAddress for KernelSelector {
+impl<R: NameResolver> SocketPeerAddress for KernelSelector<R> {
     fn socket_peer_address(&self, socket: &KernelSocket) -> io::Result<SocketAddress> {
         let (shard, id) = socket
             .tcp()
@@ -418,7 +418,7 @@ impl SocketPeerAddress for KernelSelector {
     }
 }
 
-impl SocketListen for KernelSelector {
+impl<R: NameResolver> SocketListen for KernelSelector<R> {
     /// Listen in the socket's shard, and as the same address in every other, where connections may arrive too. The socket is bound first if it is not, as listening would, and its copies are bound before any copy listens, so that a failure leaves none listening.
     async fn socket_listen(
         &self,
@@ -427,7 +427,7 @@ impl SocketListen for KernelSelector {
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket.require_tcp()?;
         let backlog = usize::try_from(backlog).unwrap_or(0);
         let (home, id, local, nodelay) = place
@@ -490,7 +490,7 @@ impl SocketListen for KernelSelector {
     }
 }
 
-impl SocketAccept for KernelSelector {
+impl<R: NameResolver> SocketAccept for KernelSelector<R> {
     /// Take a connection from the listener's copy in the running CPU's shard, or else from any other, waiting on all of them for one.
     async fn socket_accept(
         &self,
@@ -498,7 +498,7 @@ impl SocketAccept for KernelSelector {
         cancellation: &Cancellation,
     ) -> OperationResult<(KernelSocket, SocketAddress)> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket.require_tcp()?;
         let mut listeners = place.listeners();
         let home = network::home();
@@ -509,7 +509,7 @@ impl SocketAccept for KernelSelector {
         let mut cancelled = pin!(cancellation.cancelled());
         let mut waiting: Vec<Waiting> = listeners.iter().copied().map(Waiting::new).collect();
         poll_fn(|context| {
-            if let Err(error) = self.check_open() {
+            if let Err(error) = self.core.check_open() {
                 return Poll::Ready(Err(error.into()));
             }
             for (&(shard, id), waiting) in listeners.iter().zip(&mut waiting) {
@@ -538,7 +538,7 @@ impl SocketAccept for KernelSelector {
                 }
             }
             // `close` marks the selector closed before waking waiters: look again now that every copy holds the waker, so that a close since the check above is not missed.
-            if let Err(error) = self.check_open() {
+            if let Err(error) = self.core.check_open() {
                 return Poll::Ready(Err(error.into()));
             }
             if watched
@@ -553,7 +553,7 @@ impl SocketAccept for KernelSelector {
     }
 }
 
-impl SocketConnect for KernelSelector {
+impl<R: NameResolver> SocketConnect for KernelSelector<R> {
     /// Start the handshake, then wait for it to finish. A connect abandoned or cancelled after it started is not undone: the connection goes on being made.
     async fn socket_connect(
         &self,
@@ -562,7 +562,7 @@ impl SocketConnect for KernelSelector {
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket.require_tcp()?;
         let address = ipv4(address)?;
         place
@@ -572,12 +572,13 @@ impl SocketConnect for KernelSelector {
                 })
             })
             .map_err(io_error)?;
-        wait_for(self, place, cancellation, |network, id| {
-            match network.stack().tcp_connected(id) {
-                Ok(true) => Attempt::Done(Ok(())),
-                Ok(false) => Attempt::Writable,
-                Err(error) => Attempt::Done(Err(io_error(error).into())),
-            }
+        wait_for(&self.core, place, cancellation, |network, id| match network
+            .stack()
+            .tcp_connected(id)
+        {
+            Ok(true) => Attempt::Done(Ok(())),
+            Ok(false) => Attempt::Writable,
+            Err(error) => Attempt::Done(Err(io_error(error).into())),
         })
         .await
     }
@@ -592,16 +593,16 @@ fn direction(how: Shutdown) -> tcp::Shutdown {
     }
 }
 
-impl SocketShutdown for KernelSelector {
+impl<R: NameResolver> SocketShutdown for KernelSelector<R> {
     /// Shut down after the owned output already handed over, waiting for it to be copied for sending.
     async fn socket_shutdown(&self, socket: &KernelSocket, how: Shutdown) -> io::Result<()> {
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket
             .place()
             .ok_or_else(|| io_error(base_kernel_net::Error::NotConnected))?;
         let how = direction(how);
         let result = wait_for(
-            self,
+            &self.core,
             place,
             &Cancellation::never(),
             |network, id| match network
@@ -620,7 +621,7 @@ impl SocketShutdown for KernelSelector {
     }
 }
 
-impl SocketSetOption<TcpNoDelay> for KernelSelector {
+impl<R: NameResolver> SocketSetOption<TcpNoDelay> for KernelSelector<R> {
     /// Set the option on the socket, and on a listener's copies, whose connections take it.
     async fn socket_set_option(
         &self,
@@ -630,7 +631,7 @@ impl SocketSetOption<TcpNoDelay> for KernelSelector {
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let place = socket.require_tcp()?;
         for (shard, id) in place.listeners() {
             network::with(shard, |network| {
@@ -642,7 +643,7 @@ impl SocketSetOption<TcpNoDelay> for KernelSelector {
     }
 }
 
-impl SocketGetOption<TcpNoDelay> for KernelSelector {
+impl<R: NameResolver> SocketGetOption<TcpNoDelay> for KernelSelector<R> {
     async fn socket_get_option(
         &self,
         socket: &KernelSocket,
@@ -650,13 +651,13 @@ impl SocketGetOption<TcpNoDelay> for KernelSelector {
         cancellation: &Cancellation,
     ) -> OperationResult<bool> {
         cancellation.check()?;
-        self.check_open()?;
+        self.core.check_open()?;
         let (shard, id) = socket.require_tcp()?.get();
         Ok(network::with(shard, |network| network.stack().tcp_nodelay(id)).map_err(io_error)?)
     }
 }
 
-impl SocketClose for KernelSelector {
+impl<R: NameResolver> SocketClose for KernelSelector<R> {
     async fn socket_close(&self, socket: KernelSocket) -> io::Result<()> {
         drop(socket);
         Ok(())

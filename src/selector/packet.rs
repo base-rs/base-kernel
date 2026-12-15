@@ -5,8 +5,8 @@
 //!
 //! A receive registers its task's waker with the socket while the socket's queue is empty, and copies from the queued datagram once one arrives, consuming it unless peeking; an owned read waits for a datagram before it takes a buffer from its pool, so an idle reader holds none. A send completes at once: the stack queues the frame on the device, or delivers to a socket on this host.
 
-use super::KernelSelector;
 use super::socket::{KernelSocket, io_error, ipv4};
+use super::{Core, KernelSelector, NameResolver};
 use base_kernel_net::{Datagram, SocketId};
 use base_kernel_system::network;
 use base_scheduler::{
@@ -63,7 +63,7 @@ impl Drop for WaitingReceive {
 
 /// A packet reader bound to the kernel selector.
 pub struct KernelPacketReader<'scheduler> {
-    selector: &'scheduler KernelSelector,
+    selector: &'scheduler Core,
     id: SocketId,
     pool: Option<HeapBufferPool>,
     closed: bool,
@@ -242,7 +242,7 @@ impl SocketPacketReader for KernelPacketReader<'_> {
 
 /// A packet writer bound to the kernel selector.
 pub struct KernelPacketWriter<'scheduler> {
-    selector: &'scheduler KernelSelector,
+    selector: &'scheduler Core,
     id: SocketId,
     closed: bool,
 }
@@ -387,14 +387,14 @@ impl SocketPacketWriter for KernelPacketWriter<'_> {
 }
 
 #[allow(refining_impl_trait)]
-impl SocketPacketReading for KernelSelector {
+impl<R: NameResolver> SocketPacketReading for KernelSelector<R> {
     fn socket_packet_reader<'scheduler>(
         &'scheduler self,
         socket: &KernelSocket,
     ) -> io::Result<KernelPacketReader<'scheduler>> {
-        self.check_open()?;
+        self.core.check_open()?;
         Ok(KernelPacketReader {
-            selector: self,
+            selector: &self.core,
             id: socket.require_udp()?,
             pool: None,
             closed: false,
@@ -406,9 +406,9 @@ impl SocketPacketReading for KernelSelector {
         socket: &KernelSocket,
         pool: HeapBufferPool,
     ) -> io::Result<KernelPacketReader<'scheduler>> {
-        self.check_open()?;
+        self.core.check_open()?;
         Ok(KernelPacketReader {
-            selector: self,
+            selector: &self.core,
             id: socket.require_udp()?,
             pool: Some(pool),
             closed: false,
@@ -417,14 +417,14 @@ impl SocketPacketReading for KernelSelector {
 }
 
 #[allow(refining_impl_trait)]
-impl SocketPacketWriting for KernelSelector {
+impl<R: NameResolver> SocketPacketWriting for KernelSelector<R> {
     fn socket_packet_writer<'scheduler>(
         &'scheduler self,
         socket: &KernelSocket,
     ) -> io::Result<KernelPacketWriter<'scheduler>> {
-        self.check_open()?;
+        self.core.check_open()?;
         Ok(KernelPacketWriter {
-            selector: self,
+            selector: &self.core,
             id: socket.require_udp()?,
             closed: false,
         })
