@@ -3,9 +3,9 @@
 
 //! One connection's state machine (RFC 9293, section 3.10), with copying send and receive buffers.
 //!
-//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples; congestion control is NewReno (RFC 5681, RFC 6582), with an initial window of ten segments (RFC 6928); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). Resets and SYNs in a synchronized state are checked as RFC 5961 describes.
+//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is NewReno (RFC 5681, RFC 6582), with an initial window of ten segments (RFC 6928); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). Resets and SYNs in a synchronized state are checked as RFC 5961 describes.
 
-use super::{Flags, Header, Options, Sequence};
+use super::{Flags, Header, Options, Sequence, Timestamp};
 use crate::Error;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -24,6 +24,13 @@ pub struct Statistics {
     pub timeouts: u64,
     pub fast_recoveries: u64,
 }
+
+/// A timestamp option's length on every segment, with its padding.
+const TIMESTAMP_LENGTH: usize = 12;
+/// How long a peer's last timestamp stays valid for rejecting older ones (RFC 7323, section 5.5): 24 days.
+const TIMESTAMP_LIFETIME: u64 = 24 * 24 * 3_600 * 1_000_000_000;
+/// The timestamp clock's tick: a millisecond (RFC 7323, section 5.4, asks for one between a millisecond and a second).
+const TIMESTAMP_TICK: u64 = 1_000_000;
 
 /// The send and receive buffers' capacities, in bytes.
 pub const BUFFER: usize = 256 * 1024;
@@ -123,6 +130,13 @@ pub struct Connection {
     receive_shift: u8,
     /// Whether the peer's SYN offered window scaling, so that ours may.
     scaling: bool,
+    /// Whether this side offers timestamps, and whether both sides send them (RFC 7323, section 3); this side's clock's offset from the monotonic one, in ticks (`set_timestamp_offset`); and the peer's latest timestamp in sequence (TS.Recent), with when it was recorded, and the acknowledgment last sent (Last.ACK.sent), which decide which segments may update it (section 4.3).
+    offer_timestamps: bool,
+    timestamps: bool,
+    timestamp_offset: u32,
+    recent: u32,
+    recent_at: u64,
+    last_acknowledgment: Sequence,
     receive_buffer: VecDeque<u8>,
     /// Segments beyond `receive_next`, ordered, waiting for the gap before them to fill.
     out_of_order: Vec<(Sequence, VecDeque<u8>)>,
@@ -220,6 +234,12 @@ impl Connection {
             receive_next: Sequence(0),
             receive_shift: shift_for(BUFFER),
             scaling: false,
+            offer_timestamps: true,
+            timestamps: false,
+            timestamp_offset: 0,
+            recent: 0,
+            recent_at: 0,
+            last_acknowledgment: Sequence(0),
             receive_buffer: VecDeque::new(),
             out_of_order: Vec::new(),
             fin_at: None,
@@ -273,17 +293,18 @@ impl Connection {
         syn: &Header,
         initial_send: Sequence,
         segment_limit: usize,
+        now: u64,
     ) -> Self {
         let mut connection = Self {
             state: State::SynReceived,
             ..Self::new(local, remote, initial_send, segment_limit)
         };
-        connection.synchronize(syn);
+        connection.synchronize(syn, now);
         connection
     }
 
     /// Take the peer's SYN: its initial sequence number, window, segment size and window scaling.
-    fn synchronize(&mut self, syn: &Header) {
+    fn synchronize(&mut self, syn: &Header, now: u64) {
         self.receive_next = syn.sequence + 1;
         self.window = usize::from(syn.window);
         self.largest_window = self.window;
@@ -294,6 +315,13 @@ impl Connection {
             .maximum_segment_size
             .map_or(DEFAULT_SEGMENT_SIZE, usize::from);
         self.segment_size = peer.max(MINIMUM_SEGMENT_SIZE).min(self.segment_limit);
+        // Timestamps are sent only if both sides offer them, and take room from every segment's payload.
+        if let Some(timestamp) = syn.options.timestamp.filter(|_| self.offer_timestamps) {
+            self.timestamps = true;
+            self.recent = timestamp.value;
+            self.recent_at = now;
+            self.segment_size -= TIMESTAMP_LENGTH;
+        }
         self.congestion_window = INITIAL_SEGMENTS * self.segment_size;
         // Both sides scale only if both offer to (RFC 7323, section 2.2).
         self.scaling = syn.options.window_scale.is_some();
@@ -301,6 +329,11 @@ impl Connection {
             Some(shift) => self.send_shift = shift.min(14),
             None => self.receive_shift = 0,
         }
+    }
+
+    /// Offset this side's timestamp clock by `offset` ticks, before the connection sends anything: a keyed hash of its addresses, so that timestamps reveal nothing of the machine's clock, and its connections' clocks cannot be compared (RFC 7323, section 7), as `TcpSockets` sets it.
+    pub fn set_timestamp_offset(&mut self, offset: u32) {
+        self.timestamp_offset = offset;
     }
 
     /// What the connection has sent, and how it recovered from loss.
@@ -593,6 +626,19 @@ impl Connection {
         let length = payload.len()
             + usize::from(flags.contains(Flags::SYN))
             + usize::from(flags.contains(Flags::FIN));
+        // Protection against wrapped sequence numbers (RFC 7323, section 5.3), before the sequence number is judged: a segment whose timestamp is older than the peer's latest is an old duplicate, unless that latest is too old to compare with; a reset is judged by its sequence number alone. A segment without a timestamp is taken, as Linux takes it, though section 3.2 would drop it.
+        if let Some(timestamp) = segment.options.timestamp.filter(|_| self.timestamps)
+            && self.recent_valid(now)
+            && (timestamp.value.wrapping_sub(self.recent) as i32) < 0
+            && !flags.contains(Flags::RST)
+        {
+            if length > 0 {
+                self.ack_pending = true;
+            } else {
+                self.acknowledge_invalid(now);
+            }
+            return;
+        }
         if !self.acceptable(segment.sequence, length) {
             if !flags.contains(Flags::RST) {
                 // A closed window accepts no data, but must still take acknowledgments (RFC 9293, section 3.10.7.4).
@@ -650,6 +696,14 @@ impl Connection {
         if !self.receive_acknowledgment(segment, payload, now) || self.state == State::Closed {
             return;
         }
+        // The timestamp of an accepted segment that reaches the window's left edge is the latest, which acknowledgments echo (section 4.3), as long as it is no older than the last, or that has expired.
+        if let Some(timestamp) = segment.options.timestamp.filter(|_| self.timestamps)
+            && segment.sequence <= self.last_acknowledgment
+            && (!self.recent_valid(now) || (timestamp.value.wrapping_sub(self.recent) as i32) >= 0)
+        {
+            self.recent = timestamp.value;
+            self.recent_at = now;
+        }
         self.receive_payload(segment, payload, now);
     }
 
@@ -673,10 +727,15 @@ impl Connection {
         if !flags.contains(Flags::SYN) {
             return;
         }
-        self.synchronize(segment);
+        self.synchronize(segment, now);
         self.ack_pending = true;
         if flags.contains(Flags::ACK) {
-            self.acknowledge(acknowledgment, now);
+            let echo = segment
+                .options
+                .timestamp
+                .filter(|_| self.timestamps)
+                .map(|timestamp| timestamp.echo);
+            self.acknowledge(acknowledgment, echo, now);
             self.state = State::Established;
         } else {
             // Both sides opened at once: answer with a SYN-ACK.
@@ -686,7 +745,7 @@ impl Connection {
     }
 
     /// Take `acknowledgment`, which is beyond `unacknowledged` and at most `high`: release acknowledged data, time the round trip, and restart or stop the retransmission timer. Returns how many sequence numbers it acknowledged.
-    fn acknowledge(&mut self, acknowledgment: Sequence, now: u64) -> usize {
+    fn acknowledge(&mut self, acknowledgment: Sequence, echo: Option<u32>, now: u64) -> usize {
         let acknowledged = (acknowledgment - self.unacknowledged) as usize;
         let data = acknowledged.min(self.send_buffer.len());
         self.send_buffer.drain(..data);
@@ -704,6 +763,16 @@ impl Connection {
             // A clock that went backwards measures nothing.
             self.measure(now.saturating_sub(sent));
             self.sample = None;
+        } else if let Some(echo) = echo
+            && self.retransmissions > 0
+            && echo != 0
+        {
+            // After a retransmission, which Karn's algorithm leaves unmeasured, the timestamp the acknowledgment echoes says which transmission it answers (RFC 7323, section 4): unless it is zero, as a peer that echoes nothing sends, or from beyond this side's clock or the longest timeout, which no echo of its own could be.
+            let ticks = self.timestamp(now).wrapping_sub(echo);
+            let round_trip = u64::from(ticks) * TIMESTAMP_TICK;
+            if (ticks as i32) >= 0 && round_trip <= MAXIMUM_TIMEOUT {
+                self.measure(round_trip);
+            }
         }
         self.retransmissions = 0;
         self.timeout = self.base_timeout();
@@ -752,7 +821,12 @@ impl Connection {
         let window = usize::from(segment.window) << self.send_shift;
         let segment_size = self.segment_size;
         if acknowledgment > self.unacknowledged {
-            let acknowledged = self.acknowledge(acknowledgment, now);
+            let echo = segment
+                .options
+                .timestamp
+                .filter(|_| self.timestamps)
+                .map(|timestamp| timestamp.echo);
+            let acknowledged = self.acknowledge(acknowledgment, echo, now);
             match self.recovery {
                 // A full acknowledgment ends fast recovery (RFC 6582, section 3.2).
                 Some(recovery) if acknowledgment >= recovery => {
@@ -1009,18 +1083,27 @@ impl Connection {
 
     // Sending segments.
 
-    fn header(&self, sequence: Sequence, flags: Flags) -> Header {
+    fn header(&self, sequence: Sequence, flags: Flags, now: u64) -> Header {
         let syn = flags.contains(Flags::SYN);
         let shift = if syn { 0 } else { self.receive_shift };
         let window = (self.receive_window() >> shift).min(usize::from(u16::MAX));
+        let offering = syn && self.state == State::SynSent && self.offer_timestamps;
+        let timestamp = (self.timestamps || offering).then(|| Timestamp {
+            value: self.timestamp(now),
+            echo: if self.timestamps { self.recent } else { 0 },
+        });
         let options = if syn {
             Options {
                 maximum_segment_size: Some(self.segment_limit.min(usize::from(u16::MAX)) as u16),
                 window_scale: (self.state == State::SynSent || self.scaling)
                     .then_some(self.receive_shift),
+                timestamp,
             }
         } else {
-            Options::default()
+            Options {
+                timestamp,
+                ..Options::default()
+            }
         };
         Header {
             source_port: self.local.port(),
@@ -1038,7 +1121,18 @@ impl Connection {
     }
 
     /// A segment carrying an acknowledgment was sent.
+    /// Whether TS.Recent may still be compared with: recorded less than 24 days ago (RFC 7323, section 5.5).
+    fn recent_valid(&self, now: u64) -> bool {
+        now.saturating_sub(self.recent_at) < TIMESTAMP_LIFETIME
+    }
+
+    /// This side's timestamp clock at `now`.
+    fn timestamp(&self, now: u64) -> u32 {
+        ((now / TIMESTAMP_TICK) as u32).wrapping_add(self.timestamp_offset)
+    }
+
     fn acknowledged(&mut self) {
+        self.last_acknowledgment = self.receive_next;
         self.ack_pending = false;
         self.ack_deadline = None;
         self.unacknowledged_received = 0;
@@ -1055,7 +1149,7 @@ impl Connection {
                 acknowledgment: Sequence(0),
                 flags: Flags::RST,
                 window: 0,
-                ..self.header(sequence, Flags::RST)
+                ..self.header(sequence, Flags::RST, now)
             };
             if emit(&header, &[]) {
                 self.reset = None;
@@ -1070,7 +1164,7 @@ impl Connection {
                     } else {
                         Flags::SYN | Flags::ACK
                     };
-                    let header = self.header(self.initial_send, flags);
+                    let header = self.header(self.initial_send, flags, now);
                     if emit(&header, &[]) {
                         self.next = self.initial_send + 1;
                         if self.high == self.initial_send {
@@ -1084,7 +1178,7 @@ impl Connection {
                     }
                 } else if self.state == State::SynReceived && self.ack_pending {
                     // After a simultaneous open, the peer's SYN-ACK is acknowledged as in any synchronized state.
-                    let header = self.header(self.next, Flags::ACK);
+                    let header = self.header(self.next, Flags::ACK, now);
                     if emit(&header, &[]) {
                         self.acknowledged();
                     }
@@ -1106,7 +1200,7 @@ impl Connection {
             // A window probe takes no sequence space: a segment one before SND.UNA, which the peer answers with its window, as Linux sends.
             if self.window == 0 && self.next == self.unacknowledged && !self.send_buffer.is_empty()
             {
-                let header = self.header(self.unacknowledged + u32::MAX, Flags::ACK);
+                let header = self.header(self.unacknowledged + u32::MAX, Flags::ACK, now);
                 if emit(&header, &[]) {
                     self.probes += 1;
                 } else {
@@ -1125,7 +1219,7 @@ impl Connection {
             } else {
                 Flags::ACK
             };
-            let header = self.header(self.unacknowledged, flags);
+            let header = self.header(self.unacknowledged, flags, now);
             if emit(&header, &pieces(&self.send_buffer, 0, length)) {
                 self.count_sent(self.unacknowledged, length);
                 self.retransmit_first = false;
@@ -1179,7 +1273,7 @@ impl Connection {
                 if fin {
                     flags = flags | Flags::FIN;
                 }
-                let header = self.header(self.next, flags);
+                let header = self.header(self.next, flags, now);
                 if !emit(&header, &pieces(&self.send_buffer, offset, length)) {
                     break;
                 }
@@ -1204,7 +1298,7 @@ impl Connection {
         if self.ack_pending {
             // An acknowledgment carries the highest sequence number sent, which the peer expects even while this side goes back to retransmit, within the window the peer offers, as Linux's `tcp_acceptable_seq`.
             let edge = self.unacknowledged + self.window.min(u32::MAX as usize >> 1) as u32;
-            let header = self.header(self.high.min(edge), Flags::ACK);
+            let header = self.header(self.high.min(edge), Flags::ACK, now);
             if emit(&header, &[]) {
                 self.acknowledged();
             }

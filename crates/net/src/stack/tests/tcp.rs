@@ -1065,6 +1065,7 @@ fn survives_hostile_segments() {
         options: crate::tcp::Options {
             maximum_segment_size: Some(0),
             window_scale: Some(200),
+            timestamp: None,
         },
         ..syn(80)
     };
@@ -1491,4 +1492,55 @@ fn keeps_a_new_connection_when_an_old_socket_on_its_addresses_closes() {
         .tcp_write(second, &[b"still"], 0, &mut frames)
         .unwrap();
     assert_eq!(read(&mut stack, new, 16).unwrap(), b"still");
+}
+
+#[test]
+fn offsets_each_connections_timestamps_by_a_keyed_hash() {
+    let mut stack = neighborly_stack();
+    stack.seed_tcp([1, 2, 3]);
+    // A day after boot, a millisecond apart.
+    let now = 86_400_000_000_000;
+    let mut frames = Frames::default();
+    let syn = |port: u16, now: u64, frames: &mut Frames, stack: &mut Stack| {
+        let client = stack.tcp_open();
+        stack
+            .tcp_connect(client, socket_address(PEER_ADDRESS, port), now, frames)
+            .unwrap();
+        let (header, _) = sent_tcp(frames.sent.last().unwrap());
+        (
+            client,
+            header.sequence,
+            header.options.timestamp.unwrap().value,
+        )
+    };
+    let (first, sequence, stamp) = syn(80, now, &mut frames, &mut stack);
+    let (_, _, other) = syn(81, now + 1_000_000, &mut frames, &mut stack);
+    let ticks = (now / 1_000_000) as u32;
+    // Neither the clock nor the sequence number tells the offset, which differs between connections.
+    assert_ne!(stamp.wrapping_sub(ticks), 0);
+    assert_ne!(stamp.wrapping_sub(sequence.0), ticks);
+    assert_ne!(stamp.wrapping_sub(ticks), other.wrapping_sub(ticks + 1));
+    // The same addresses keep their offset, so that a new incarnation's timestamps follow on.
+    let local = stack.tcp_local_address(first).unwrap().unwrap();
+    stack.tcp_close(first, now, &mut frames).ok();
+    let again = stack.tcp_open();
+    stack.tcp_bind(again, local).ok();
+    stack
+        .tcp_connect(
+            again,
+            socket_address(PEER_ADDRESS, 80),
+            now + 2_000_000,
+            &mut frames,
+        )
+        .ok();
+    let (header, _) = sent_tcp(frames.sent.last().unwrap());
+    assert_eq!(
+        header
+            .options
+            .timestamp
+            .unwrap()
+            .value
+            .wrapping_sub(ticks + 2),
+        stamp.wrapping_sub(ticks)
+    );
 }

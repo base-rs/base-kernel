@@ -485,8 +485,10 @@ impl TcpSockets {
             return Err(Error::AddressInUse);
         }
         let initial = self.initial_sequence(local, remote, now);
+        let offset = self.timestamp_offset(local, remote);
         let socket = at(&mut self.slots, id.index);
         let mut connection = Connection::connect(local, remote, initial, segment_limit);
+        connection.set_timestamp_offset(offset);
         if self.burst > segment_limit {
             connection.set_burst(self.burst);
         }
@@ -502,12 +504,23 @@ impl TcpSockets {
 
     /// An initial sequence number: a clock ticking every four microseconds, plus a keyed hash of the connection's addresses (RFC 6528).
     fn initial_sequence(&self, local: SocketAddrV4, remote: SocketAddrV4, now: u64) -> Sequence {
-        let mut message = [0; 12];
+        Sequence((now / 4_000) as u32) + self.keyed(local, remote, 0) as u32
+    }
+
+    /// A connection's timestamp clock's offset: the same keyed hash of its addresses, kept apart from the initial sequence number's by its last byte, so that neither tells anything of the other, nor of the machine's clock (RFC 7323, section 5.4); the same for the same addresses, so that a new incarnation's timestamps follow the last one's.
+    fn timestamp_offset(&self, local: SocketAddrV4, remote: SocketAddrV4) -> u32 {
+        self.keyed(local, remote, 1) as u32
+    }
+
+    /// A keyed hash of a connection's addresses, for the purpose `domain` names.
+    fn keyed(&self, local: SocketAddrV4, remote: SocketAddrV4, domain: u8) -> u64 {
+        let mut message = [0; 13];
         message[..4].copy_from_slice(&local.ip().octets());
         message[4..6].copy_from_slice(&local.port().to_be_bytes());
         message[6..10].copy_from_slice(&remote.ip().octets());
-        message[10..].copy_from_slice(&remote.port().to_be_bytes());
-        Sequence((now / 4_000) as u32) + siphash(self.key, &message) as u32
+        message[10..12].copy_from_slice(&remote.port().to_be_bytes());
+        message[12] = domain;
+        siphash(self.key, &message)
     }
 
     /// Whether the socket's connection has finished its handshake: `Ok(false)` while it continues, the error if it failed.
@@ -934,7 +947,8 @@ impl TcpSockets {
         }
         *pending += 1;
         let initial = self.initial_sequence(local, remote, now);
-        let mut connection = Connection::accept(local, remote, syn, initial, segment_limit);
+        let mut connection = Connection::accept(local, remote, syn, initial, segment_limit, now);
+        connection.set_timestamp_offset(self.timestamp_offset(local, remote));
         if self.burst > segment_limit {
             connection.set_burst(self.burst);
         }
