@@ -11,8 +11,9 @@ use crate::arch::{inw, outb, outw};
 use crate::{cpu, interrupt, kprintln, signal, time};
 use spin::Once;
 
-/// In PM1 status and enable: the power button.
+/// In PM1 status and enable: the power button; and in status, waking.
 const POWER_BUTTON: u16 = 1 << 8;
+const WAKE: u16 = 1 << 15;
 /// In PM1 control: SCI enabled (ACPI mode), the sleep type's position, and sleep enable.
 const SCI_ENABLED: u16 = 1 << 0;
 const SLEEP_TYPE_SHIFT: u16 = 10;
@@ -49,7 +50,7 @@ pub fn init() {
     if soft_off.is_none() {
         kprintln!("base-kernel: power: no \\_S5 in the DSDT; exiting halts");
     }
-    if inw(fadt.pm1a_control) & SCI_ENABLED == 0 && fadt.smi_command != 0 {
+    if inw(fadt.pm1a_control) & SCI_ENABLED == 0 && fadt.smi_command != 0 && fadt.acpi_enable != 0 {
         outb(fadt.smi_command, fadt.acpi_enable);
         let deadline = time::monotonic_nanoseconds() + ENABLE_WAIT;
         while inw(fadt.pm1a_control) & SCI_ENABLED == 0 && time::monotonic_nanoseconds() < deadline
@@ -63,6 +64,20 @@ pub fn init() {
         );
         return;
     }
+    // Only the power button may raise the SCI: other PM1 events and general-purpose events, which the firmware may have left enabled and the kernel does not handle, are disabled and cleared, so that none holds the level-triggered SCI asserted.
+    for event in blocks(fadt) {
+        outw(event + u16::from(fadt.pm1_event_length / 2), 0);
+        outw(event, u16::MAX);
+    }
+    for (block, length) in [(fadt.gpe0, fadt.gpe0_length), (fadt.gpe1, fadt.gpe1_length)] {
+        if block != 0 {
+            let half = u16::from(length / 2);
+            for offset in 0..half {
+                outb(block + half + offset, 0);
+                outb(block + offset, u8::MAX);
+            }
+        }
+    }
     let boot = &cpu::all()[0];
     let Some(registration) = interrupt::register_handler(boot.index, interrupt_handler) else {
         kprintln!("base-kernel: power: no interrupt vector for the SCI");
@@ -75,10 +90,7 @@ pub fn init() {
     // Kept for the machine's life.
     core::mem::forget(registration);
     for event in blocks(fadt) {
-        // Clear a press from before, then enable the button.
-        outw(event, POWER_BUTTON);
-        let enable = event + u16::from(fadt.pm1_event_length / 2);
-        outw(enable, inw(enable) | POWER_BUTTON);
+        outw(event + u16::from(fadt.pm1_event_length / 2), POWER_BUTTON);
     }
 }
 
@@ -115,13 +127,25 @@ pub fn off() {
     else {
         return;
     };
-    for (control, sleep_type) in [(fadt.pm1a_control, *a), (fadt.pm1b_control, *b)] {
-        if control != 0 {
-            let value = inw(control) & !SLEEP_TYPE_MASK;
-            outw(
+    // As ACPICA does: clear waking, then write the sleep types, and then sleep enable with them, to PM1a and then PM1b.
+    for event in blocks(fadt) {
+        outw(event, WAKE);
+    }
+    let values: alloc::vec::Vec<(u16, u16)> = [(fadt.pm1a_control, *a), (fadt.pm1b_control, *b)]
+        .into_iter()
+        .filter(|&(control, _)| control != 0)
+        .map(|(control, sleep_type)| {
+            let value = inw(control) & !(SLEEP_TYPE_MASK | SLEEP_ENABLE);
+            (
                 control,
-                value | u16::from(sleep_type) << SLEEP_TYPE_SHIFT | SLEEP_ENABLE,
-            );
-        }
+                value | u16::from(sleep_type & 7) << SLEEP_TYPE_SHIFT,
+            )
+        })
+        .collect();
+    for &(control, value) in &values {
+        outw(control, value);
+    }
+    for &(control, value) in &values {
+        outw(control, value | SLEEP_ENABLE);
     }
 }

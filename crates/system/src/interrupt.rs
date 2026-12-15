@@ -36,7 +36,7 @@ pub fn register(thread: Arc<Thread>) -> Option<Registration> {
     allocate(index, Target::Wake(thread))
 }
 
-/// Allocate a device vector on CPU `index` that runs `handler` in its idle loop, with interrupts disabled. Returns `None` if that CPU's vectors are all in use.
+/// Allocate a device vector on CPU `index` that runs `handler` in its idle loop, with interrupts disabled, and is acknowledged only once it has run, so that the handler can quiet a level-triggered source first. Returns `None` if that CPU's vectors are all in use. Keep the registration for as long as the device may interrupt.
 pub fn register_handler(index: usize, handler: fn()) -> Option<Registration> {
     allocate(index, Target::Run(handler))
 }
@@ -45,6 +45,9 @@ fn allocate(index: usize, target: Target) -> Option<Registration> {
     let cpu = &cpu::all()[index];
     let mut threads = cpu.interrupt_threads.lock();
     let slot = threads.iter().position(Option::is_none)?;
+    if matches!(target, Target::Run(_)) {
+        cpu.late_eoi.fetch_or(1 << slot, Ordering::Release);
+    }
     threads[slot] = Some(target);
     Some(Registration {
         cpu: index,
@@ -56,7 +59,9 @@ fn allocate(index: usize, target: Target) -> Option<Registration> {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        cpu::all()[self.cpu].interrupt_threads.lock()[self.slot] = None;
+        let cpu = &cpu::all()[self.cpu];
+        cpu.interrupt_threads.lock()[self.slot] = None;
+        cpu.late_eoi.fetch_and(!(1 << self.slot), Ordering::Release);
     }
 }
 
@@ -66,6 +71,8 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
     if pending == 0 {
         return false;
     }
+    // The vectors whose stubs left them in service: one acknowledgement each.
+    let late = pending & cpu.late_eoi.load(Ordering::Acquire);
     let (mut threads, mut handlers) = (Vec::new(), Vec::new());
     {
         let registered = cpu.interrupt_threads.lock();
@@ -77,8 +84,12 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
             }
         }
     }
+    // A handler's vector is in service until acknowledged, which holds it, and vectors of its priority and below, back, until its source is quiet.
     for handler in handlers {
         handler();
+    }
+    for _ in 0..late.count_ones() {
+        crate::arch::apic::end_of_interrupt();
     }
     for thread in &threads {
         scheduler::unpark(thread);

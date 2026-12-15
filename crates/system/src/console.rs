@@ -38,7 +38,7 @@ pub fn enable_input() -> Result<(), &'static str> {
     let boot = &cpu::all()[0];
     let registration = interrupt::register_handler(boot.index, receive)
         .ok_or("no interrupt vector for the serial console")?;
-    ioapic::route_isa(IRQ, ISA, registration.vector, boot.apic_id)?;
+    ioapic::route_isa(u16::from(IRQ), ISA, registration.vector, boot.apic_id)?;
     // Kept for the machine's life.
     core::mem::forget(registration);
     // Discard what arrived before, then interrupt on data (the IER's bit 0), with OUT2, which gates the UART's interrupt line.

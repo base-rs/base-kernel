@@ -208,7 +208,7 @@ exception_stubs:
     "#
 );
 
-// Device vectors: each stub records its vector in the CPU's pending mask (`Cpu::interrupts`, through the GS base), acknowledges the interrupt and returns; the idle loop wakes the thread registered for the vector. The stubs are 16 bytes apart, from `device_interrupt_stubs`.
+// Device vectors: each stub records its vector in the CPU's pending mask (`Cpu::interrupts`, through the GS base), acknowledges the interrupt and returns; the idle loop wakes the thread registered for the vector. A vector that runs a kernel handler (`Cpu::late_eoi`) is acknowledged by the idle loop instead, after the handler has quieted its source, so that a level-triggered source is not delivered again meanwhile. The stubs are 16 bytes apart, from `device_interrupt_stubs`.
 core::arch::global_asm!(
     r#"
     .pushsection .text.device_interrupts, "ax"
@@ -228,10 +228,13 @@ device_interrupt_common:
     push rcx
     push rdx
     lock bts qword ptr gs:[{pending}], rax
+    bt qword ptr gs:[{late}], rax
+    jc 2f
     mov ecx, 0x80B
     xor eax, eax
     xor edx, edx
     wrmsr
+2:
     pop rdx
     pop rcx
     pop rax
@@ -240,6 +243,7 @@ device_interrupt_common:
     "#,
     count = const crate::interrupt::DEVICE_VECTORS,
     pending = const core::mem::offset_of!(crate::cpu::Cpu, interrupts),
+    late = const core::mem::offset_of!(crate::cpu::Cpu, late_eoi),
 );
 
 /// The registers saved by `exception_common`, then the vector and error code, then the CPU's interrupt frame.

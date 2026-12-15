@@ -96,11 +96,12 @@ sys.exit(echoed != data)
 	rm -f "$log"
 }
 
-# boot_stopping EXAMPLE LOG INPUT [ARGUMENTS...]: boot EXAMPLE in the background with its output in LOG, its serial input from the FIFO INPUT, and its monitor on LOG.monitor, and wait until it is running; sets `vm`.
+# boot_stopping EXAMPLE LOG INPUT [ARGUMENTS...]: boot EXAMPLE in the background with its output in LOG, emptied first, its serial input from the FIFO INPUT, and its monitor on the socket MONITOR names, and wait until it is running; sets `vm`.
 boot_stopping() {
 	local example="$1" log="$2" input="$3"
 	shift 3
-	BASE_KERNEL_CPUS=2 BASE_KERNEL_MONITOR="$log.monitor" \
+	: >"$log"
+	BASE_KERNEL_CPUS=2 BASE_KERNEL_MONITOR="$MONITOR" \
 		timeout 60 cargo boot -q ${PROFILE:-} --example "$example" -- "$@" <"$input" >"$log" 2>&1 &
 	vm=$!
 	for _ in $(seq 1 600); do
@@ -109,7 +110,7 @@ boot_stopping() {
 	done
 }
 
-# press_power_button LOG: send `system_powerdown` through the monitor of the machine booted with LOG.
+# press_power_button: send `system_powerdown` through the monitor on the socket MONITOR names.
 press_power_button() {
 	python3 -I -c '
 import socket, sys
@@ -117,7 +118,7 @@ with socket.socket(socket.AF_UNIX) as monitor:
     monitor.connect(sys.argv[1])
     monitor.sendall(b"system_powerdown\n")
     monitor.recv(4096)
-' "$1.monitor"
+' "$MONITOR"
 }
 
 # stop_check: the power button raises SIGTERM and Ctrl-C on the console SIGINT, which `stop` handles, exiting with their numbers; `network`, which handles neither, stops with status 0 when the button is pressed; and a program's exit powers the machine off without the debug exit device.
@@ -125,11 +126,13 @@ stop_check() {
 	local log input problems=() status
 	log=$(mktemp)
 	input=$(mktemp -u)
+	# A short path: a socket's is limited to 108 bytes.
+	MONITOR=$(mktemp -u /tmp/bk-monitor.XXXXXX)
 	mkfifo "$input"
 	# Held open, so that the machine's serial input does not end.
 	exec 3<>"$input"
 	boot_stopping stop "$log" "$input"
-	press_power_button "$log"
+	press_power_button
 	wait "$vm"
 	status=$?
 	[ "$status" -eq 15 ] || problems+=("the power button: status $status, expected 15")
@@ -139,7 +142,7 @@ stop_check() {
 	status=$?
 	[ "$status" -eq 2 ] || problems+=("Ctrl-C: status $status, expected 2")
 	boot_stopping network "$log" "$input" 30
-	press_power_button "$log"
+	press_power_button
 	wait "$vm"
 	status=$?
 	{ [ "$status" -eq 0 ] && grep -q "signal 15, which the program does not handle" "$log"; } ||
@@ -155,7 +158,7 @@ stop_check() {
 		tail -20 "$log" | sed 's/^/     /'
 		failures=$((failures + 1))
 	fi
-	rm -f "$log" "$log.monitor" "$input"
+	rm -f "$log" "$MONITOR" "$input"
 }
 
 # send_check CPUS: boot the `udp_send` example on the tap device, sending a burst larger than the transmit queue from a thread that never polls the device, and a datagram to an absent host: every datagram must arrive, and the stack must give up on the absent host.

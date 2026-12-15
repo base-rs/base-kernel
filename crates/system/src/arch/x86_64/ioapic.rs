@@ -40,9 +40,13 @@ pub struct Trigger {
     pub active_low: bool,
 }
 
-/// Deliver ISA IRQ `irq`, triggered as `default` unless an interrupt source override says otherwise, as `vector` to the CPU with x2APIC ID `apic_id`, which must be below 256 for an I/O APIC to address it.
-pub fn route_isa(irq: u8, default: Trigger, vector: u8, apic_id: u32) -> Result<(), &'static str> {
-    let (gsi, trigger) = acpi::isa_override(irq, default).unwrap_or((u32::from(irq), default));
+/// Deliver `irq`, an ISA IRQ if below 16, and otherwise a global system interrupt, triggered as `default` unless an interrupt source override says otherwise, as `vector` to the CPU with x2APIC ID `apic_id`, which must be below 256 for an I/O APIC to address it.
+pub fn route_isa(irq: u16, default: Trigger, vector: u8, apic_id: u32) -> Result<(), &'static str> {
+    let (gsi, trigger) = u8::try_from(irq)
+        .ok()
+        .filter(|&irq| irq < 16)
+        .and_then(|irq| acpi::isa_override(irq, default))
+        .unwrap_or((u32::from(irq), default));
     route(gsi, trigger, vector, apic_id)
 }
 

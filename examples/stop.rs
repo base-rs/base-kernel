@@ -21,7 +21,9 @@ fn main() -> std::io::Result<()> {
         assert!(slept.is_err(), "the signal cancels the sleep");
         scheduler.shutdown().await;
     });
-    let signal = received.recv().expect("the signal that cancelled the sleep");
+    let signal = received
+        .recv()
+        .expect("the signal that cancelled the sleep");
     println!("stop: received signal {signal}; stopping");
     std::process::exit(signal);
 }

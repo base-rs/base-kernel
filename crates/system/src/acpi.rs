@@ -192,9 +192,11 @@ pub fn io_apics() -> Vec<(u64, u32)> {
 pub fn isa_override(irq: u8, conforming: Trigger) -> Option<(u32, Trigger)> {
     let madt = find(b"APIC")?;
     entries(madt, 8)
-        // SAFETY: Each entry lies within the MADT. Interrupt source override: bus, source, GSI, flags.
-        .find(|&(kind, entry)| {
-            kind == 2 && unsafe { read_unaligned((entry + 3) as *const u8) } == irq
+        // SAFETY: Each entry lies within the MADT. Interrupt source override: bus (0 for ISA), source, GSI, flags.
+        .find(|&(kind, entry)| unsafe {
+            kind == 2
+                && read_unaligned((entry + 2) as *const u8) == 0
+                && read_unaligned((entry + 3) as *const u8) == irq
         })
         .map(|(_, entry)| {
             // SAFETY: As above.
@@ -224,8 +226,8 @@ pub fn isa_override(irq: u8, conforming: Trigger) -> Option<(u32, Trigger)> {
 /// The FADT's power management registers, as I/O ports.
 #[derive(Clone, Copy, Debug)]
 pub struct Fadt {
-    /// The ISA IRQ the SCI is wired to.
-    pub sci: u8,
+    /// The interrupt the SCI is wired to: an ISA IRQ below 16, and otherwise a global system interrupt.
+    pub sci: u16,
     /// Where to write `acpi_enable` to move from legacy to ACPI mode, if the firmware has a legacy mode.
     pub smi_command: u16,
     pub acpi_enable: u8,
@@ -235,6 +237,11 @@ pub struct Fadt {
     pub pm1a_control: u16,
     pub pm1b_control: u16,
     pub pm1_event_length: u8,
+    /// The general-purpose event blocks (status, then enable registers, each half of its length), and their lengths; zero for an absent block.
+    pub gpe0: u16,
+    pub gpe0_length: u8,
+    pub gpe1: u16,
+    pub gpe1_length: u8,
     /// Whether the power button is the fixed-feature one, rather than a device that AML methods drive.
     pub fixed_power_button: bool,
     /// The DSDT's address.
@@ -263,15 +270,15 @@ pub fn fadt() -> Option<Fadt> {
         if length >= 116 && flags & FLAG_HARDWARE_REDUCED != 0 {
             return None;
         }
-        // A 32-bit block address, or else the extended one's if it is in I/O space (address space 1).
+        // The extended block's address if it is in I/O space (address space 1) and nonzero, which supersedes the 32-bit one.
         let block = |legacy: u64, extended: u64| -> u16 {
-            match double(legacy) {
-                0 if extended + 12 <= length && byte(extended) == 1 => quad(extended + 4) as u16,
-                port => port as u16,
+            match quad(extended + 4) {
+                port if port != 0 && extended + 12 <= length && byte(extended) == 1 => port as u16,
+                _ => double(legacy) as u16,
             }
         };
         let fadt = Fadt {
-            sci: word(46) as u8,
+            sci: word(46),
             smi_command: double(48) as u16,
             acpi_enable: byte(52),
             pm1a_event: block(56, 148),
@@ -279,6 +286,10 @@ pub fn fadt() -> Option<Fadt> {
             pm1a_control: block(64, 172),
             pm1b_control: block(68, 184),
             pm1_event_length: byte(88),
+            gpe0: double(80) as u16,
+            gpe0_length: byte(92),
+            gpe1: double(84) as u16,
+            gpe1_length: byte(93),
             fixed_power_button: flags & FLAG_POWER_BUTTON == 0,
             dsdt: match quad(140) {
                 0 => u64::from(double(40)),
@@ -289,7 +300,7 @@ pub fn fadt() -> Option<Fadt> {
     }
 }
 
-/// The soft-off sleep types for PM1a and PM1b control, from the `\_S5` package in the DSDT at `dsdt`, if it has one in the usual form: a name defined at the top of the table as a package of integers.
+/// The soft-off sleep types for PM1a and PM1b control, from the `\_S5` package in the DSDT at `dsdt`, if it has one in the usual form, as QEMU's: found by scanning the AML, without interpreting it, for a name `_S5_` defined as a package whose first two elements are integer constants, of which the low bytes are taken. A definition in an SSDT, or computed by a method, is not found.
 pub fn soft_off(dsdt: u64) -> Option<(u8, u8)> {
     // SAFETY: The DSDT, identity-mapped, within its own length.
     let aml = unsafe {
@@ -326,8 +337,10 @@ fn sleep_types(aml: &[u8], at: usize) -> Option<(u8, u8)> {
         let (value, tail) = match op {
             // Zero and One.
             0x00 | 0x01 => (op, tail),
-            // A byte constant.
+            // Byte, word and double word constants, little-endian.
             0x0A => (*tail.first()?, tail.get(1..)?),
+            0x0B => (*tail.first()?, tail.get(2..)?),
+            0x0C => (*tail.first()?, tail.get(4..)?),
             _ => return None,
         };
         rest = tail;
