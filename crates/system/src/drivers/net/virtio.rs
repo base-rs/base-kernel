@@ -3,7 +3,7 @@
 
 //! virtio-net (virtio 1.x, section 5.1), with as many queue pairs as asked for and the device offers.
 //!
-//! The driver posts buffers and returns used ones; it has no protocol knowledge. With `VIRTIO_NET_F_HOST_TSO4`, a transmitted TCP segment may be up to about 64 KiB, which the device cuts into segments of the size its header gives: such frames are written into one of a few large buffers, which a transmit descriptor points at until the device returns it. Every frame is preceded by a 12-byte `virtio_net_hdr`. With `VIRTIO_NET_F_CSUM`, a transmitted frame's header can ask the device to complete its TCP or UDP checksum; with `VIRTIO_NET_F_GUEST_CSUM`, a received frame's header says whether the device verified its checksum, or that it has none yet, coming from the host, which then needs no verifying.
+//! The driver posts buffers and returns used ones; it has no protocol knowledge. With `VIRTIO_NET_F_MRG_RXBUF` and `VIRTIO_NET_F_GUEST_TSO4`, the device may deliver a TCP segment over IPv4 of up to about 64 KiB, which the host did not cut, across several receive buffers: the driver gathers them into one frame. With `VIRTIO_NET_F_HOST_TSO4`, a transmitted TCP segment may be up to about 64 KiB, which the device cuts into segments of the size its header gives: such frames are written into one of a few large buffers, which a transmit descriptor points at until the device returns it. Every frame is preceded by a 12-byte `virtio_net_hdr`. With `VIRTIO_NET_F_CSUM`, a transmitted frame's header can ask the device to complete its TCP or UDP checksum; with `VIRTIO_NET_F_GUEST_CSUM`, a received frame's header says whether the device verified its checksum, or that it has none yet, coming from the host, which then needs no verifying.
 //!
 //! With `VIRTIO_NET_F_MQ`, the device has up to `max_virtqueue_pairs` receive and transmit queue pairs, of which the driver enables some through the control queue; each pair is a `QueuePair`, for one shard of the network, raising its own MSI-X entry. Which pair the device delivers a frame to is its choice: a tap device sends a flow's frames to the queue that last transmitted on it, or else by a hash of the flow.
 
@@ -21,6 +21,10 @@ const FEATURE_SEGMENTATION: u64 = 1 << 11;
 /// Received frames' headers say whether their checksums need verifying.
 const FEATURE_GUEST_CHECKSUM: u64 = 1 << 1;
 const FEATURE_MAC: u64 = 1 << 5;
+/// The device may deliver TCP segments over IPv4 that it did not cut into segments (requires `FEATURE_GUEST_CHECKSUM`; with `FEATURE_MERGEABLE`, across several buffers).
+const FEATURE_GUEST_SEGMENTATION: u64 = 1 << 7;
+/// The device may spread a received frame across several buffers, saying how many in the first buffer's header.
+const FEATURE_MERGEABLE: u64 = 1 << 15;
 const FEATURE_CONTROL_QUEUE: u64 = 1 << 17;
 const FEATURE_MULTIQUEUE: u64 = 1 << 22;
 /// In the device configuration: the MAC address, then the status, then the most queue pairs.
@@ -36,6 +40,8 @@ const HEADER_NEEDS_CHECKSUM: u8 = 1;
 const HEADER_DATA_VALID: u8 = 2;
 /// In the header's `gso_type`: a TCP segment over IPv4, to cut at `gso_size` (offset 4) after `hdr_len` bytes of headers (offset 2).
 const HEADER_SEGMENT_TCP4: u8 = 1;
+/// The longest frame a receive gathers from several buffers: an IPv4 packet of up to 64 KiB, after the Ethernet header.
+const GATHER_LIMIT: usize = 14 + 65_535;
 /// The large transmit buffers for segmented frames, per queue pair, and their size: a frame of up to 64 KiB of headers and payload, after the header. The device returns each once it has taken the frame, not once the peer has it, so they bound bursts waiting to be sent, not data in flight (unless the host's vhost-net copies nothing, with its `experimental_zcopytx`, and returns them only once the host has sent the data); with all of them lent, connections wait for one as for a full queue.
 const LARGE_BUFFERS: u16 = 16;
 const LARGE_SIZE: usize = 66 * 1024;
@@ -70,6 +76,9 @@ pub struct QueuePair {
     verifies: bool,
     /// Large buffers for segmented frames, if the device segments.
     large: Option<Large>,
+    /// Whether received frames may span several buffers, and where they are gathered.
+    mergeable: bool,
+    gathered: Vec<u8>,
 }
 
 /// Large transmit buffers, and which transmit descriptor points at each one in use.
@@ -135,6 +144,8 @@ impl VirtioNet {
             | FEATURE_CHECKSUM
             | FEATURE_SEGMENTATION
             | FEATURE_GUEST_CHECKSUM
+            | FEATURE_MERGEABLE
+            | FEATURE_GUEST_SEGMENTATION
             | if pairs > 1 {
                 FEATURE_CONTROL_QUEUE | FEATURE_MULTIQUEUE
             } else {
@@ -145,6 +156,11 @@ impl VirtioNet {
                 wanted,
                 &[
                     (FEATURE_SEGMENTATION, FEATURE_CHECKSUM),
+                    // Without mergeable buffers, unsegmented frames would need receive buffers of 64 KiB each.
+                    (
+                        FEATURE_GUEST_SEGMENTATION,
+                        FEATURE_GUEST_CHECKSUM | FEATURE_MERGEABLE,
+                    ),
                     (FEATURE_MULTIQUEUE, FEATURE_CONTROL_QUEUE),
                 ],
             )
@@ -230,6 +246,12 @@ impl VirtioNet {
                     checksums: features & FEATURE_CHECKSUM != 0,
                     verifies: features & FEATURE_GUEST_CHECKSUM != 0,
                     large,
+                    mergeable: features & FEATURE_MERGEABLE != 0,
+                    gathered: if features & FEATURE_MERGEABLE != 0 {
+                        Vec::with_capacity(GATHER_LIMIT)
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect();
@@ -291,10 +313,14 @@ impl QueuePair {
             };
             let length = (used.length as usize).min(BUFFER_SIZE as usize);
             let buffer = self.receive.buffer(used.index);
-            // The device-written buffer is not touched by the device again until it is posted below.
-            let frame = buffer.get(HEADER_LENGTH..length).unwrap_or(&[]);
+            // A received checksum is valid, or, from the host itself, left for a device to complete, which no device on the way will.
             let verified =
                 self.verifies && buffer[0] & (HEADER_NEEDS_CHECKSUM | HEADER_DATA_VALID) != 0;
+            let spread = if self.mergeable {
+                u16::from_le_bytes([buffer[10], buffer[11]])
+            } else {
+                1
+            };
             let mut transmitter = Transmitter {
                 queue: &mut self.transmit,
                 free: &mut self.free,
@@ -302,8 +328,35 @@ impl QueuePair {
                 checksums: self.checksums,
                 large: self.large.as_mut(),
             };
-            handle(frame, verified, &mut transmitter);
-            self.receive.post(used.index, 0);
+            if spread <= 1 {
+                // The device-written buffer is not touched by the device again until it is posted below.
+                handle(
+                    buffer.get(HEADER_LENGTH..length).unwrap_or(&[]),
+                    verified,
+                    &mut transmitter,
+                );
+                self.receive.post(used.index, 0);
+            } else {
+                // Gathered, each buffer returned to the device once copied: the device publishes all of a frame's buffers at once.
+                self.gathered.clear();
+                self.gathered
+                    .extend_from_slice(buffer.get(HEADER_LENGTH..length).unwrap_or(&[]));
+                self.receive.post(used.index, 0);
+                let mut complete = true;
+                for _ in 1..spread {
+                    let Some(used) = self.receive.take_used() else {
+                        complete = false;
+                        break;
+                    };
+                    let length = (used.length as usize).min(BUFFER_SIZE as usize);
+                    self.gathered
+                        .extend_from_slice(&self.receive.buffer(used.index)[..length]);
+                    self.receive.post(used.index, 0);
+                }
+                if complete && self.gathered.len() <= GATHER_LIMIT {
+                    handle(&self.gathered, verified, &mut transmitter);
+                }
+            }
             count += 1;
         }
         if count > 0 {
