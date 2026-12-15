@@ -887,10 +887,13 @@ impl Connection {
         }
     }
 
-    /// Keep a segment that arrived beyond a gap, in order, unless too many already wait.
+    /// Keep a segment that arrived beyond a gap, in order, unless too many already wait, or more than the receive window's bytes.
     fn hold(&mut self, sequence: Sequence, data: &[u8]) {
+        // Segments trimmed to the window fit it unless they overlap; a host that receives segments whole may hold up to 64 KiB in each.
+        let held: usize = self.out_of_order.iter().map(|(_, bytes)| bytes.len()).sum();
         // A retransmission of a segment already held adds nothing.
         if self.out_of_order.len() == OUT_OF_ORDER_LIMIT
+            || held + data.len() > self.receive_window()
             || self
                 .out_of_order
                 .iter()
