@@ -298,6 +298,16 @@ fn drops_udp_that_ipv6_does_not_allow() {
     // To another protocol.
     let other = frame6(PEER_GLOBAL, GLOBAL, 50, &[0; 8]);
     stack.receive(&other, now, &mut frames, &mut wakers);
+    // From an IPv4-mapped address, posing as an IPv4 host.
+    let posing = Ipv4Addr::new(10, 0, 0, 5).to_ipv6_mapped();
+    let dropped = stack.dropped;
+    stack.receive(
+        &udp6(at(posing, 9), at(GLOBAL, 7), b"x"),
+        now,
+        &mut frames,
+        &mut wakers,
+    );
+    assert_eq!(stack.dropped, dropped + 1);
     assert_eq!(stack.take_received(socket), Ok(None));
     assert!(frames.sent.is_empty());
 }

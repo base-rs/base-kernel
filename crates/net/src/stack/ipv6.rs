@@ -3,7 +3,7 @@
 
 //! IPv6 on the interface: neighbor discovery (RFC 4861), autoconfiguration (`slaac`), and answering pings.
 //!
-//! The interface hears the all-nodes group, and the solicited-node groups of its addresses, tentative ones included. Neighbors are learned from solicitations for this host's addresses, from advertisements for neighbors already being asked for, and from routers' advertisements; as for ARP, only at a unicast link address not this host's. Packets from an impossible source, a multicast or loopback address or this host's own, are dropped.
+//! The interface hears the all-nodes group, and the solicited-node groups of its addresses, tentative ones included. Neighbors are learned from solicitations for this host's addresses, from advertisements for neighbors already being asked for, and from routers' advertisements; as for ARP, only at a unicast link address not this host's. Packets from an impossible source, a multicast, loopback or IPv4-mapped address or this host's own, are dropped.
 
 use super::{FrameSink, Stack, release};
 use crate::ethernet::{self, MacAddress};
@@ -167,8 +167,10 @@ impl Stack {
         if !unicast && !(header.destination.is_multicast() && self.hears(header.destination)) {
             return;
         }
+        // IPv4-mapped addresses name IPv4 peers to sockets, and never appear on the wire (RFC 4942, section 2.2): one as a source would let a peer pose as an IPv4 host, to which replies would go over IPv4.
         if header.source.is_multicast()
             || header.source.is_loopback()
+            || header.source.to_ipv4_mapped().is_some()
             || self.ipv6.has(header.source)
         {
             self.dropped += 1;
