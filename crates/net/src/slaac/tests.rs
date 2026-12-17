@@ -90,39 +90,49 @@ fn takes_the_link_local_address_once_unanswered() {
     );
     assert_eq!(client.take_change(), None, "once");
     // Later solicitations come from the link-local address.
-    assert_eq!(client.next_deadline(), start + SOLICITATION_INTERVAL);
+    let next = client.next_deadline();
+    assert!(near(next - start, 4), "{next}");
     assert_eq!(
-        poll(&mut client, start + SOLICITATION_INTERVAL),
+        poll(&mut client, next),
         vec![Transmission::RouterSolicitation(Some(LINK_LOCAL))]
     );
     // Seeds spread the start.
     assert_ne!(Client::new(MAC, 8, 0).next_deadline(), start);
 }
 
+/// Whether `interval` is within a tenth of `seconds`, as solicitations' jitter leaves it.
+fn near(interval: u64, seconds: u64) -> bool {
+    let expected = seconds * SECOND;
+    (expected - expected / 10..expected + expected / 10).contains(&interval)
+}
+
 #[test]
 fn solicits_less_often_while_unanswered() {
     let mut client = Client::new(MAC, 7, 0);
-    let mut now = client.next_deadline();
-    let mut intervals = Vec::new();
-    for _ in 0..14 {
+    let mut times = Vec::new();
+    while times.len() < 15 {
+        let now = client.next_deadline();
         let sent = poll(&mut client, now);
-        assert!(sent.contains(&Transmission::RouterSolicitation(
-            client.tentative().next().map_or(Some(LINK_LOCAL), |_| None)
-        )));
-        let next = client.next_deadline();
-        // The link-local address's detection may come between.
-        if next < now + SOLICITATION_INTERVAL {
-            poll(&mut client, next);
+        if sent
+            .iter()
+            .any(|transmission| matches!(transmission, Transmission::RouterSolicitation(_)))
+        {
+            times.push(now);
         }
-        let next = client.next_deadline();
-        intervals.push((next - now) / SECOND);
-        now = next;
     }
-    assert_eq!(
-        intervals,
-        vec![
-            4, 4, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 3600, 3600
-        ]
+    let expected = [
+        4, 4, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 3600, 3600,
+    ];
+    let intervals: Vec<_> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    for (&interval, &seconds) in intervals.iter().zip(&expected) {
+        assert!(near(interval, seconds), "{intervals:?}");
+    }
+    // Jittered, not exact.
+    assert!(
+        intervals
+            .iter()
+            .zip(expected)
+            .any(|(&interval, seconds)| interval != seconds * SECOND)
     );
 }
 
@@ -133,8 +143,7 @@ fn autoconfigures_from_advertisements() {
     ad.hop_limit = 32;
     ad.mtu = Some(1400);
     ad.managed = true;
-    ad.dns = vec![DNS];
-    ad.dns_lifetime = 600;
+    ad.dns = vec![(DNS, 600)];
     client.advertise(ROUTER, &ad, now);
     // The router, prefix, and the rest are taken at once; the address once probed.
     let configuration = client.take_change().expect("changed");
@@ -188,7 +197,8 @@ fn ignores_prefixes_it_cannot_use() {
     let configuration = client.take_change().expect("on-link prefixes");
     assert_eq!(
         configuration.on_link,
-        vec![odd.prefix, not_autonomous.prefix]
+        vec![odd.prefix, not_autonomous.prefix, prefix()],
+        "a prefix whose lifetimes make no address is still on the link"
     );
     assert!(
         configuration.routers.is_empty(),
@@ -242,11 +252,8 @@ fn follows_lifetimes() {
         .iter()
         .find(|assigned| assigned.address == GLOBAL);
     assert!(!global.expect("kept").preferred);
-    assert_eq!(
-        client.next_deadline(),
-        now + 104 * SECOND,
-        "the next solicitation"
-    );
+    let next = client.next_deadline();
+    assert!(near(next - now - 100 * SECOND, 4), "the next solicitation");
     // A forged advertisement cannot end it early: its valid lifetime is cut to two hours at most.
     client.advertise(
         ROUTER,
@@ -352,9 +359,8 @@ fn bounds_what_it_learns() {
         .collect();
     let mut ad = advertisement(1800, prefixes);
     ad.dns = (0..10)
-        .map(|index| Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, index))
+        .map(|index| (Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, index), u32::MAX))
         .collect();
-    ad.dns_lifetime = u32::MAX;
     for index in 0..=ROUTER_LIMIT as u16 {
         client.advertise(Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, index + 1), &ad, now);
     }
@@ -378,4 +384,57 @@ fn bounds_what_it_learns() {
         ROUTER_LIMIT - 1
     );
     assert_eq!(until(now, u32::MAX), u64::MAX);
+}
+
+#[test]
+fn keeps_soliciting_until_a_default_router_answers() {
+    let mut client = Client::new(MAC, 7, 0);
+    let start = client.next_deadline();
+    poll(&mut client, start);
+    // A router that is not a default router, advertising a prefix: still no default router, so still asking for one.
+    client.advertise(
+        ROUTER,
+        &advertisement(0, vec![information(86_400, 14_400)]),
+        start,
+    );
+    let next = client.next_deadline();
+    let mut now = start;
+    let mut solicited = 0;
+    while now < start + 60 * SECOND {
+        now = client.next_deadline();
+        solicited += poll(&mut client, now)
+            .iter()
+            .filter(|transmission| matches!(transmission, Transmission::RouterSolicitation(_)))
+            .count();
+    }
+    assert!(next <= start + PROBE_WAIT);
+    assert!(solicited >= 3, "{solicited}");
+    // A default router ends it: nothing is due until the router expires.
+    client.advertise(ROUTER, &advertisement(1800, vec![]), now);
+    assert_eq!(client.next_deadline(), now + 1800 * SECOND);
+}
+
+#[test]
+fn does_not_remake_duplicate_addresses() {
+    let (mut client, now) = started();
+    let ad = advertisement(1800, vec![information(86_400, 14_400)]);
+    client.advertise(ROUTER, &ad, now);
+    assert!(client.conflict(GLOBAL));
+    client.advertise(ROUTER, &ad, now + SECOND);
+    assert!(!client.is_tentative(GLOBAL), "not made again");
+    assert_eq!(poll(&mut client, now + SECOND), vec![]);
+    // Other prefixes still give addresses, and the list of duplicates is bounded.
+    for index in 0..=ADDRESS_LIMIT as u16 {
+        let prefix = Prefix::new(
+            Ipv6Addr::new(0x2001, 0xDB8, 0x100 + index, 0, 0, 0, 0, 0),
+            64,
+        );
+        let other = PrefixInformation {
+            prefix,
+            ..information(86_400, 14_400)
+        };
+        client.advertise(ROUTER, &advertisement(1800, vec![other]), now + SECOND);
+        assert!(client.conflict(prefix.with_identifier(identifier(MAC))));
+    }
+    assert_eq!(client.duplicates.len(), ADDRESS_LIMIT);
 }

@@ -175,7 +175,10 @@ impl Stack {
             return;
         };
         match message {
-            Message::EchoRequest(request) if answer && unicast => {
+            // A request from the unspecified address has nowhere to be answered.
+            Message::EchoRequest(request)
+                if answer && unicast && !header.source.is_unspecified() =>
+            {
                 send_icmp(
                     interface,
                     source_mac,
@@ -196,8 +199,9 @@ impl Stack {
                     .as_ref()
                     .is_some_and(|client| client.is_tentative(target))
                 {
-                    // Another host probing for the address this one is: neither may have it. A solicitation from an address is someone resolving it, which a tentative address does not answer.
+                    // Another host probing for the address this one is: neither may have it. A solicitation from an address is someone resolving it, which a tentative address does not answer; and one from this host's link address is its own probe, which the link looped back.
                     if header.source.is_unspecified()
+                        && source_mac != interface.mac
                         && let Some(client) = &mut self.slaac
                     {
                         client.conflict(target);
@@ -243,6 +247,7 @@ impl Stack {
             }
             Message::NeighborAdvertisement {
                 target,
+                overriding,
                 target_link,
                 ..
             } => {
@@ -252,10 +257,15 @@ impl Stack {
                     self.take_slaac_change();
                     return;
                 }
-                // Only neighbors already asked for, or known, are learned from advertisements, so that unsolicited ones cannot fill the table.
+                // Only neighbors already asked for, or known, are learned from advertisements, so that unsolicited ones cannot fill the table; and a link address already known is replaced only by an advertisement that overrides it, unlike a proxy's (RFC 4861, section 7.2.5).
                 if let Some(mac) = target_link
                     && !self.ipv6.has(target)
                     && self.neighbors6.contains(target)
+                    && (overriding
+                        || self
+                            .neighbors6
+                            .lookup(target)
+                            .is_none_or(|known| known == mac))
                 {
                     self.learn_neighbor(interface, target, mac, now, sink);
                 }

@@ -53,9 +53,8 @@ pub struct RouterAdvertisement {
     pub source_link: Option<MacAddress>,
     pub mtu: Option<u32>,
     pub prefixes: Vec<PrefixInformation>,
-    /// DNS servers, and for how long, in seconds (RFC 8106, section 5.1).
-    pub dns: Vec<Ipv6Addr>,
-    pub dns_lifetime: u32,
+    /// DNS servers, each with how long, in seconds, it may be used (RFC 8106, section 5.1).
+    pub dns: Vec<(Ipv6Addr, u32)>,
 }
 
 /// A message this host handles.
@@ -71,6 +70,8 @@ pub enum Message<'a> {
     NeighborAdvertisement {
         target: Ipv6Addr,
         solicited: bool,
+        /// Whether the link address replaces one already known, rather than only filling in an unknown one (RFC 4861, section 7.2.5).
+        overriding: bool,
         target_link: Option<MacAddress>,
     },
 }
@@ -138,13 +139,13 @@ pub fn parse<'a>(header: &ipv6::Header, message: &'a [u8]) -> Option<Message<'a>
                     }
                     // Servers follow the lifetime, 16 bytes each; the length must leave room for at least one (RFC 8106, section 5.1).
                     OPTION_DNS if data.len() >= 22 && (data.len() - 6) % 16 == 0 => {
-                        advertisement.dns_lifetime = word(&data[2..]);
+                        let lifetime = word(&data[2..]);
                         advertisement.dns.extend(
                             data[6..]
                                 .as_chunks::<16>()
                                 .0
                                 .iter()
-                                .map(|&octets| Ipv6Addr::from(octets)),
+                                .map(|&octets| (Ipv6Addr::from(octets), lifetime)),
                         );
                     }
                     _ => {}
@@ -184,6 +185,7 @@ pub fn parse<'a>(header: &ipv6::Header, message: &'a [u8]) -> Option<Message<'a>
                 Some(Message::NeighborAdvertisement {
                     target,
                     solicited,
+                    overriding: message[4] & 0x20 != 0,
                     target_link: find(OPTION_TARGET_LINK),
                 })
             }

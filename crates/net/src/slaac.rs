@@ -213,6 +213,8 @@ pub struct Client {
     solicitations: u32,
     /// Whether the link-local address was found to be another's, which stops autoconfiguration.
     failed: bool,
+    /// The prefixes whose addresses were found to be another's, not to be made again (at most `ADDRESS_LIMIT`).
+    duplicates: Vec<Prefix>,
     /// Whether the configuration changed since it was last taken.
     changed: bool,
     random: u64,
@@ -235,6 +237,7 @@ impl Client {
             interval: SOLICITATION_INTERVAL,
             solicitations: 0,
             failed: false,
+            duplicates: Vec::new(),
             changed: false,
             random: seed,
         };
@@ -244,13 +247,18 @@ impl Client {
         client
     }
 
-    /// A random delay of up to `START_DELAY` (SplitMix64).
-    fn delay(&mut self) -> u64 {
+    /// A random number below `bound` (SplitMix64).
+    fn random(&mut self, bound: u64) -> u64 {
         self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut value = self.random;
         value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (value ^ (value >> 31)) % START_DELAY
+        (value ^ (value >> 31)) % bound
+    }
+
+    /// A random delay of up to `START_DELAY`.
+    fn delay(&mut self) -> u64 {
+        self.random(START_DELAY)
     }
 
     /// Make an address in `prefix`, tentative until it has been probed for from `probe`.
@@ -300,6 +308,12 @@ impl Client {
                 .any(|entry| entry.detection == Detection::Done);
             self.addresses.clear();
         } else {
+            // Remembered, so that the next advertisement does not make it again.
+            if let Some(entry) = self.addresses.iter().find(|entry| entry.address == address)
+                && self.duplicates.len() < ADDRESS_LIMIT
+            {
+                self.duplicates.push(entry.prefix);
+            }
             self.addresses.retain(|entry| entry.address != address);
         }
         true
@@ -310,7 +324,10 @@ impl Client {
         if self.failed {
             return;
         }
-        self.solicitation = None;
+        // A default router ends the search for one (RFC 4861, section 6.3.7); a router that is not one does not.
+        if advertisement.lifetime != 0 {
+            self.solicitation = None;
+        }
         let lifetime = until(now, u32::from(advertisement.lifetime));
         self.changed |= update(&mut self.routers, router, lifetime, now, ROUTER_LIMIT);
         if advertisement.hop_limit != 0 && advertisement.hop_limit != self.hop_limit {
@@ -329,22 +346,25 @@ impl Client {
             (self.managed, self.other) = (advertisement.managed, advertisement.other);
             self.changed = true;
         }
-        let dns_until = until(now, advertisement.dns_lifetime);
-        for &server in &advertisement.dns {
-            self.changed |= update(&mut self.dns, server, dns_until, now, SERVER_LIMIT);
+        for &(server, lifetime) in &advertisement.dns {
+            let until = until(now, lifetime);
+            self.changed |= update(&mut self.dns, server, until, now, SERVER_LIMIT);
         }
         for information in &advertisement.prefixes {
             let prefix = information.prefix;
-            if prefix.address().is_unicast_link_local() || information.preferred > information.valid
-            {
+            if prefix.address().is_unicast_link_local() {
                 continue;
             }
             if information.on_link {
                 let until = until(now, information.valid);
                 self.changed |= update(&mut self.on_link, prefix, until, now, PREFIX_LIMIT);
             }
-            // Addresses come from this host's 64-bit identifier, so only from 64-bit prefixes.
-            if information.autonomous && prefix.length() == 64 {
+            // Addresses come from this host's 64-bit identifier, so only from 64-bit prefixes, and lifetimes that make sense; not again where another host had this one's.
+            if information.autonomous
+                && prefix.length() == 64
+                && information.preferred <= information.valid
+                && !self.duplicates.contains(&prefix)
+            {
                 self.autoconfigure(prefix, information.valid, information.preferred, now);
             }
         }
@@ -427,7 +447,9 @@ impl Client {
             if self.solicitations > SOLICITATIONS {
                 self.interval = (self.interval * 2).min(SOLICITATION_LIMIT);
             }
-            self.solicitation = Some(now + self.interval);
+            // Within a tenth either way, so that hosts that started together do not keep soliciting together (RFC 7559, section 2).
+            let jitter = self.random(self.interval / 5);
+            self.solicitation = Some(now + self.interval - self.interval / 10 + jitter);
         }
     }
 

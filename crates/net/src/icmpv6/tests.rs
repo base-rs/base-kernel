@@ -117,6 +117,7 @@ fn round_trips_neighbor_messages() {
         Some(Message::NeighborAdvertisement {
             target,
             solicited: true,
+            overriding: true,
             target_link: Some(OURS)
         })
     );
@@ -224,10 +225,22 @@ fn drops_invalid_neighbor_messages() {
     );
     advertisement[4] = 0x20;
     assert_eq!(
+        parse_from(HOST, ipv6::ALL_NODES, 255, advertisement.clone()),
+        Some(Message::NeighborAdvertisement {
+            target: HOST,
+            solicited: false,
+            overriding: true,
+            target_link: None
+        })
+    );
+    // A proxy's, not overriding.
+    advertisement[4] = 0;
+    assert_eq!(
         parse_from(HOST, ipv6::ALL_NODES, 255, advertisement),
         Some(Message::NeighborAdvertisement {
             target: HOST,
             solicited: false,
+            overriding: false,
             target_link: None
         })
     );
@@ -239,6 +252,7 @@ fn reads_router_advertisements() {
     let dns = [
         Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x53),
         Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x54),
+        Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x55),
     ];
     let mut message = vec![ROUTER_ADVERTISEMENT, 0, 0, 0, 64, 0xC0, 0x07, 0x08];
     message.extend_from_slice(&[0; 8]);
@@ -253,9 +267,13 @@ fn reads_router_advertisements() {
     message.extend_from_slice(&[200, 1, 0, 0, 0, 0, 0, 0]);
     message.extend_from_slice(&[25, 5, 0, 0]);
     message.extend_from_slice(&600_u32.to_be_bytes());
-    for server in dns {
+    for server in &dns[..2] {
         message.extend_from_slice(&server.octets());
     }
+    // A second DNS option, with a lifetime of its own.
+    message.extend_from_slice(&[25, 3, 0, 0]);
+    message.extend_from_slice(&300_u32.to_be_bytes());
+    message.extend_from_slice(&dns[2].octets());
     let advertisement = parse_from(ROUTER, ipv6::ALL_NODES, 255, message.clone());
     assert_eq!(
         advertisement,
@@ -273,8 +291,7 @@ fn reads_router_advertisements() {
                 valid: 86_400,
                 preferred: 14_400,
             }],
-            dns: dns.to_vec(),
-            dns_lifetime: 600,
+            dns: vec![(dns[0], 600), (dns[1], 600), (dns[2], 300)],
         }))
     );
     // Not from a link-local address: not from a router on this link.

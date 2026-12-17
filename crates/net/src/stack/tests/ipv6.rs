@@ -242,6 +242,7 @@ fn answers_solicitations_for_its_addresses() {
         Message::NeighborAdvertisement {
             target: LINK_LOCAL,
             solicited: true,
+            overriding: true,
             target_link: Some(OURS)
         }
     );
@@ -577,5 +578,82 @@ fn resolves_neighbors_and_asks_again() {
     bare.neighbors6.resolve(PEER_LINK_LOCAL, held, 0);
     let mut frames = Frames::default();
     bare.poll(crate::neighbors::RETRY_INTERVAL, &mut frames);
+    assert!(frames.sent.is_empty());
+}
+
+#[test]
+fn ignores_its_own_probes_looped_back() {
+    let mut frames = Frames::default();
+    let mut wakers = Vec::new();
+    let mut stack = Stack::new(Some(interface(None)));
+    stack.start_slaac(1, 0);
+    let (sent, now) = advance(&mut stack);
+    // A link that hands this host its own multicast probe back.
+    let probe = &sent[0];
+    assert!(matches!(
+        sent_icmp(probe).2,
+        Message::NeighborSolicitation { .. }
+    ));
+    stack.receive(probe, now, &mut frames, &mut wakers);
+    stack.learn(probe, now, &mut frames);
+    assert!(!stack.slaac.as_ref().unwrap().has_failed());
+    assert!(frames.sent.is_empty());
+    advance(&mut stack);
+    assert!(stack.take_ipv6_change().expect("taken").has(LINK_LOCAL));
+}
+
+/// An advertisement as `advertisement` makes, to this host's link-local address, but not overriding, as a proxy's.
+fn proxied(target: Ipv6Addr, link: MacAddress) -> Vec<u8> {
+    let mut message = vec![0; icmpv6::DISCOVERY_LIMIT];
+    icmpv6::neighbor_advertisement(&mut message, target, LINK_LOCAL, target, false, link);
+    message[4] = 0;
+    icmp_frame((link, target), (OURS, LINK_LOCAL), 255, message)
+}
+
+#[test]
+fn keeps_known_link_addresses_against_advertisements_that_do_not_override() {
+    let (mut stack, now) = configured();
+    let mut frames = Frames::default();
+    let mut wakers = Vec::new();
+    let asking = solicitation(PEER_LINK_LOCAL, LINK_LOCAL, Some(PEER));
+    stack.receive(&asking, now, &mut frames, &mut wakers);
+    // A proxy's advertisement of another link address: the known one is kept.
+    let other = MacAddress([2, 0, 0, 0, 0, 9]);
+    stack.receive(
+        &proxied(PEER_LINK_LOCAL, other),
+        now,
+        &mut frames,
+        &mut wakers,
+    );
+    assert_eq!(stack.ipv6_neighbors().lookup(PEER_LINK_LOCAL), Some(PEER));
+    // One overriding replaces it.
+    let overriding = advertisement(PEER_LINK_LOCAL, other, LINK_LOCAL);
+    stack.receive(&overriding, now, &mut frames, &mut wakers);
+    assert_eq!(stack.ipv6_neighbors().lookup(PEER_LINK_LOCAL), Some(other));
+    // A neighbor still being asked for takes its link address from either.
+    let held = Held {
+        packet: vec![],
+        segmentation: None,
+    };
+    stack.neighbors6.resolve(ROUTER_LINK_LOCAL, held, now);
+    stack.receive(
+        &proxied(ROUTER_LINK_LOCAL, ROUTER),
+        now,
+        &mut frames,
+        &mut wakers,
+    );
+    assert_eq!(
+        stack.ipv6_neighbors().lookup(ROUTER_LINK_LOCAL),
+        Some(ROUTER)
+    );
+}
+
+#[test]
+fn does_not_answer_pings_from_the_unspecified_address() {
+    let (mut stack, now) = configured();
+    let mut frames = Frames::default();
+    let mut wakers = Vec::new();
+    let request = echo_request6(Ipv6Addr::UNSPECIFIED, LINK_LOCAL, OURS);
+    stack.receive(&request, now, &mut frames, &mut wakers);
     assert!(frames.sent.is_empty());
 }
