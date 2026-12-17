@@ -30,6 +30,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests and require complete source-region coverage
         run: cargo bake --locked test:coverage --all-targets true
+      # Without the default `ipv4` feature, which the coverage gate cannot leave out: Clippy and the tests.
+      - name: Check and test without IPv4
+        run: |
+          cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
+          cargo test --workspace --locked --no-default-features
 
   # The kernel on its target: Clippy, then every example booted in QEMU with KVM, including answering pings on a tap device.
   kernel:
@@ -63,6 +68,7 @@ jobs:
           # Room for udp_send's burst in the host's receiving socket.
           sudo sysctl -w net.core.rmem_max=4194304
       - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked -- -D warnings
+      - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features -- -D warnings
       - name: Boot the examples and check their results
         run: ./test.sh --release
 

@@ -3,7 +3,7 @@
 
 //! A host's stacks as shards: steering received frames, partitioning ephemeral ports, and learning neighbors from ARP that another shard handled.
 
-use super::tcp::{PEER_PORT, listener, neighborly_stack, sent_tcp, syn, tcp_frame};
+use super::tcp::{listener, neighborly_stack, sent_tcp, tcp_frame};
 use super::*;
 use crate::tcp::{Flags, Header, Sequence};
 

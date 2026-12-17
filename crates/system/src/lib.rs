@@ -85,6 +85,7 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
     array
 }
 
+#[cfg(feature = "ipv4")]
 /// How long boot waits for DHCP's first lease before starting the program, which may then find itself without an address until one is granted.
 const DHCP_WAIT: u64 = 10_000_000_000;
 
@@ -144,6 +145,7 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     };
     kprintln!("base-kernel: network {mac}: IPv4 {ipv4}, IPv6 {ipv6}, {queues} queue pairs");
     network::init(Some((pairs, mac, configuration)));
+    #[cfg(feature = "ipv4")]
     if configuration.ipv4 == Ipv4::Dhcp {
         // No owner polls the shards before the program starts: poll them all, since the device chooses which queue receives the server's broadcasts.
         let deadline = time::monotonic_nanoseconds() + DHCP_WAIT;

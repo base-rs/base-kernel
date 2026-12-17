@@ -5,7 +5,7 @@
 //!
 //! `address_resolve` does what every resolver shares: it checks cancellation, rejects empty and NUL-containing names and services, maps the service to a port (numeric, or from a few well-known names), refuses names that are not IP literals when the hints ask for a numeric host, and makes an entry of each address the resolver returns for each transport the hints allow, in the resolver's order. The resolver, between, turns a name into IP addresses. It is a type parameter, so that an image links only the resolvers it uses, and chosen when the scheduler's type is: `Literals` by default, which knows IP literals, the absent name and `localhost`; a tuple tries its members in turn, so that `(Literals, Hosts, Dns)` would consult a hosts table and then DNS for what `Literals` declines.
 //!
-//! Where it differs from `getaddrinfo`: literals are what Rust's parsers accept, with a numeric IPv6 scope (`fe80::1%2`), but not `127.1`, octal or interface names; names under `localhost` are loopback, as RFC 6761 asks; without a family in the hints, the absent name and `localhost` are IPv4's alone, since IPv4 is what every image configures (the resolver does not yet consult the interface's IPv6 configuration, which comes with the DNS client), and IPv6 literals are returned unless `address_configured` asks for configured families only, which does not yet drop IPv4 before the interface has an address; raw and other socket types are refused as `InvalidHints`; only `domain`, `http` and `https` are known by name; and a name whose addresses are all of a family not asked for is `NameNotFound`.
+//! Where it differs from `getaddrinfo`: literals are what Rust's parsers accept, with a numeric IPv6 scope (`fe80::1%2`), but not `127.1`, octal or interface names; names under `localhost` are loopback, as RFC 6761 asks; without a family in the hints, the absent name and `localhost` are IPv4's alone, since IPv4 is what every image with it configures, or IPv6's in an image without it (the resolver does not yet consult the interface's IPv6 configuration, which comes with the DNS client), and IPv6 literals are returned unless `address_configured` asks for configured families only, which does not yet drop IPv4 before the interface has an address; raw and other socket types are refused as `InvalidHints`; only `domain`, `http` and `https` are known by name; and a name whose addresses are all of a family not asked for is `NameNotFound`.
 
 // Only the kernel's selector, and the tests, run the pipeline.
 #![cfg_attr(
@@ -21,6 +21,17 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether the image can reach `address`: any address; or, built without IPv4, IPv6's alone, so that IPv4's are left out, as `getaddrinfo` leaves out a family the host has no address of.
+#[cfg(feature = "ipv4")]
+fn reachable(_: SocketAddr) -> bool {
+    true
+}
+
+#[cfg(not(feature = "ipv4"))]
+fn reachable(address: SocketAddr) -> bool {
+    address.is_ipv6()
+}
 
 /// What the selector offers the resolver it calls: so far, whether the selector has closed, which a resolver that waits should heed. Resolvers that reach the network, such as a DNS client, are to find its operations here.
 pub struct ResolverContext<'a> {
@@ -83,7 +94,8 @@ impl NameResolver for Literals {
         hints: AddressHints,
         _: &Cancellation,
     ) -> Result<Option<Vec<SocketAddr>>, AddressResolveError> {
-        let ipv6 = hints.domain == Some(SocketDomain::Ipv6);
+        // IPv6's own addresses when asked for, or when the image leaves IPv4 out.
+        let ipv6 = hints.domain == Some(SocketDomain::Ipv6) || cfg!(not(feature = "ipv4"));
         let local = |unspecified: bool| {
             let address = match (ipv6, unspecified) {
                 (false, false) => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -236,6 +248,7 @@ pub(crate) async fn address_resolve(
                 .domain
                 .is_none_or(|domain| SocketDomain::from(*address) == domain)
                 && !(hints.address_configured && address.is_ipv6())
+                && reachable(*address)
         })
         .flat_map(|address| {
             transports

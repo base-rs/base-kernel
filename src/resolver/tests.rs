@@ -42,8 +42,10 @@ impl NameResolver for Table {
 }
 
 /// Declines everything.
+#[cfg(feature = "ipv4")]
 struct Nothing;
 
+#[cfg(feature = "ipv4")]
 impl NameResolver for Nothing {
     async fn resolve(
         &self,
@@ -107,6 +109,8 @@ fn hints() -> AddressHints {
     AddressHints::default()
 }
 
+// Of IPv4's addresses, which an image without IPv4 leaves out (see `leaves_out_ipv4_without_it`).
+#[cfg(feature = "ipv4")]
 #[test]
 fn makes_an_entry_for_each_transport_of_each_address() {
     use {SocketProtocol::*, SocketType::*};
@@ -146,15 +150,25 @@ fn makes_an_entry_for_each_transport_of_each_address() {
     }
 }
 
+/// Where the absent name and `localhost` lead without a family in the hints, and the absent name when passive: IPv4's loopback and wildcard, or IPv6's in an image without IPv4.
+#[cfg(feature = "ipv4")]
+const HERE: &str = "127.0.0.1:80";
+#[cfg(feature = "ipv4")]
+const EVERYWHERE: &str = "0.0.0.0:80";
+#[cfg(not(feature = "ipv4"))]
+const HERE: &str = "[::1]:80";
+#[cfg(not(feature = "ipv4"))]
+const EVERYWHERE: &str = "[::]:80";
+
 #[test]
 fn resolves_the_absent_name_and_localhost_to_this_host() {
     let first = |name, hints| entries(resolve(&Literals, name, PORT, hints))[0].0.clone();
-    assert_eq!(first(None, hints()), "127.0.0.1:80");
+    assert_eq!(first(None, hints()), HERE);
     let passive = AddressHints {
         passive: true,
         ..hints()
     };
-    assert_eq!(first(None, passive), "0.0.0.0:80");
+    assert_eq!(first(None, passive), EVERYWHERE);
     let ipv6 = AddressHints {
         domain: Some(SocketDomain::Ipv6),
         ..hints()
@@ -171,7 +185,7 @@ fn resolves_the_absent_name_and_localhost_to_this_host() {
         "[::]:80"
     );
     for name in ["localhost", "LocalHost.", "api.localhost", "a.b.localhost."] {
-        assert_eq!(first(Some(name), hints()), "127.0.0.1:80", "{name}");
+        assert_eq!(first(Some(name), hints()), HERE, "{name}");
     }
     assert_eq!(first(Some("localhost"), ipv6), "[::1]:80");
     for name in ["notlocalhost", "localhost.example", "local"] {
@@ -183,6 +197,8 @@ fn resolves_the_absent_name_and_localhost_to_this_host() {
     }
 }
 
+// Of IPv4's addresses, which an image without IPv4 leaves out (see `leaves_out_ipv4_without_it`).
+#[cfg(feature = "ipv4")]
 #[test]
 fn filters_addresses_by_family() {
     let table = Table::default();
@@ -219,6 +235,8 @@ fn filters_addresses_by_family() {
     );
 }
 
+// Of IPv4's addresses, which an image without IPv4 leaves out (see `leaves_out_ipv4_without_it`).
+#[cfg(feature = "ipv4")]
 #[test]
 fn validates_before_resolving() {
     // The table sees each lookup first, and declines literals, which `Literals` takes.
@@ -267,6 +285,8 @@ fn validates_before_resolving() {
     );
 }
 
+// Of IPv4's addresses, which an image without IPv4 leaves out (see `leaves_out_ipv4_without_it`).
+#[cfg(feature = "ipv4")]
 #[test]
 fn maps_services_to_ports() {
     let port = |service| {
@@ -336,6 +356,8 @@ fn tells_resolvers_whether_the_selector_has_closed() {
     assert_eq!(direct.unwrap(), Some(vec!["10.1.2.3:0".parse().unwrap()]));
 }
 
+// Of IPv4's addresses, which an image without IPv4 leaves out (see `leaves_out_ipv4_without_it`).
+#[cfg(feature = "ipv4")]
 #[test]
 fn tries_a_tuples_resolvers_in_turn() {
     let chain = (Literals, Table::default());
@@ -394,5 +416,22 @@ fn tries_a_tuples_resolvers_in_turn() {
     assert_eq!(
         entries(resolve(&chain, Some("example.test"), PORT, hints())).len(),
         4
+    );
+}
+
+/// Built without IPv4, its literals are not found.
+#[cfg(not(feature = "ipv4"))]
+#[test]
+fn leaves_out_ipv4_without_it() {
+    for name in ["127.0.0.1", "10.0.0.1"] {
+        assert_eq!(
+            failure_kind(resolve(&Literals, Some(name), PORT, hints())),
+            Ok(AddressResolveErrorKind::NameNotFound),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        entries(resolve(&Literals, Some("::1"), PORT, hints()))[0].0,
+        "[::1]:80"
     );
 }

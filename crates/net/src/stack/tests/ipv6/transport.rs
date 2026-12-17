@@ -3,7 +3,8 @@
 
 //! UDP and TCP over IPv6: routing to neighbors and through routers, loopback, dual-stack sockets, segmentation offload, and steering between shards.
 
-use super::super::tcp::{PEER_PORT, syn, tcp_frame};
+#[cfg(feature = "ipv4")]
+use super::super::tcp::tcp_frame;
 use super::*;
 use crate::tcp::{Flags, Header};
 
@@ -343,36 +344,40 @@ fn sends_udp_to_itself_over_ipv6_and_keeps_families_apart() {
         stack.local_address(sender).unwrap().unwrap().ip(),
         IpAddr::from(Ipv6Addr::UNSPECIFIED)
     );
-    stack
-        .send_udp(
-            sender,
-            loopback(7),
-            &[b"four"],
-            false,
-            0,
-            &mut frames,
-            &mut wakers,
-        )
-        .unwrap();
-    assert_eq!(
-        stack.take_received(receiver).unwrap().unwrap().source.ip(),
-        IpAddr::from(Ipv4Addr::LOCALHOST)
-    );
-    // A socket bound to IPv4 reaches no IPv6 address; one bound to loopback, nothing beyond the host; and without an interface, nothing beyond it is reachable.
-    let ipv4 = stack.open_udp();
-    stack.bind_udp(ipv4, loopback(0)).unwrap();
-    assert_eq!(
-        stack.send_udp(
-            ipv4,
-            at(Ipv6Addr::LOCALHOST, 7),
-            &[b"x"],
-            false,
-            0,
-            &mut frames,
-            &mut wakers
-        ),
-        Err(Error::Unreachable)
-    );
+    // With IPv4: its loopback reached from IPv6's wildcard; and a socket bound to IPv4 reaches no IPv6 address.
+    #[cfg(feature = "ipv4")]
+    {
+        stack
+            .send_udp(
+                sender,
+                loopback(7),
+                &[b"four"],
+                false,
+                0,
+                &mut frames,
+                &mut wakers,
+            )
+            .unwrap();
+        assert_eq!(
+            stack.take_received(receiver).unwrap().unwrap().source.ip(),
+            IpAddr::from(Ipv4Addr::LOCALHOST)
+        );
+        let ipv4 = stack.open_udp();
+        stack.bind_udp(ipv4, loopback(0)).unwrap();
+        assert_eq!(
+            stack.send_udp(
+                ipv4,
+                at(Ipv6Addr::LOCALHOST, 7),
+                &[b"x"],
+                false,
+                0,
+                &mut frames,
+                &mut wakers
+            ),
+            Err(Error::Unreachable)
+        );
+    }
+    // One bound to loopback reaches nothing beyond the host; and without an interface, nothing beyond it is reachable.
     let local = stack.open_udp();
     stack.bind_udp(local, at(Ipv6Addr::LOCALHOST, 0)).unwrap();
     assert_eq!(
@@ -443,11 +448,14 @@ fn connects_and_accepts_tcp_over_ipv6() {
     assert_eq!(answer.options.maximum_segment_size, Some(1440));
     assert!(stack.has_tcp_connection(at(GLOBAL, 80), at(PEER_GLOBAL, PEER_PORT)));
     // And one over IPv4.
-    stack.receive(&tcp_frame(&syn(80), &[]), now, &mut frames, &mut wakers);
-    assert!(stack.has_tcp_connection(
-        socket_address(OUR_ADDRESS, 80),
-        socket_address(PEER_ADDRESS, PEER_PORT)
-    ));
+    #[cfg(feature = "ipv4")]
+    {
+        stack.receive(&tcp_frame(&syn(80), &[]), now, &mut frames, &mut wakers);
+        assert!(stack.has_tcp_connection(
+            socket_address(OUR_ADDRESS, 80),
+            socket_address(PEER_ADDRESS, PEER_PORT)
+        ));
+    }
     // Connecting beyond the prefix: through the router, from this host's address in it.
     frames.sent.clear();
     let client = stack.tcp_open();
@@ -490,12 +498,21 @@ fn refuses_tcp_connections_ipv6_cannot_route() {
     // From a socket bound to an IPv4 address, or to loopback.
     let (mut routed, now) = routed();
     let bound = routed.tcp_open();
-    routed
-        .tcp_bind(bound, socket_address(OUR_ADDRESS, 0))
-        .unwrap();
+    #[cfg(feature = "ipv4")]
+    {
+        routed
+            .tcp_bind(bound, socket_address(OUR_ADDRESS, 0))
+            .unwrap();
+        assert_eq!(
+            routed.tcp_connect(bound, at(REMOTE, 443), now, &mut frames),
+            Err(Error::Unreachable)
+        );
+    }
+    // Without IPv4, none of its addresses is this host's.
+    #[cfg(not(feature = "ipv4"))]
     assert_eq!(
-        routed.tcp_connect(bound, at(REMOTE, 443), now, &mut frames),
-        Err(Error::Unreachable)
+        routed.tcp_bind(bound, socket_address(OUR_ADDRESS, 0)),
+        Err(Error::AddressNotAvailable)
     );
     let local = routed.tcp_open();
     routed.tcp_bind(local, at(Ipv6Addr::LOCALHOST, 0)).unwrap();

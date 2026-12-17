@@ -5,7 +5,9 @@
 
 use super::{FrameSink, Held, Segmentation};
 use crate::ethernet::{self, MacAddress};
-use crate::ipv4::{self, Address};
+use crate::ipv4;
+#[cfg(feature = "ipv4")]
+use crate::ipv4::Address;
 use crate::neighbors::{Neighbors, Resolution};
 use crate::{Interface, ipv6, slaac};
 use alloc::vec;
@@ -46,6 +48,7 @@ pub(super) struct Segment {
 pub(super) struct Link<'a, S: FrameSink> {
     pub interface: Interface,
     pub ipv6: &'a slaac::Configuration,
+    #[cfg(feature = "ipv4")]
     pub neighbors: &'a mut Neighbors<Held>,
     pub neighbors6: &'a mut Neighbors<Held, Ipv6Addr>,
     pub dropped: &'a mut u64,
@@ -55,6 +58,7 @@ pub(super) struct Link<'a, S: FrameSink> {
 
 /// The next hop towards a destination, of either family, and its link address if known without asking: a broadcast's or multicast group's.
 enum Hop {
+    #[cfg(feature = "ipv4")]
     V4(Address, Option<MacAddress>),
     V6(Ipv6Addr, Option<MacAddress>),
 }
@@ -63,6 +67,10 @@ impl<S: FrameSink> Link<'_, S> {
     /// The next hop to `destination`: on the interface's network, or through a router; with `dont_route`, only on the link.
     fn hop(&self, destination: IpAddr, dont_route: bool) -> Option<Hop> {
         match destination {
+            // Without IPv4, the stack routes none of its addresses.
+            #[cfg(not(feature = "ipv4"))]
+            IpAddr::V4(_) => None,
+            #[cfg(feature = "ipv4")]
             IpAddr::V4(destination) => {
                 let destination = Address(destination.octets());
                 let interface = &self.interface;
@@ -111,8 +119,8 @@ impl<S: FrameSink> Link<'_, S> {
                 (IpAddr::V4(source), IpAddr::V4(destination)) => ipv4::Header::write(
                     packet,
                     segment.protocol,
-                    Address(source.octets()),
-                    Address(destination.octets()),
+                    ipv4::Address(source.octets()),
+                    ipv4::Address(destination.octets()),
                     segment.length,
                 ),
                 (IpAddr::V6(source), IpAddr::V6(destination)) => ipv6::Header {
@@ -135,10 +143,12 @@ impl<S: FrameSink> Link<'_, S> {
             ipv6: destination.is_ipv6(),
         });
         let (kind, known) = match hop {
+            #[cfg(feature = "ipv4")]
             Hop::V4(_, mac) => (ethernet::TYPE_IPV4, mac),
             Hop::V6(_, mac) => (ethernet::TYPE_IPV6, mac),
         };
         let mac = known.or_else(|| match hop {
+            #[cfg(feature = "ipv4")]
             Hop::V4(next, _) => self.neighbors.lookup(next),
             Hop::V6(next, _) => self.neighbors6.lookup(next),
         });
@@ -170,6 +180,7 @@ impl<S: FrameSink> Link<'_, S> {
             segmentation,
         };
         let resolution = match hop {
+            #[cfg(feature = "ipv4")]
             Hop::V4(next, _) => self.neighbors.resolve(next, held, self.now),
             Hop::V6(next, _) => self.neighbors6.resolve(next, held, self.now),
         };
@@ -179,6 +190,7 @@ impl<S: FrameSink> Link<'_, S> {
         *self.dropped += dropped as u64;
         if request {
             match hop {
+                #[cfg(feature = "ipv4")]
                 Hop::V4(next, _) => super::Stack::request(&self.interface, next, self.sink),
                 Hop::V6(next, _) => {
                     let source = match source {

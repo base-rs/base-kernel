@@ -1,21 +1,34 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+// Most of these tests are of IPv4; without it, only the helpers that IPv6's tests share remain.
+#![cfg_attr(
+    not(feature = "ipv4"),
+    allow(dead_code, unused_imports, reason = "IPv4's tests are left out")
+)]
+
 use super::*;
-use crate::ipv4::Cidr;
+use crate::ipv4::{self, Address, Cidr};
 use crate::neighbors::Resolution;
 use crate::neighbors::{ATTEMPTS, LIFETIME, RETRY_INTERVAL};
 use crate::udp_sockets::EPHEMERAL_PORTS;
+#[cfg(feature = "ipv4")]
+use crate::{arp, icmp};
 use alloc::sync::Arc;
 use alloc::task::Wake;
 use alloc::vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "ipv4")]
 mod checksums;
+#[cfg(feature = "ipv4")]
 mod dhcp;
 mod ipv6;
+#[cfg(feature = "ipv4")]
 mod segmentation;
+#[cfg(feature = "ipv4")]
 mod shards;
+#[cfg(feature = "ipv4")]
 mod tcp;
 
 const OURS: MacAddress = MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
@@ -72,6 +85,25 @@ fn interface(gateway: Option<Address>) -> Interface {
 
 fn routed_stack() -> Stack {
     Stack::new(Some(interface(Some(GATEWAY))))
+}
+
+fn ip(address: Address) -> Ipv4Addr {
+    Ipv4Addr::from(address.0)
+}
+
+/// The peer's port in the segments of the tests here.
+const PEER_PORT: u16 = 50_000;
+
+/// A SYN from the peer to `port`.
+fn syn(port: u16) -> crate::tcp::Header {
+    crate::tcp::Header {
+        source_port: PEER_PORT,
+        destination_port: port,
+        sequence: crate::tcp::Sequence(1_000),
+        flags: crate::tcp::Flags::SYN,
+        window: 65_535,
+        ..crate::tcp::Header::default()
+    }
 }
 
 /// `address`, as the TCP and UDP headers take it.
@@ -141,6 +173,7 @@ fn bound(stack: &mut Stack, address: SocketAddr) -> (SocketId, SocketAddr) {
     (id, local)
 }
 
+#[cfg(feature = "ipv4")]
 fn arp_frame(
     operation_request: bool,
     sender: (MacAddress, Address),
@@ -191,6 +224,7 @@ fn udp_frame(destination: SocketAddr, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
+#[cfg(feature = "ipv4")]
 fn echo_request(destination: Address) -> Vec<u8> {
     let mut frame = vec![0; 34 + 12];
     ethernet::Header {
@@ -224,12 +258,14 @@ fn sent_ipv4(frame: &[u8]) -> (MacAddress, ipv4::Header) {
     )
 }
 
+#[cfg(feature = "ipv4")]
 fn sent_arp(frame: &[u8]) -> arp::Packet {
     let header = ethernet::Header::parse(frame).unwrap();
     assert_eq!((header.source, header.kind), (OURS, ethernet::TYPE_ARP));
     arp::Packet::parse(&frame[ethernet::HEADER_LENGTH..]).unwrap()
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn answers_arp_for_its_address_and_learns_the_requester() {
     let mut stack = routed_stack();
@@ -266,6 +302,7 @@ fn answers_arp_for_its_address_and_learns_the_requester() {
     assert_eq!(stack.interface(), Some(&interface(Some(GATEWAY))));
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn ignores_what_is_not_for_it() {
     let mut stack = routed_stack();
@@ -335,6 +372,7 @@ fn ignores_what_is_not_for_it() {
     assert!(frames.sent.is_empty());
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn answers_ping() {
     let mut stack = routed_stack();
@@ -356,6 +394,7 @@ fn answers_ping() {
     assert_eq!(frames.sent.len(), 1);
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn delivers_over_loopback() {
     let mut stack = Stack::new(None);
@@ -389,6 +428,7 @@ fn delivers_over_loopback() {
     assert_eq!(stack.local_address(sender), Ok(Some(sender_address)));
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn chooses_source_addresses_for_wildcard_bindings() {
     let mut stack = routed_stack();
@@ -420,6 +460,7 @@ fn chooses_source_addresses_for_wildcard_bindings() {
     assert!(frames.sent.is_empty());
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn binds_unbound_senders_and_counts_undelivered_datagrams() {
     let mut stack = Stack::new(None);
@@ -441,6 +482,7 @@ fn binds_unbound_senders_and_counts_undelivered_datagrams() {
     assert_eq!(stack.dropped, 1, "nothing listens on port 7");
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn rejects_unreachable_and_oversized_datagrams() {
     let mut frames = Frames::default();
@@ -566,6 +608,7 @@ fn rejects_unreachable_and_oversized_datagrams() {
     assert!(frames.sent.is_empty());
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn resolves_neighbors_before_sending() {
     let mut stack = routed_stack();
@@ -635,6 +678,7 @@ fn resolves_neighbors_before_sending() {
     );
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn routes_through_the_gateway_and_broadcasts_directly() {
     let mut stack = routed_stack();
@@ -681,6 +725,7 @@ fn routes_through_the_gateway_and_broadcasts_directly() {
     }
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn refreshes_known_neighbors_and_ignores_unknown_ones() {
     let mut stack = routed_stack();
@@ -719,6 +764,7 @@ fn refreshes_known_neighbors_and_ignores_unknown_ones() {
     assert!(frames.sent.is_empty());
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn asks_again_on_its_timer() {
     let mut stack = routed_stack();
@@ -749,6 +795,7 @@ fn asks_again_on_its_timer() {
     );
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn receives_datagrams_from_the_device() {
     let mut stack = routed_stack();
@@ -787,6 +834,7 @@ fn receives_datagrams_from_the_device() {
     assert!(frames.sent.is_empty());
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn reports_a_full_transmit_queue_without_dropping() {
     let mut stack = routed_stack();
@@ -811,6 +859,7 @@ fn reports_a_full_transmit_queue_without_dropping() {
     assert_eq!(stack.dropped, 0);
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn closing_wakes_readers() {
     let mut stack = Stack::new(None);
@@ -821,6 +870,7 @@ fn closing_wakes_readers() {
     assert_eq!(stack.poll_receive(id, &waker), Err(Error::InvalidSocket));
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn reports_exhausted_ports_when_binding_a_sender() {
     let mut stack = Stack::new(None);
@@ -840,6 +890,7 @@ fn reports_exhausted_ports_when_binding_a_sender() {
     assert_eq!(result, Err(Error::PortsExhausted));
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn learns_only_from_requests_for_it_or_about_known_neighbors() {
     let mut stack = routed_stack();
@@ -908,6 +959,7 @@ fn learns_only_from_requests_for_it_or_about_known_neighbors() {
     assert_eq!(host.neighbors.lookup(GATEWAY), Some(ROUTER));
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn forgets_neighbors_not_heard_from() {
     let mut stack = routed_stack();
@@ -928,6 +980,7 @@ fn forgets_neighbors_not_heard_from() {
     assert!(!stack.neighbors().contains(PEER_ADDRESS));
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn drops_packets_from_impossible_sources() {
     let mut stack = routed_stack();
@@ -962,6 +1015,7 @@ fn drops_packets_from_impossible_sources() {
     assert!(frames.sent.is_empty());
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn has_no_broadcast_address_on_point_to_point_networks() {
     let mut frames = Frames::default();
@@ -1000,6 +1054,7 @@ fn has_no_broadcast_address_on_point_to_point_networks() {
     );
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn treats_the_unspecified_destination_as_this_host_and_rejects_port_zero() {
     let mut stack = Stack::new(None);
@@ -1037,6 +1092,7 @@ fn treats_the_unspecified_destination_as_this_host_and_rejects_port_zero() {
     );
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn counts_every_dropped_packet() {
     let mut stack = routed_stack();
@@ -1087,6 +1143,7 @@ fn counts_every_dropped_packet() {
     assert_eq!(stack.dropped, 2 + crate::neighbors::PENDING_LIMIT as u64);
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn manages_waiting_readers() {
     let mut stack = Stack::new(None);
@@ -1102,6 +1159,7 @@ fn manages_waiting_readers() {
     assert_eq!(stack.take_all_waiters().len(), 1);
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn learns_only_unicast_link_addresses_not_its_own() {
     let mut stack = routed_stack();
@@ -1136,6 +1194,7 @@ fn learns_only_unicast_link_addresses_not_its_own() {
     assert_eq!(stack.neighbors().lookup(PEER_ADDRESS), Some(PEER));
 }
 
+#[cfg(feature = "ipv4")]
 #[test]
 fn ignores_a_family_turned_off() {
     // IPv4 off: the interface has no IPv4 address, as before DHCP's lease, but answers nothing, takes no broadcasts, and sends none.

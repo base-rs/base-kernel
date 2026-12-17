@@ -17,6 +17,7 @@ use crate::thread::{Thread, scheduler};
 use crate::{arch, cpu, kprintln, thread, time};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(feature = "ipv4")]
 use base_kernel_net::dhcp::Lease;
 use base_kernel_net::ethernet::MacAddress;
 use base_kernel_net::ipv4::Cidr;
@@ -40,7 +41,9 @@ pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
 pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
 
 /// The lease DHCP holds for the interface, if it configures it, as the other shards have it: with the number of the change that brought it, which shard 0 numbers in order as it makes them, so that a change handed on late cannot undo a later one.
+#[cfg(feature = "ipv4")]
 static LEASE: Mutex<(u64, Option<Lease>)> = Mutex::new((0, None));
+#[cfg(feature = "ipv4")]
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// The interface's IPv6 configuration, as autoconfiguration in shard 0 last made it and the other shards have it, numbered as `LEASE` is.
@@ -53,6 +56,7 @@ pub fn ipv6() -> Configuration {
 }
 
 /// The lease the interface's address comes from, if DHCP configures it and holds one: with its router and DNS servers. Not to be called while holding a shard's lock, since applying a change holds this lease's lock while it takes the shards'.
+#[cfg(feature = "ipv4")]
 pub fn lease() -> Option<Lease> {
     LEASE.lock().1.clone()
 }
@@ -171,6 +175,7 @@ pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
             }
             let now = time::monotonic_nanoseconds();
             let stack = &mut shards[UDP].get_mut().stack;
+            #[cfg(feature = "ipv4")]
             if parameters.ipv4 == Ipv4::Dhcp {
                 stack.start_dhcp(arch::rdrand().unwrap_or(0), now);
             }
@@ -237,23 +242,19 @@ pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
         let result = operation(&mut shard);
         wakers.append(&mut shard.woken);
         shard.stack.take_effects(&mut wakers, &mut released);
-        let change = shard.stack.take_lease_change();
         // Numbered while the shard that made them is locked, so in order.
-        let change = change.map(|lease| (CHANGES.fetch_add(1, Ordering::Relaxed) + 1, lease));
         let ipv6 = shard.stack.take_ipv6_change().map(|configuration| {
             (
                 IPV6_CHANGES.fetch_add(1, Ordering::Relaxed) + 1,
                 configuration,
             )
         });
-        (result, (change, ipv6))
+        (result, (take_lease_change(&mut shard.stack), ipv6))
     };
     wake(&mut wakers);
     drop(released);
-    let (change, ipv6) = change;
-    if let Some((number, lease)) = change {
-        configure(index, number, lease);
-    }
+    let (lease, ipv6) = change;
+    hand_on_lease(index, lease);
     if let Some((number, configuration)) = ipv6 {
         configure_ipv6(index, number, configuration);
     }
@@ -321,6 +322,33 @@ fn configure_ipv6(from: usize, number: u64, configuration: Configuration) {
 }
 
 /// Give every shard but `from`, whose DHCP client obtained or lost it, `lease`'s configuration, unless a later change came first. Holds `LEASE` while it locks the shards one at a time, which no holder of a shard's lock takes.
+/// A change of lease that a shard's DHCP client made, numbered; nothing, without IPv4.
+#[cfg(feature = "ipv4")]
+type LeaseChange = Option<(u64, Option<Lease>)>;
+#[cfg(not(feature = "ipv4"))]
+type LeaseChange = ();
+
+/// Take the change of lease `stack` made, if any, numbering it.
+fn take_lease_change(stack: &mut Stack) -> LeaseChange {
+    #[cfg(feature = "ipv4")]
+    return stack
+        .take_lease_change()
+        .map(|lease| (CHANGES.fetch_add(1, Ordering::Relaxed) + 1, lease));
+    #[cfg(not(feature = "ipv4"))]
+    let _ = stack;
+}
+
+/// Hand `change`, which shard `from` made, to the other shards (see `configure`).
+fn hand_on_lease(from: usize, change: LeaseChange) {
+    #[cfg(feature = "ipv4")]
+    if let Some((number, lease)) = change {
+        configure(from, number, lease);
+    }
+    #[cfg(not(feature = "ipv4"))]
+    let ((), _) = (change, from);
+}
+
+#[cfg(feature = "ipv4")]
 fn configure(from: usize, number: u64, lease: Option<Lease>) {
     let mut current = LEASE.lock();
     if number <= current.0 {
