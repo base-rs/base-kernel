@@ -1162,7 +1162,7 @@ fn progresses_through_reads_alone() {
                     .tcp_set_settings(
                         client,
                         crate::tcp::Settings {
-                            nodelay: nodelay,
+                            nodelay,
                             ..Default::default()
                         },
                         0,
