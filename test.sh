@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -189,6 +189,23 @@ send_check() {
 	rm -f "$log" "$received"
 }
 
+# lossy_check: echo TCP through a path to Linux that delays and loses frames, on a tap device in a user and network namespace (bench/lossy.sh), where the host allows what that needs: every byte must come back.
+lossy_check() {
+	local probe='ip tuntap add dev probe mode tap multi_queue && tc qdisc add dev probe root netem loss 1% && tc qdisc add dev probe ingress && tc filter add dev probe ingress matchall action gact pass random netrand drop 100 && [ -w /dev/kvm ] && [ -w /dev/vhost-net ]'
+	if ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
+		echo "skip lossy network: no user namespaces, multiqueue tap devices, netem, ingress filters, KVM or vhost-net"
+		return
+	fi
+	local output
+	if output=$(timeout 300 unshare -rn ./bench/lossy.sh ${PROFILE:-} 2>&1); then
+		echo "ok   lossy network: $(grep -o '[0-9]* bytes echoed.*' <<<"$output")"
+	else
+		echo "FAIL lossy network (unshare -rn bench/lossy.sh ${PROFILE:-})"
+		tail -20 <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+}
+
 PROFILE="${1:-}"
 TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
 ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
@@ -225,6 +242,7 @@ done
 
 dhcp_check
 stop_check
+lossy_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"
