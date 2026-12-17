@@ -23,8 +23,8 @@ fn sent_dhcp(frame: &[u8]) -> (MacAddress, Address, Address, Vec<u8>) {
     assert_eq!(header.protocol, ipv4::PROTOCOL_UDP);
     let packet = &frame[ethernet::HEADER_LENGTH..];
     let (udp, data) = udp::Header::parse(
-        header.source,
-        header.destination,
+        v4(header.source),
+        v4(header.destination),
         &packet[header.header_length..],
     )
     .unwrap();

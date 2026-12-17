@@ -3,7 +3,7 @@
 
 //! IPv6 on the interface: neighbor discovery (RFC 4861), autoconfiguration (`slaac`), and answering pings.
 //!
-//! The interface hears the all-nodes group, and the solicited-node groups of its addresses, tentative ones included. Neighbors are learned from solicitations for this host's addresses, from advertisements for neighbors already being asked for, and from routers' advertisements; as for ARP, only at a unicast link address not this host's. Packets from an impossible source, a multicast or loopback address or this host's own, are dropped.
+//! The interface hears the all-nodes group, and the solicited-node groups of its addresses, tentative ones included. Neighbors are learned from solicitations for this host's addresses, from advertisements for neighbors already being asked for, and from routers' advertisements; as for ARP, only at a unicast link address not this host's. Packets from an impossible source, a multicast, loopback or IPv4-mapped address or this host's own, are dropped.
 
 use super::{FrameSink, Stack, release};
 use crate::ethernet::{self, MacAddress};
@@ -58,7 +58,12 @@ fn send_icmp(
 }
 
 /// Send a neighbor solicitation for `target` to its solicited-node group: from `source`, naming this host's link address, or a duplicate address probe from the unspecified address.
-fn solicit(interface: &Interface, source: Ipv6Addr, target: Ipv6Addr, sink: &mut impl FrameSink) {
+pub(super) fn solicit(
+    interface: &Interface,
+    source: Ipv6Addr,
+    target: Ipv6Addr,
+    sink: &mut impl FrameSink,
+) {
     let group = ipv6::solicited_node(target);
     let link = (!source.is_unspecified()).then_some(interface.mac);
     send_icmp(
@@ -142,7 +147,7 @@ impl Stack {
         self.dropped += release(held, interface, mac, ethernet::TYPE_IPV6, sink);
     }
 
-    /// Handle an IPv6 packet from link address `source_mac`, answering solicitations and pings if `answer`.
+    /// Handle an IPv6 packet from link address `source_mac`, answering solicitations and pings, and taking TCP and UDP, if `answer`; trusting a TCP or UDP checksum if `verified`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn receive_ipv6(
         &mut self,
@@ -150,9 +155,10 @@ impl Stack {
         source_mac: MacAddress,
         packet: &[u8],
         answer: bool,
+        verified: bool,
         now: u64,
         sink: &mut impl FrameSink,
-        _wakers: &mut Vec<Waker>,
+        wakers: &mut Vec<Waker>,
     ) {
         let Some(header) = Header::parse(packet) else {
             return;
@@ -161,14 +167,29 @@ impl Stack {
         if !unicast && !(header.destination.is_multicast() && self.hears(header.destination)) {
             return;
         }
+        // IPv4-mapped addresses name IPv4 peers to sockets, and never appear on the wire (RFC 4942, section 2.2): one as a source would let a peer pose as an IPv4 host, to which replies would go over IPv4.
         if header.source.is_multicast()
             || header.source.is_loopback()
+            || header.source.to_ipv4_mapped().is_some()
             || self.ipv6.has(header.source)
         {
             self.dropped += 1;
             return;
         }
         if header.next != ipv6::NEXT_ICMP {
+            // TCP and UDP to this host's addresses, from one that could answer.
+            if answer && unicast && !header.source.is_unspecified() {
+                self.receive_transport(
+                    header.next,
+                    header.source.into(),
+                    header.destination.into(),
+                    header.payload(packet),
+                    verified,
+                    now,
+                    sink,
+                    wakers,
+                );
+            }
             return;
         }
         let Some(message) = icmpv6::parse(&header, header.payload(packet)) else {

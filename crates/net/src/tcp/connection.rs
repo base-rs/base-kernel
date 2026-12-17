@@ -12,7 +12,7 @@ use super::{Flags, Header, Options, SackBlocks, Sequence, Timestamp};
 use crate::Error;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::net::SocketAddrV4;
+use core::net::SocketAddr;
 
 /// What a connection has sent and how it recovered from loss, for diagnosis and for measuring the stack's behavior. More may be counted later.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,8 +117,8 @@ fn shift_for(capacity: usize) -> u8 {
 
 #[derive(Debug)]
 pub struct Connection {
-    pub local: SocketAddrV4,
-    pub remote: SocketAddrV4,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
     state: State,
     /// Why the connection failed, reported to reads and writes.
     error: Option<Error>,
@@ -270,8 +270,8 @@ fn pieces(buffer: &VecDeque<u8>, start: usize, length: usize) -> [&[u8]; 2] {
 
 impl Connection {
     fn new(
-        local: SocketAddrV4,
-        remote: SocketAddrV4,
+        local: SocketAddr,
+        remote: SocketAddr,
         initial_send: Sequence,
         segment_limit: usize,
     ) -> Self {
@@ -364,8 +364,8 @@ impl Connection {
 
     /// Open a connection from `local` to `remote`, over a route that carries segments of at most `segment_limit` bytes: `transmit` sends the SYN.
     pub fn connect(
-        local: SocketAddrV4,
-        remote: SocketAddrV4,
+        local: SocketAddr,
+        remote: SocketAddr,
         initial_send: Sequence,
         segment_limit: usize,
     ) -> Self {
@@ -377,8 +377,8 @@ impl Connection {
 
     /// Answer a listener's SYN: `transmit` sends the SYN-ACK.
     pub fn accept(
-        local: SocketAddrV4,
-        remote: SocketAddrV4,
+        local: SocketAddr,
+        remote: SocketAddr,
         syn: &Header,
         initial_send: Sequence,
         segment_limit: usize,

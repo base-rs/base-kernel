@@ -8,12 +8,13 @@
 use super::connection::Connection;
 use super::{Flags, Header, Sequence};
 use crate::Error;
+use crate::address;
 use crate::siphash::siphash;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{IpAddr, Ipv6Addr, SocketAddr};
 use core::task::Waker;
 
 /// The ports from which unbound sockets that connect take one: IANA's dynamic range (RFC 6335), as for UDP.
@@ -102,7 +103,7 @@ pub struct Settings {
 struct Socket {
     kind: Kind,
     /// The address the socket was bound to, by `bind`, `listen` or `connect`.
-    bound: Option<SocketAddrV4>,
+    bound: Option<SocketAddr>,
     /// Whether a handle still owns the socket; a connection without one finishes on its own.
     open: bool,
     settings: Settings,
@@ -164,11 +165,11 @@ struct Slot {
 }
 
 /// The address pair that names a connection.
-type Endpoints = (SocketAddrV4, SocketAddrV4);
+type Endpoints = (SocketAddr, SocketAddr);
 
 /// How the stack sends a segment: from the local address to the remote one, with the connection's segment size, into which a longer payload is cut (see `TcpSockets::set_burst`), returning `false` when the device has no room for it.
-pub trait Emit: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]], usize) -> bool {}
-impl<F: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]], usize) -> bool + ?Sized> Emit for F {}
+pub trait Emit: FnMut(SocketAddr, SocketAddr, &Header, &[&[u8]], usize) -> bool {}
+impl<F: FnMut(SocketAddr, SocketAddr, &Header, &[&[u8]], usize) -> bool + ?Sized> Emit for F {}
 
 #[derive(Default)]
 pub struct TcpSockets {
@@ -186,8 +187,8 @@ pub struct TcpSockets {
     random: u64,
     /// The ephemeral ports this table chooses from: those whose remainder divided by the second is the first (see `set_partition`).
     partition: (u16, u16),
-    /// The most one emitted segment carries over a route with smaller segments (see `set_burst`).
-    burst: usize,
+    /// The most one emitted segment carries over a route with smaller segments, over IPv4 and over IPv6 (see `set_burst`).
+    burst: [usize; 2],
     key: [u64; 2],
     /// Connections that had segments to send when the device had no room: they try again when it has.
     blocked: Vec<u32>,
@@ -206,11 +207,6 @@ impl core::fmt::Debug for TcpSockets {
             .field("blocked", &self.blocked)
             .finish_non_exhaustive()
     }
-}
-
-/// Whether bindings of `a` and `b` to one port would conflict.
-fn overlaps(a: Ipv4Addr, b: Ipv4Addr) -> bool {
-    a == b || a.is_unspecified() || b.is_unspecified()
 }
 
 fn find(slots: &[Slot], id: SocketId) -> Result<&Socket, Error> {
@@ -277,9 +273,14 @@ impl TcpSockets {
         self.key = [seed[1], seed[2]];
     }
 
-    /// Let connections over routes whose segments are smaller than `bytes` emit segments of up to `bytes`, which the device cuts into segments of the connection's size (TCP segmentation offload; see `Connection::set_burst`). Connections made from then on take it.
-    pub fn set_burst(&mut self, bytes: usize) {
-        self.burst = bytes;
+    /// Let connections over IPv6 if `ipv6`, or else IPv4, over routes whose segments are smaller than `bytes`, emit segments of up to `bytes`, which the device cuts into segments of the connection's size (TCP segmentation offload; see `Connection::set_burst`). Connections made from then on take it.
+    pub fn set_burst(&mut self, bytes: usize, ipv6: bool) {
+        self.burst[usize::from(ipv6)] = bytes;
+    }
+
+    /// The burst for connections from `local`.
+    fn burst(&self, local: SocketAddr) -> usize {
+        self.burst[usize::from(local.is_ipv6())]
     }
 
     /// Choose ephemeral ports only among those whose remainder divided by `count` is `index`, so that tables sharing a host's ports between them, one per shard, never choose the same one.
@@ -316,14 +317,14 @@ impl TcpSockets {
 
     // Binding.
 
-    fn port_is_free(&self, address: Ipv4Addr, port: u16) -> bool {
+    fn port_is_free(&self, address: IpAddr, port: u16) -> bool {
         self.by_port.get(&port).is_none_or(|indices| {
             indices.iter().all(|&index| {
                 let bound = self.slots[index as usize]
                     .socket
                     .as_ref()
                     .and_then(|socket| socket.bound);
-                bound.is_none_or(|bound| !overlaps(address, *bound.ip()))
+                bound.is_none_or(|bound| !address::overlaps(address, bound.ip()))
             })
         })
     }
@@ -339,8 +340,8 @@ impl TcpSockets {
     /// A free ephemeral port, searched for from a random one (RFC 6056, section 3.3.2). For a connection, from `source` to `remote`, the port must not be in use by a connection to the same peer either, such as one waiting out TIME-WAIT; for a binding, by any connection.
     fn ephemeral_port(
         &mut self,
-        address: Ipv4Addr,
-        connection: Option<(Ipv4Addr, SocketAddrV4)>,
+        address: IpAddr,
+        connection: Option<(IpAddr, SocketAddr)>,
     ) -> Result<u16, Error> {
         let count = u32::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
         let offset = (self.next_random() % u64::from(count)) as u32;
@@ -353,7 +354,7 @@ impl TcpSockets {
                     && match connection {
                         Some((source, remote)) => !self
                             .connections
-                            .contains_key(&(SocketAddrV4::new(source, port), remote)),
+                            .contains_key(&(SocketAddr::new(source, port), remote)),
                         // A port bound now may connect anywhere later: none that a connection uses, such as one waiting out TIME-WAIT, as Linux's bind table holds them.
                         None => !self.connection_ports.contains_key(&port),
                     }
@@ -385,28 +386,28 @@ impl TcpSockets {
     }
 
     /// Record the socket's binding.
-    fn record_binding(&mut self, id: SocketId, local: SocketAddrV4) {
+    fn record_binding(&mut self, id: SocketId, local: SocketAddr) {
         at(&mut self.slots, id.index).bound = Some(local);
         self.by_port.entry(local.port()).or_default().push(id.index);
     }
 
     /// Bind the socket to `address`, choosing an ephemeral port for port zero. The caller checks that the address is this host's.
-    pub fn bind(&mut self, id: SocketId, address: SocketAddrV4) -> Result<SocketAddrV4, Error> {
+    pub fn bind(&mut self, id: SocketId, address: SocketAddr) -> Result<SocketAddr, Error> {
         let socket = find(&self.slots, id)?;
         if socket.bound.is_some() || !matches!(socket.kind, Kind::Unconnected) {
             return Err(Error::AddressInUse);
         }
         let port = match address.port() {
-            0 => self.ephemeral_port(*address.ip(), None)?,
-            port if self.port_is_free(*address.ip(), port) => port,
+            0 => self.ephemeral_port(address.ip(), None)?,
+            port if self.port_is_free(address.ip(), port) => port,
             _ => return Err(Error::AddressInUse),
         };
-        let local = SocketAddrV4::new(*address.ip(), port);
+        let local = SocketAddr::new(address.ip(), port);
         self.record_binding(id, local);
         Ok(local)
     }
 
-    pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddrV4>, Error> {
+    pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
         let socket = find(&self.slots, id)?;
         Ok(match &socket.kind {
             Kind::Connection { connection, .. } => Some(connection.local),
@@ -414,20 +415,20 @@ impl TcpSockets {
         })
     }
 
-    pub fn peer_address(&self, id: SocketId) -> Result<SocketAddrV4, Error> {
+    pub fn peer_address(&self, id: SocketId) -> Result<SocketAddr, Error> {
         Ok(find(&self.slots, id)?.connection()?.remote)
     }
 
     // Listening and accepting.
 
-    /// Listen for connections, binding to an ephemeral port on every address first if the socket is unbound. At most `backlog` connections wait to be accepted, or are being established.
+    /// Listen for connections, binding to an ephemeral port on every address, of both families, first if the socket is unbound. At most `backlog` connections wait to be accepted, or are being established.
     pub fn listen(&mut self, id: SocketId, backlog: usize) -> Result<(), Error> {
         let socket = find(&self.slots, id)?;
         match socket.kind {
             Kind::Connection { .. } => return Err(Error::AlreadyConnected),
             Kind::Listening { .. } => {}
             Kind::Unconnected if socket.bound.is_none() => {
-                self.bind(id, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
+                self.bind(id, SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0))?;
             }
             Kind::Unconnected => {}
         }
@@ -449,7 +450,7 @@ impl TcpSockets {
     }
 
     /// Take an established connection from a listener, as a new socket, with its peer's address.
-    pub fn accept(&mut self, id: SocketId) -> Result<(SocketId, SocketAddrV4), Error> {
+    pub fn accept(&mut self, id: SocketId) -> Result<(SocketId, SocketAddr), Error> {
         let Kind::Listening { ready, .. } = &mut find_mut(&mut self.slots, id)?.kind else {
             return Err(Error::NotConnected);
         };
@@ -466,12 +467,12 @@ impl TcpSockets {
 
     // Connecting.
 
-    /// Start connecting to `remote` from `source`, this host's address on the route there, over which segments carry at most `segment_limit` bytes. The socket keeps its bound address, or is bound to an ephemeral port. The handshake proceeds as the stack transmits; `connected` tells when it finishes.
+    /// Start connecting to `remote` from `source`, this host's address on the route there, over which segments carry at most `segment_limit` bytes. The socket keeps its bound address, or is bound to an ephemeral port; bound to an address of the other family, or to IPv4's wildcard for an IPv6 peer, it cannot reach `remote`. The handshake proceeds as the stack transmits; `connected` tells when it finishes.
     pub fn connect(
         &mut self,
         id: SocketId,
-        remote: SocketAddrV4,
-        source: Ipv4Addr,
+        remote: SocketAddr,
+        source: IpAddr,
         segment_limit: usize,
         now: u64,
         emit: &mut (impl Emit + ?Sized),
@@ -481,20 +482,26 @@ impl TcpSockets {
             Kind::Unconnected => {}
             _ => return Err(Error::AlreadyConnected),
         }
+        if let Some(bound) = socket.bound
+            && !address::reaches(bound.ip(), source)
+        {
+            return Err(Error::Unreachable);
+        }
         let bound = match socket.bound {
             Some(bound) => bound,
             None => {
-                let port = self.ephemeral_port(Ipv4Addr::UNSPECIFIED, Some((source, remote)))?;
-                let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+                let unspecified = address::unspecified(source);
+                let port = self.ephemeral_port(unspecified, Some((source, remote)))?;
+                let local = SocketAddr::new(unspecified, port);
                 self.record_binding(id, local);
                 local
             }
         };
-        let local = SocketAddrV4::new(
+        let local = SocketAddr::new(
             if bound.ip().is_unspecified() {
                 source
             } else {
-                *bound.ip()
+                bound.ip()
             },
             bound.port(),
         );
@@ -503,11 +510,12 @@ impl TcpSockets {
         }
         let initial = self.initial_sequence(local, remote, now);
         let offset = self.timestamp_offset(local, remote);
+        let burst = self.burst(local);
         let socket = at(&mut self.slots, id.index);
         let mut connection = Connection::connect(local, remote, initial, segment_limit);
         connection.set_timestamp_offset(offset);
-        if self.burst > segment_limit {
-            connection.set_burst(self.burst);
+        if burst > segment_limit {
+            connection.set_burst(burst);
         }
         connection.set_nodelay(socket.settings.nodelay);
         connection.set_keepalive(socket.settings.keepalive, now);
@@ -521,23 +529,29 @@ impl TcpSockets {
     }
 
     /// An initial sequence number: a clock ticking every four microseconds, plus a keyed hash of the connection's addresses (RFC 6528).
-    fn initial_sequence(&self, local: SocketAddrV4, remote: SocketAddrV4, now: u64) -> Sequence {
+    fn initial_sequence(&self, local: SocketAddr, remote: SocketAddr, now: u64) -> Sequence {
         Sequence((now / 4_000) as u32) + self.keyed(local, remote, 0) as u32
     }
 
     /// A connection's timestamp clock's offset: the same keyed hash of its addresses, kept apart from the initial sequence number's by its last byte, so that neither tells anything of the other, nor of the machine's clock (RFC 7323, section 5.4); the same for the same addresses, so that a new incarnation's timestamps follow the last one's.
-    fn timestamp_offset(&self, local: SocketAddrV4, remote: SocketAddrV4) -> u32 {
+    fn timestamp_offset(&self, local: SocketAddr, remote: SocketAddr) -> u32 {
         self.keyed(local, remote, 1) as u32
     }
 
     /// A keyed hash of a connection's addresses, for the purpose `domain` names.
-    fn keyed(&self, local: SocketAddrV4, remote: SocketAddrV4, domain: u8) -> u64 {
-        let mut message = [0; 13];
-        message[..4].copy_from_slice(&local.ip().octets());
-        message[4..6].copy_from_slice(&local.port().to_be_bytes());
-        message[6..10].copy_from_slice(&remote.ip().octets());
-        message[10..12].copy_from_slice(&remote.port().to_be_bytes());
-        message[12] = domain;
+    fn keyed(&self, local: SocketAddr, remote: SocketAddr, domain: u8) -> u64 {
+        let mut message = [0; 37];
+        let mut length = 0;
+        for address in [local, remote] {
+            let octets = match address.ip() {
+                IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
+                IpAddr::V6(ip) => ip.octets(),
+            };
+            message[length..length + 16].copy_from_slice(&octets);
+            message[length + 16..length + 18].copy_from_slice(&address.port().to_be_bytes());
+            length += 18;
+        }
+        message[length] = domain;
         siphash(self.key, &message)
     }
 
@@ -832,47 +846,32 @@ impl TcpSockets {
 
     // Segments.
 
-    /// The listener that connections to `local` reach: one bound to its address, or else to every address.
-    fn listener(&self, local: SocketAddrV4) -> Option<u32> {
-        self.by_port.get(&local.port()).and_then(|indices| {
-            let listening = |&&index: &&u32| {
-                matches!(
-                    self.slots[index as usize]
-                        .socket
-                        .as_ref()
-                        .map(|socket| &socket.kind),
-                    Some(Kind::Listening { .. })
-                )
-            };
-            let bound = |index: u32| {
-                self.slots[index as usize]
+    /// The listener that connections to `local` reach: one bound to its address, or else to its family's wildcard, or else to IPv6's, taking IPv4 too (`address::closeness`).
+    fn listener(&self, local: SocketAddr) -> Option<u32> {
+        let indices = self.by_port.get(&local.port())?;
+        indices
+            .iter()
+            .filter_map(|&index| {
+                let socket = self.slots[index as usize]
                     .socket
                     .as_ref()
-                    .and_then(|socket| socket.bound)
-                    .map(|bound| *bound.ip())
-            };
-            let exact = indices
-                .iter()
-                .filter(listening)
-                .find(|&&index| bound(index) == Some(*local.ip()));
-            exact
-                .or_else(|| {
-                    indices
-                        .iter()
-                        .filter(listening)
-                        .find(|&&index| bound(index) == Some(Ipv4Addr::UNSPECIFIED))
-                })
-                .copied()
-        })
+                    .expect("`by_port` lists open sockets");
+                let bound = socket.bound.expect("`by_port` lists bound sockets").ip();
+                (matches!(socket.kind, Kind::Listening { .. })
+                    && address::covers(bound, local.ip()))
+                .then(|| (address::closeness(bound, local.ip()), index))
+            })
+            .max_by_key(|&(closeness, _)| closeness)
+            .map(|(_, index)| index)
     }
 
     /// Whether a socket listens for connections to `local`.
-    pub fn listens(&self, local: SocketAddrV4) -> bool {
+    pub fn listens(&self, local: SocketAddr) -> bool {
         self.listener(local).is_some()
     }
 
     /// Whether the table has a connection between `local` and `remote`, in any state, including one waiting out TIME-WAIT.
-    pub fn has_connection(&self, local: SocketAddrV4, remote: SocketAddrV4) -> bool {
+    pub fn has_connection(&self, local: SocketAddr, remote: SocketAddr) -> bool {
         self.connections.contains_key(&(local, remote))
     }
 
@@ -894,8 +893,8 @@ impl TcpSockets {
     #[allow(clippy::too_many_arguments)]
     pub fn receive(
         &mut self,
-        local: SocketAddrV4,
-        remote: SocketAddrV4,
+        local: SocketAddr,
+        remote: SocketAddr,
         segment: &Header,
         payload: &[u8],
         segment_limit: usize,
@@ -961,8 +960,8 @@ impl TcpSockets {
     fn answer_syn(
         &mut self,
         listener: u32,
-        local: SocketAddrV4,
-        remote: SocketAddrV4,
+        local: SocketAddr,
+        remote: SocketAddr,
         syn: &Header,
         segment_limit: usize,
         now: u64,
@@ -986,8 +985,9 @@ impl TcpSockets {
         let initial = self.initial_sequence(local, remote, now);
         let mut connection = Connection::accept(local, remote, syn, initial, segment_limit, now);
         connection.set_timestamp_offset(self.timestamp_offset(local, remote));
-        if self.burst > segment_limit {
-            connection.set_burst(self.burst);
+        let burst = self.burst(local);
+        if burst > segment_limit {
+            connection.set_burst(burst);
         }
         connection.set_nodelay(settings.nodelay);
         connection.set_keepalive(settings.keepalive, now);
@@ -1187,11 +1187,11 @@ mod tests {
     #[test]
     fn connects_only_open_sockets() {
         let mut sockets = TcpSockets::default();
-        let remote = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80);
+        let remote = SocketAddr::new(core::net::Ipv4Addr::LOCALHOST.into(), 80);
         let result = sockets.connect(
             SocketId::default_for_tests(),
             remote,
-            Ipv4Addr::LOCALHOST,
+            core::net::Ipv4Addr::LOCALHOST.into(),
             1460,
             0,
             &mut |_, _, _: &Header, _: &[&[u8]], _| true,

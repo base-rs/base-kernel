@@ -11,19 +11,19 @@
 //!
 //! Frames from the network are not trusted: packets claiming an impossible source, such as a loopback address or this host's own, are dropped (RFC 1122, section 3.2.1.3), and ARP adds a neighbor only from ARP addressed to this host, by a sender that could be a neighbor, at a unicast link address not this host's; otherwise it only refreshes neighbors already in the table (RFC 826).
 
-use crate::dhcp;
 use crate::error::Error;
 use crate::ethernet::{self, MacAddress};
 use crate::ipv4::{self, Address, Cidr};
-use crate::neighbors::{Neighbors, Resolution};
+use crate::neighbors::Neighbors;
 use crate::tcp::{self, Owner, TcpSockets};
 use crate::udp_sockets::{Datagram, SocketId, UdpSockets};
 use crate::{Interface, arp, icmp, slaac, udp};
+use crate::{address, dhcp};
 use alloc::collections::VecDeque;
-use alloc::vec;
 use alloc::vec::Vec;
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::task::Waker;
+use link::{Link, Outcome, Segment};
 
 /// The largest IPv4 packet an interface sends without fragmenting.
 pub const MTU: usize = 1500;
@@ -37,9 +37,6 @@ pub const SEGMENT_LIMIT: usize = MTU - ipv4::MINIMUM_HEADER_LENGTH - tcp::header
 /// The largest TCP segment between this host's own addresses: the largest IPv4 packet's.
 pub const LOOPBACK_SEGMENT_LIMIT: usize =
     65_535 - ipv4::MINIMUM_HEADER_LENGTH - tcp::header::HEADER_LENGTH;
-
-const UDP_OFFSET: usize = ipv4::MINIMUM_HEADER_LENGTH;
-const PAYLOAD_OFFSET: usize = UDP_OFFSET + udp::HEADER_LENGTH;
 
 /// Where the stack's frames go: a device's transmit queue.
 pub trait FrameSink {
@@ -77,21 +74,20 @@ pub struct Segmentation {
     /// Where the TCP segment starts in the frame, and where its checksum is within it, as for `FrameSink::send_checksummed`.
     pub start: usize,
     pub offset: usize,
-    /// The length of the Ethernet, IPv4 and TCP headers that every segment repeats.
+    /// The length of the Ethernet, IP and TCP headers that every segment repeats.
     pub headers: usize,
     /// The payload of each segment but the last.
     pub size: usize,
+    /// Whether the segments go over IPv6, rather than IPv4.
+    pub ipv6: bool,
 }
 
-/// An IPv4 packet waiting for its next hop's link address, and how the device is to cut it if it is a TCP burst, whose checksum is then partial as for `send_segmented`.
+/// An IP packet waiting for its next hop's link address, and how the device is to cut it if it is a TCP burst, whose checksum is then partial as for `send_segmented`.
 #[derive(Debug)]
 pub struct Held {
     packet: Vec<u8>,
     segmentation: Option<Segmentation>,
 }
-
-/// Where a TCP or UDP segment starts in a frame the stack sends.
-const SEGMENT_START: usize = ethernet::HEADER_LENGTH + ipv4::MINIMUM_HEADER_LENGTH;
 
 #[derive(Debug, Default)]
 pub struct Stack {
@@ -100,7 +96,7 @@ pub struct Stack {
     sockets: UdpSockets,
     tcp: TcpSockets,
     /// TCP segments between this host's addresses, from source to destination, waiting to be delivered.
-    loopback: VecDeque<(SocketAddrV4, SocketAddrV4, tcp::Header, Vec<u8>)>,
+    loopback: VecDeque<Looped>,
     /// The DHCP client that configures the interface, if it is configured so, and the change it last made, for `take_lease_change`.
     dhcp: Option<dhcp::Client>,
     lease_change: Option<Option<dhcp::Lease>>,
@@ -128,8 +124,8 @@ pub enum Steering {
     Shard(usize),
     /// TCP for a connection this shard does not have: the shard that has it, looking first in `first`, the shard of the connection's local port (see `Stack::set_shard`), or else this one, which answers it as a segment for no connection.
     Connection {
-        local: SocketAddrV4,
-        remote: SocketAddrV4,
+        local: SocketAddr,
+        remote: SocketAddr,
         first: usize,
     },
 }
@@ -142,151 +138,86 @@ fn ip(address: Address) -> Ipv4Addr {
     Ipv4Addr::from(address.0)
 }
 
-/// Write the IPv4 packet carrying a UDP datagram of `payload` into `packet`, returning its length. `packet` holds at least that many bytes. If `partial`, the checksum is left for the sink to complete (see `FrameSink::send_checksummed`).
-fn write_udp_packet(
-    packet: &mut [u8],
-    source: SocketAddrV4,
-    destination: SocketAddrV4,
-    payload: &[&[u8]],
-    partial: bool,
-) -> usize {
-    let mut end = PAYLOAD_OFFSET;
-    for piece in payload {
-        packet[end..end + piece.len()].copy_from_slice(piece);
-        end += piece.len();
-    }
-    let (source_address, destination_address) = (address(*source.ip()), address(*destination.ip()));
-    let header = udp::Header {
-        source_port: source.port(),
-        destination_port: destination.port(),
-    };
-    let segment = &mut packet[UDP_OFFSET..end];
-    if partial {
-        header.write_partial(segment, source_address, destination_address);
-    } else {
-        header.write(segment, source_address, destination_address);
-    }
-    ipv4::Header::write(
-        packet,
-        ipv4::PROTOCOL_UDP,
-        source_address,
-        destination_address,
-        end - UDP_OFFSET,
-    );
-    end
-}
+/// A TCP segment between this host's own addresses, from its source to its destination, waiting to be delivered.
+type Looped = (SocketAddr, SocketAddr, tcp::Header, Vec<u8>);
 
-/// Where the stack sends packets: the device, through the neighbor table, or itself.
+/// Where the stack sends TCP segments: over the interface, or to itself.
 struct Router<'a, S: FrameSink> {
-    interface: Option<Interface>,
-    neighbors: &'a mut Neighbors<Held>,
-    dropped: &'a mut u64,
-    loopback: &'a mut VecDeque<(SocketAddrV4, SocketAddrV4, tcp::Header, Vec<u8>)>,
-    sink: &'a mut S,
-    now: u64,
+    link: Option<Link<'a, S>>,
+    loopback: &'a mut VecDeque<Looped>,
+    local: Local<'a>,
 }
 
 impl<S: FrameSink> Router<'_, S> {
     /// Send a TCP segment from `local` to `remote`. Returns `false` if the device had no room, so that the connection may try again; segments that cannot be routed, or wait for a neighbor that never answers, are dropped, and retransmitted later.
     fn send_tcp(
         &mut self,
-        local: SocketAddrV4,
-        remote: SocketAddrV4,
+        local: SocketAddr,
+        remote: SocketAddr,
         header: &tcp::Header,
         payload: &[&[u8]],
         segment_size: usize,
     ) -> bool {
-        let interface = match self.interface {
-            _ if is_local(self.interface, *remote.ip()) => {
-                self.loopback
-                    .push_back((local, remote, *header, payload.concat()));
-                return true;
-            }
-            Some(interface) => interface,
-            None => unreachable!("without an interface, connections only reach this host"),
+        if self.local.has(remote.ip()) {
+            self.loopback
+                .push_back((local, remote, *header, payload.concat()));
+            return true;
+        }
+        let link = self
+            .link
+            .as_mut()
+            .expect("without an interface, connections only reach this host");
+        let length = header.length() + payload.iter().map(|piece| piece.len()).sum::<usize>();
+        // A payload longer than the connection's segments is a burst, for the device to cut.
+        let segment = Segment {
+            protocol: crate::ipv6::NEXT_TCP,
+            length,
+            checksum_offset: tcp::header::CHECKSUM_OFFSET,
+            burst: (length - header.length() > segment_size).then_some(segment_size),
+            header: header.length(),
         };
-        let destination = address(*remote.ip());
-        let next_hop = match interface.gateway {
-            _ if interface.address.contains(destination) => destination,
-            Some(gateway) => gateway,
-            None => {
-                *self.dropped += 1;
-                return true;
-            }
-        };
-        let segment_length =
-            header.length() + payload.iter().map(|piece| piece.len()).sum::<usize>();
-        let length = ipv4::MINIMUM_HEADER_LENGTH + segment_length;
-        let source = address(*local.ip());
-        // A segment held for a neighbor is sent later as it is, so with its checksum; one sent now leaves the checksum to the sink.
-        let write = |packet: &mut [u8], partial: bool| {
-            ipv4::Header::write(
-                packet,
-                ipv4::PROTOCOL_TCP,
-                source,
-                destination,
-                segment_length,
-            );
-            let segment = &mut packet[ipv4::MINIMUM_HEADER_LENGTH..];
+        let (source, destination) = (local.ip(), remote.ip());
+        let sent = link.send(source, destination, &segment, false, |bytes, partial| {
             if partial {
-                header.write_partial(segment, source, destination, segment_length);
+                header.write_partial(bytes, source, destination, length);
             } else {
-                header.write(segment, source, destination, payload);
+                header.write(bytes, source, destination, payload);
             }
             let mut offset = header.length();
             for piece in payload {
-                segment[offset..offset + piece.len()].copy_from_slice(piece);
+                bytes[offset..offset + piece.len()].copy_from_slice(piece);
                 offset += piece.len();
             }
-        };
-        // A payload longer than the connection's segments is a burst, for the device to cut.
-        let segmented = segment_length - header.length() > segment_size;
-        let segmentation = segmented.then_some(Segmentation {
-            start: SEGMENT_START,
-            offset: tcp::header::CHECKSUM_OFFSET,
-            headers: SEGMENT_START + header.length(),
-            size: segment_size,
         });
-        match self.neighbors.lookup(next_hop) {
-            Some(mac) => {
-                let frame = |frame: &mut [u8]| {
-                    ethernet::Header {
-                        destination: mac,
-                        source: interface.mac,
-                        kind: ethernet::TYPE_IPV4,
-                    }
-                    .write(frame);
-                    write(&mut frame[ethernet::HEADER_LENGTH..], true);
-                    Some(ethernet::HEADER_LENGTH + length)
-                };
-                match segmentation {
-                    Some(segmentation) => self.sink.send_segmented(segmentation, frame),
-                    None => self.sink.send_checksummed(
-                        SEGMENT_START,
-                        tcp::header::CHECKSUM_OFFSET,
-                        frame,
-                    ),
-                }
-            }
-            None => {
-                // A burst is held whole, for the device to cut and checksum when the neighbor answers. Up to `PENDING_LIMIT` of them per neighbor: held packets have no byte budget yet.
-                let mut packet = vec![0; length];
-                write(&mut packet, segmented);
-                let held = Held {
-                    packet,
-                    segmentation,
-                };
-                let Resolution::Pending { request, dropped } =
-                    self.neighbors.resolve(next_hop, held, self.now)
-                else {
-                    unreachable!("the neighbor's lookup above found no link address")
-                };
-                *self.dropped += dropped as u64;
-                if request {
-                    Stack::request(&interface, next_hop, self.sink);
-                }
+        match sent {
+            Outcome::Sent | Outcome::Held => true,
+            Outcome::Full => false,
+            Outcome::Unreachable => {
+                *link.dropped += 1;
                 true
             }
+        }
+    }
+}
+
+/// This host's addresses: loopback's, the interface's IPv4 address, and its IPv6 addresses.
+#[derive(Clone, Copy)]
+struct Local<'a> {
+    interface: Option<Interface>,
+    ipv6: &'a slaac::Configuration,
+}
+
+impl Local<'_> {
+    /// Whether `ip` is this host's.
+    fn has(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(ip) => {
+                ip.is_loopback()
+                    || self
+                        .interface
+                        .is_some_and(|interface| address(ip) == interface.address.address)
+            }
+            IpAddr::V6(ip) => ip.is_loopback() || self.ipv6.has(ip),
         }
     }
 }
@@ -321,14 +252,25 @@ fn release(
     dropped
 }
 
-/// Whether `ip` is this host's: loopback, or the interface's address.
-fn is_local(interface: Option<Interface>, ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || interface.is_some_and(|interface| address(ip) == interface.address.address)
+/// The loopback address of `ip`'s family: `127.0.0.1` or `::1`.
+fn loopback(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+    }
+}
+
+/// `ip`, or, for the unspecified address, which means this host as a destination on Linux, its family's loopback address.
+fn here(ip: IpAddr) -> IpAddr {
+    if ip.is_unspecified() {
+        loopback(ip)
+    } else {
+        ip
+    }
 }
 
 /// How a TCP operation sends segments.
-type TcpEmit<'a> =
-    dyn FnMut(SocketAddrV4, SocketAddrV4, &tcp::Header, &[&[u8]], usize) -> bool + 'a;
+type TcpEmit<'a> = dyn FnMut(SocketAddr, SocketAddr, &tcp::Header, &[&[u8]], usize) -> bool + 'a;
 
 impl Stack {
     pub fn new(interface: Option<Interface>) -> Self {
@@ -342,9 +284,32 @@ impl Stack {
         self.interface.as_ref()
     }
 
-    /// Whether `ip` is this host's: loopback, or the interface's address.
-    fn is_local(&self, ip: Ipv4Addr) -> bool {
-        is_local(self.interface, ip)
+    /// This host's addresses.
+    fn local(&self) -> Local<'_> {
+        Local {
+            interface: self.interface,
+            ipv6: &self.ipv6,
+        }
+    }
+
+    /// Whether `ip` is this host's: loopback, or one of the interface's addresses.
+    fn is_local(&self, ip: IpAddr) -> bool {
+        self.local().has(ip)
+    }
+
+    /// The interface, its neighbors and its device, to send through: only once a route over the interface was found, so with an interface.
+    fn link<'a, S: FrameSink>(&'a mut self, sink: &'a mut S, now: u64) -> Link<'a, S> {
+        Link {
+            interface: self
+                .interface
+                .expect("a route over the interface needs one"),
+            ipv6: &self.ipv6,
+            neighbors: &mut self.neighbors,
+            neighbors6: &mut self.neighbors6,
+            dropped: &mut self.dropped,
+            sink,
+            now,
+        }
     }
 
     /// Make this stack shard `index` of `count`, one per device queue, which share the host's addresses and ports. TCP chooses ephemeral ports only among those whose remainder divided by `count` is `index`; its caller binds sockets to port `p` only in shard `p % count`, and makes every shard listen where one does, so that the shards' ports never conflict, and each connection a shard starts uses a local port that names it. UDP sockets belong to shard 0.
@@ -370,42 +335,56 @@ impl Stack {
             return Steering::Here;
         };
         let packet = &frame[ethernet::HEADER_LENGTH..];
-        match header.kind {
-            ethernet::TYPE_ARP => Steering::Everywhere,
-            ethernet::TYPE_IPV6 if ipv6::is_discovery(packet) => Steering::Everywhere,
-            ethernet::TYPE_IPV4 => {
-                let Some(header) = ipv4::Header::parse(packet) else {
+        // The packet's addresses, transport protocol and segment, of either family.
+        let (source, destination, protocol, segment): (IpAddr, IpAddr, u8, &[u8]) =
+            match header.kind {
+                ethernet::TYPE_ARP => return Steering::Everywhere,
+                ethernet::TYPE_IPV4 => {
+                    let Some(header) = ipv4::Header::parse(packet) else {
+                        return Steering::Here;
+                    };
+                    (
+                        ip(header.source).into(),
+                        ip(header.destination).into(),
+                        header.protocol,
+                        &packet[header.header_length..header.total_length],
+                    )
+                }
+                ethernet::TYPE_IPV6 if ipv6::is_discovery(packet) => return Steering::Everywhere,
+                ethernet::TYPE_IPV6 => {
+                    let Some(header) = crate::ipv6::Header::parse(packet) else {
+                        return Steering::Here;
+                    };
+                    (
+                        header.source.into(),
+                        header.destination.into(),
+                        header.next,
+                        header.payload(packet),
+                    )
+                }
+                _ => return Steering::Here,
+            };
+        match protocol {
+            ipv4::PROTOCOL_UDP if self.shard != 0 => Steering::Shard(0),
+            ipv4::PROTOCOL_TCP => {
+                let Some(segment) = segment.first_chunk::<{ tcp::header::HEADER_LENGTH }>() else {
                     return Steering::Here;
                 };
-                match header.protocol {
-                    ipv4::PROTOCOL_UDP if self.shard != 0 => Steering::Shard(0),
-                    ipv4::PROTOCOL_TCP => {
-                        let Some(segment) = packet[header.header_length..header.total_length]
-                            .first_chunk::<{ tcp::header::HEADER_LENGTH }>()
-                        else {
-                            return Steering::Here;
-                        };
-                        let port = |offset: usize| {
-                            u16::from_be_bytes([segment[offset], segment[offset + 1]])
-                        };
-                        let local = SocketAddrV4::new(ip(header.destination), port(2));
-                        let remote = SocketAddrV4::new(ip(header.source), port(0));
-                        let flags = tcp::header::Flags(segment[13]);
-                        let opening = flags.contains(tcp::header::Flags::SYN)
-                            && !flags.contains(tcp::header::Flags::ACK);
-                        if self.tcp.has_connection(local, remote)
-                            || (opening && self.tcp.listens(local))
-                        {
-                            Steering::Here
-                        } else {
-                            Steering::Connection {
-                                local,
-                                remote,
-                                first: usize::from(local.port()) % shards,
-                            }
-                        }
+                let port =
+                    |offset: usize| u16::from_be_bytes([segment[offset], segment[offset + 1]]);
+                let local = SocketAddr::new(destination, port(2));
+                let remote = SocketAddr::new(source, port(0));
+                let flags = tcp::header::Flags(segment[13]);
+                let opening = flags.contains(tcp::header::Flags::SYN)
+                    && !flags.contains(tcp::header::Flags::ACK);
+                if self.tcp.has_connection(local, remote) || (opening && self.tcp.listens(local)) {
+                    Steering::Here
+                } else {
+                    Steering::Connection {
+                        local,
+                        remote,
+                        first: usize::from(local.port()) % shards,
                     }
-                    _ => Steering::Here,
                 }
             }
             _ => Steering::Here,
@@ -413,7 +392,7 @@ impl Stack {
     }
 
     /// Whether this stack has a TCP connection between `local` and `remote`, to decide where a frame that `steer` could not place goes.
-    pub fn has_tcp_connection(&self, local: SocketAddrV4, remote: SocketAddrV4) -> bool {
+    pub fn has_tcp_connection(&self, local: SocketAddr, remote: SocketAddr) -> bool {
         self.tcp.has_connection(local, remote)
     }
 
@@ -431,15 +410,15 @@ impl Stack {
         self.sockets.close(id)
     }
 
-    /// Bind a UDP socket to one of this host's addresses, or the wildcard, choosing an ephemeral port for port zero.
-    pub fn bind_udp(&mut self, id: SocketId, local: SocketAddrV4) -> Result<SocketAddrV4, Error> {
-        if !local.ip().is_unspecified() && !self.is_local(*local.ip()) {
+    /// Bind a UDP socket to one of this host's addresses, or a wildcard, choosing an ephemeral port for port zero.
+    pub fn bind_udp(&mut self, id: SocketId, local: SocketAddr) -> Result<SocketAddr, Error> {
+        if !local.ip().is_unspecified() && !self.is_local(local.ip()) {
             return Err(Error::AddressNotAvailable);
         }
         self.sockets.bind(id, local)
     }
 
-    pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddrV4>, Error> {
+    pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
         self.sockets.local_address(id)
     }
 
@@ -473,12 +452,12 @@ impl Stack {
         wakers
     }
 
-    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, binding the socket to an ephemeral port first if it is unbound. Destinations on this host, including the unspecified address, are delivered at once, adding their readers' wakers to `wakers`. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
+    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, binding the socket to an ephemeral port on IPv6's wildcard, which reaches both families, first if it is unbound. Destinations on this host, including the unspecified address of either family, are delivered at once, adding their readers' wakers to `wakers`. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
     #[allow(clippy::too_many_arguments)]
     pub fn send_udp(
         &mut self,
         id: SocketId,
-        destination: SocketAddrV4,
+        destination: SocketAddr,
         payload: &[&[u8]],
         dont_route: bool,
         now: u64,
@@ -492,26 +471,24 @@ impl Stack {
         if destination.port() == 0 {
             return Err(Error::InvalidDestination);
         }
-        // The unspecified address means this host, as on Linux.
-        let destination = if destination.ip().is_unspecified() {
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, destination.port())
-        } else {
-            destination
-        };
+        let destination = SocketAddr::new(here(destination.ip()), destination.port());
         let local = match self.sockets.local_address(id)? {
             Some(local) => local,
             None => self
                 .sockets
-                .bind(id, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?,
+                .bind(id, SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0))?,
         };
-        if self.is_local(*destination.ip()) {
+        if !address::reaches(local.ip(), destination.ip()) {
+            return Err(Error::Unreachable);
+        }
+        if self.is_local(destination.ip()) {
             let source = if local.ip().is_unspecified() {
-                *destination.ip()
+                destination.ip()
             } else {
-                *local.ip()
+                local.ip()
             };
             let datagram = Datagram {
-                source: SocketAddrV4::new(source, local.port()),
+                source: SocketAddr::new(source, local.port()),
                 payload: payload.concat(),
             };
             match self.sockets.deliver(destination, datagram) {
@@ -520,24 +497,24 @@ impl Stack {
             }
             return Ok(length);
         }
-        let interface = match self.interface {
-            Some(interface) if !local.ip().is_loopback() => interface,
-            _ => return Err(Error::Unreachable),
+        if local.ip().is_loopback() {
+            return Err(Error::Unreachable);
+        }
+        let mtu = match destination {
+            SocketAddr::V4(_) => MTU,
+            SocketAddr::V6(_) => self.ipv6.mtu,
         };
-        if PAYLOAD_OFFSET + length > MTU {
+        if link::header_length(destination.ip()) + udp::HEADER_LENGTH + length > mtu {
             return Err(Error::MessageTooLong);
         }
-        let source = SocketAddrV4::new(
-            if local.ip().is_unspecified() {
-                ip(interface.address.address)
-            } else {
-                *local.ip()
-            },
-            local.port(),
-        );
+        let source = if local.ip().is_unspecified() {
+            self.route_source(destination.ip())
+                .ok_or(Error::Unreachable)?
+        } else {
+            local.ip()
+        };
         self.send_datagram(
-            &interface,
-            source,
+            SocketAddr::new(source, local.port()),
             destination,
             payload,
             dont_route,
@@ -547,78 +524,48 @@ impl Stack {
         Ok(length)
     }
 
-    /// Send a datagram of `payload`, which fits the interface's MTU, from `source` to `destination` over the interface: broadcast, or to its next hop, held for the neighbor if its link address is not yet known.
-    #[allow(clippy::too_many_arguments)]
+    /// Send a datagram of `payload`, which fits the interface's MTU, from `source` to `destination` over the interface: broadcast or multicast, or to its next hop, held for the neighbor if its link address is not yet known.
     fn send_datagram(
         &mut self,
-        interface: &Interface,
-        source: SocketAddrV4,
-        destination: SocketAddrV4,
+        source: SocketAddr,
+        destination: SocketAddr,
         payload: &[&[u8]],
         dont_route: bool,
         now: u64,
         sink: &mut impl FrameSink,
     ) -> Result<(), Error> {
-        let length: usize = payload.iter().map(|piece| piece.len()).sum();
-        let destination_address = address(*destination.ip());
-        let broadcast = interface.is_broadcast(destination_address);
-        let next_hop = if broadcast || interface.address.contains(destination_address) {
-            destination_address
-        } else if dont_route {
-            return Err(Error::Unreachable);
-        } else {
-            interface.gateway.ok_or(Error::Unreachable)?
+        let length = udp::HEADER_LENGTH + payload.iter().map(|piece| piece.len()).sum::<usize>();
+        let segment = Segment {
+            protocol: crate::ipv6::NEXT_UDP,
+            length,
+            checksum_offset: udp::CHECKSUM_OFFSET,
+            burst: None,
+            header: udp::HEADER_LENGTH,
         };
-        let mac = if broadcast {
-            Some(MacAddress::BROADCAST)
-        } else {
-            self.neighbors.lookup(next_hop)
+        let header = udp::Header {
+            source_port: source.port(),
+            destination_port: destination.port(),
         };
-        match mac {
-            Some(mac) => {
-                let sent = sink.send_checksummed(SEGMENT_START, udp::CHECKSUM_OFFSET, |frame| {
-                    ethernet::Header {
-                        destination: mac,
-                        source: interface.mac,
-                        kind: ethernet::TYPE_IPV4,
-                    }
-                    .write(frame);
-                    Some(
-                        ethernet::HEADER_LENGTH
-                            + write_udp_packet(
-                                &mut frame[ethernet::HEADER_LENGTH..],
-                                source,
-                                destination,
-                                payload,
-                                true,
-                            ),
-                    )
-                });
-                // Nothing was sent: the sender may wait for the queue to drain and try again.
-                if !sent {
-                    return Err(Error::QueueFull);
-                }
+        let (from, to) = (source.ip(), destination.ip());
+        let mut link = self.link(sink, now);
+        let sent = link.send(from, to, &segment, dont_route, |bytes, partial| {
+            let mut end = udp::HEADER_LENGTH;
+            for piece in payload {
+                bytes[end..end + piece.len()].copy_from_slice(piece);
+                end += piece.len();
             }
-            None => {
-                // Held until the neighbor answers, and then sent as it is, so with its checksum.
-                let mut packet = vec![0; PAYLOAD_OFFSET + length];
-                write_udp_packet(&mut packet, source, destination, payload, false);
-                let held = Held {
-                    packet,
-                    segmentation: None,
-                };
-                let Resolution::Pending { request, dropped } =
-                    self.neighbors.resolve(next_hop, held, now)
-                else {
-                    unreachable!("the neighbor's lookup above found no link address")
-                };
-                self.dropped += dropped as u64;
-                if request {
-                    Self::request(interface, next_hop, sink);
-                }
+            if partial {
+                header.write_partial(bytes, from, to);
+            } else {
+                header.write(bytes, from, to);
             }
+        });
+        match sent {
+            Outcome::Sent | Outcome::Held => Ok(()),
+            // Nothing was sent: the sender may wait for the queue to drain and try again.
+            Outcome::Full => Err(Error::QueueFull),
+            Outcome::Unreachable => Err(Error::Unreachable),
         }
-        Ok(())
     }
 
     // DHCP.
@@ -663,17 +610,16 @@ impl Stack {
 
     /// Send what the DHCP client has to send at `now`.
     fn transmit_dhcp(&mut self, now: u64, sink: &mut impl FrameSink) {
-        let (Some(client), Some(interface)) = (&mut self.dhcp, self.interface) else {
+        let Some(client) = &mut self.dhcp else {
             return;
         };
         let Some(transmission) = client.transmission(now) else {
             return;
         };
-        let source = SocketAddrV4::new(ip(transmission.source), dhcp::CLIENT_PORT);
-        let destination = SocketAddrV4::new(ip(transmission.destination), dhcp::SERVER_PORT);
+        let source = SocketAddr::new(ip(transmission.source).into(), dhcp::CLIENT_PORT);
+        let destination = SocketAddr::new(ip(transmission.destination).into(), dhcp::SERVER_PORT);
         // A message lost for want of a buffer or a route is sent again on the client's schedule.
         let _ = self.send_datagram(
-            &interface,
             source,
             destination,
             &[&transmission.payload],
@@ -692,15 +638,29 @@ impl Stack {
         sink: &mut impl FrameSink,
         operation: impl FnOnce(&mut TcpSockets, &mut TcpEmit<'_>) -> T,
     ) -> T {
-        let result = {
-            let mut router = Router {
-                interface: self.interface,
-                neighbors: &mut self.neighbors,
-                dropped: &mut self.dropped,
-                loopback: &mut self.loopback,
-                sink: &mut *sink,
-                now,
+        // The router borrows the stack's fields that TCP's operation does not.
+        macro_rules! router {
+            () => {
+                Router {
+                    link: self.interface.map(|interface| Link {
+                        interface,
+                        ipv6: &self.ipv6,
+                        neighbors: &mut self.neighbors,
+                        neighbors6: &mut self.neighbors6,
+                        dropped: &mut self.dropped,
+                        sink: &mut *sink,
+                        now,
+                    }),
+                    loopback: &mut self.loopback,
+                    local: Local {
+                        interface: self.interface,
+                        ipv6: &self.ipv6,
+                    },
+                }
             };
+        }
+        let result = {
+            let mut router = router!();
             operation(
                 &mut self.tcp,
                 &mut |local, remote, header, payload, size| {
@@ -709,14 +669,7 @@ impl Stack {
             )
         };
         while let Some((source, destination, header, payload)) = self.loopback.pop_front() {
-            let mut router = Router {
-                interface: self.interface,
-                neighbors: &mut self.neighbors,
-                dropped: &mut self.dropped,
-                loopback: &mut self.loopback,
-                sink: &mut *sink,
-                now,
-            };
+            let mut router = router!();
             self.tcp.receive(
                 destination,
                 source,
@@ -732,13 +685,45 @@ impl Stack {
         result
     }
 
-    /// Let TCP connections over the interface hand the sink segments of up to `burst` bytes, which it cuts into segments of each connection's size (`FrameSink::send_segmented`): for a device with TCP segmentation offload. Connections made from then on take it. At most what an IPv4 packet carries after the longest headers.
-    pub fn set_segmentation(&mut self, burst: usize) {
+    /// Let TCP connections over the interface, over IPv6 if `ipv6` or else IPv4, hand the sink segments of up to `burst` bytes, which it cuts into segments of each connection's size (`FrameSink::send_segmented`): for a device with TCP segmentation offload for that family. Connections made from then on take it. At most what a packet of the family carries after the longest TCP header.
+    pub fn set_segmentation(&mut self, burst: usize, ipv6: bool) {
+        // IPv6's payload length leaves out its header; IPv4's total length counts it.
+        let header = if ipv6 { 0 } else { ipv4::MINIMUM_HEADER_LENGTH };
         assert!(
-            burst <= 65_535 - ipv4::MINIMUM_HEADER_LENGTH - tcp::header::HEADER_LIMIT,
-            "a burst of {burst} bytes does not fit an IPv4 packet"
+            burst <= 65_535 - header - tcp::header::HEADER_LIMIT,
+            "a burst of {burst} bytes does not fit an {} packet",
+            if ipv6 { "IPv6" } else { "IPv4" }
         );
-        self.tcp.set_burst(burst);
+        self.tcp.set_burst(burst, ipv6);
+    }
+
+    /// The largest TCP segment over the interface to `remote`'s family.
+    fn segment_limit(&self, remote: IpAddr) -> usize {
+        match remote {
+            IpAddr::V4(_) => SEGMENT_LIMIT,
+            IpAddr::V6(_) => {
+                self.ipv6.mtu - crate::ipv6::HEADER_LENGTH - tcp::header::HEADER_LENGTH
+            }
+        }
+    }
+
+    /// The address this host sends to `remote` from, over the interface, if a route reaches it: IPv4's interface address, through its network or gateway; or an IPv6 address of the same scope (`slaac::Configuration::source`), on the link or through a router.
+    fn route_source(&self, remote: IpAddr) -> Option<IpAddr> {
+        let interface = self.interface?;
+        match remote {
+            // Before it has an address, the interface broadcasts from the unspecified one, as DHCP's clients must.
+            IpAddr::V4(remote) => {
+                let remote = address(remote);
+                (interface.is_broadcast(remote)
+                    || interface.address.contains(remote)
+                    || interface.gateway.is_some())
+                .then(|| ip(interface.address.address).into())
+            }
+            IpAddr::V6(remote) => {
+                self.ipv6.next_hop(remote)?;
+                self.ipv6.source(remote).map(IpAddr::V6)
+            }
+        }
     }
 
     /// Seed TCP's ephemeral ports and initial sequence numbers, with random numbers.
@@ -751,12 +736,8 @@ impl Stack {
     }
 
     /// Bind a TCP socket to one of this host's addresses, or the wildcard, choosing an ephemeral port for port zero.
-    pub fn tcp_bind(
-        &mut self,
-        id: tcp::SocketId,
-        local: SocketAddrV4,
-    ) -> Result<SocketAddrV4, Error> {
-        if !local.ip().is_unspecified() && !self.is_local(*local.ip()) {
+    pub fn tcp_bind(&mut self, id: tcp::SocketId, local: SocketAddr) -> Result<SocketAddr, Error> {
+        if !local.ip().is_unspecified() && !self.is_local(local.ip()) {
             return Err(Error::AddressNotAvailable);
         }
         self.tcp.bind(id, local)
@@ -766,50 +747,36 @@ impl Stack {
         self.tcp.listen(id, backlog)
     }
 
-    pub fn tcp_accept(
-        &mut self,
-        id: tcp::SocketId,
-    ) -> Result<(tcp::SocketId, SocketAddrV4), Error> {
+    pub fn tcp_accept(&mut self, id: tcp::SocketId) -> Result<(tcp::SocketId, SocketAddr), Error> {
         self.tcp.accept(id)
     }
 
-    /// Start connecting a TCP socket to `remote`: from loopback to this host's addresses, including the unspecified one, as on Linux, and otherwise from the interface, directly or through its gateway.
+    /// Start connecting a TCP socket to `remote`: from loopback to this host's addresses, including the unspecified address of either family, as on Linux, and otherwise from the interface, directly or through a router.
     pub fn tcp_connect(
         &mut self,
         id: tcp::SocketId,
-        remote: SocketAddrV4,
+        remote: SocketAddr,
         now: u64,
         sink: &mut impl FrameSink,
     ) -> Result<(), Error> {
         if remote.port() == 0 {
             return Err(Error::InvalidDestination);
         }
-        let remote = if remote.ip().is_unspecified() {
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, remote.port())
+        let remote = SocketAddr::new(here(remote.ip()), remote.port());
+        let bound = self.tcp.local_address(id)?.map(|bound| bound.ip());
+        let (source, segment_limit) = if self.is_local(remote.ip()) {
+            // From loopback's own address, or else from the address connected to, so that the connection stays on this host.
+            let source = if remote.ip().is_loopback() {
+                loopback(remote.ip())
+            } else {
+                remote.ip()
+            };
+            (source, LOOPBACK_SEGMENT_LIMIT)
+        } else if bound.is_some_and(|bound| bound.is_loopback()) {
+            return Err(Error::Unreachable);
         } else {
-            remote
-        };
-        let bound = self.tcp.local_address(id)?.map(|bound| *bound.ip());
-        let (source, segment_limit) = if self.is_local(*remote.ip()) {
-            (
-                if remote.ip().is_loopback() {
-                    Ipv4Addr::LOCALHOST
-                } else {
-                    *remote.ip()
-                },
-                LOOPBACK_SEGMENT_LIMIT,
-            )
-        } else {
-            match self.interface {
-                Some(interface)
-                    if !bound.is_some_and(|bound| bound.is_loopback())
-                        && (interface.address.contains(address(*remote.ip()))
-                            || interface.gateway.is_some()) =>
-                {
-                    (ip(interface.address.address), SEGMENT_LIMIT)
-                }
-                _ => return Err(Error::Unreachable),
-            }
+            let source = self.route_source(remote.ip()).ok_or(Error::Unreachable)?;
+            (source, self.segment_limit(remote.ip()))
         };
         self.tcp(now, sink, |tcp, emit| {
             tcp.connect(id, remote, source, segment_limit, now, emit)
@@ -820,11 +787,11 @@ impl Stack {
         self.tcp.connected(id)
     }
 
-    pub fn tcp_local_address(&self, id: tcp::SocketId) -> Result<Option<SocketAddrV4>, Error> {
+    pub fn tcp_local_address(&self, id: tcp::SocketId) -> Result<Option<SocketAddr>, Error> {
         self.tcp.local_address(id)
     }
 
-    pub fn tcp_peer_address(&self, id: tcp::SocketId) -> Result<SocketAddrV4, Error> {
+    pub fn tcp_peer_address(&self, id: tcp::SocketId) -> Result<SocketAddr, Error> {
         self.tcp.peer_address(id)
     }
 
@@ -1007,7 +974,16 @@ impl Stack {
             if header.destination == interface.mac
                 || crate::ipv6::is_multicast_mac(header.destination)
             {
-                self.receive_ipv6(&interface, header.source, payload, true, now, sink, wakers);
+                self.receive_ipv6(
+                    &interface,
+                    header.source,
+                    payload,
+                    true,
+                    verified,
+                    now,
+                    sink,
+                    wakers,
+                );
             }
             return;
         }
@@ -1039,6 +1015,7 @@ impl Stack {
                 &interface,
                 header.source,
                 packet,
+                false,
                 false,
                 now,
                 sink,
@@ -1134,7 +1111,11 @@ impl Stack {
             if let Some((udp, data)) = (if verified {
                 udp::Header::parse_verified(payload)
             } else {
-                udp::Header::parse(header.source, header.destination, payload)
+                udp::Header::parse(
+                    ip(header.source).into(),
+                    ip(header.destination).into(),
+                    payload,
+                )
             }) && udp.destination_port == dhcp::CLIENT_PORT
             {
                 let event = self
@@ -1180,37 +1161,90 @@ impl Stack {
                 });
             }
             ipv4::PROTOCOL_UDP => {
-                let Some((udp, data)) = (if verified {
+                let (source, destination) =
+                    (ip(header.source).into(), ip(header.destination).into());
+                self.receive_transport(
+                    header.protocol,
+                    source,
+                    destination,
+                    payload,
+                    verified,
+                    now,
+                    sink,
+                    wakers,
+                );
+            }
+            ipv4::PROTOCOL_TCP if !broadcast => {
+                let (source, destination) =
+                    (ip(header.source).into(), ip(header.destination).into());
+                self.receive_transport(
+                    header.protocol,
+                    source,
+                    destination,
+                    payload,
+                    verified,
+                    now,
+                    sink,
+                    wakers,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Handle a UDP datagram or TCP segment, `protocol`, from `source` to `destination`, of either family: queueing a datagram on its socket, adding its readers' wakers to `wakers`, or handing a segment to TCP. Its checksum is verified unless `verified`. Over IPv6, a datagram must have a checksum (RFC 8200, section 8.1).
+    #[allow(clippy::too_many_arguments)]
+    fn receive_transport(
+        &mut self,
+        protocol: u8,
+        source: IpAddr,
+        destination: IpAddr,
+        payload: &[u8],
+        verified: bool,
+        now: u64,
+        sink: &mut impl FrameSink,
+        wakers: &mut Vec<Waker>,
+    ) {
+        match protocol {
+            ipv4::PROTOCOL_UDP => {
+                if source.is_ipv6() && payload.get(6..8) == Some(&[0, 0]) {
+                    self.dropped += 1;
+                    return;
+                }
+                let parsed = if verified {
                     udp::Header::parse_verified(payload)
                 } else {
-                    udp::Header::parse(header.source, header.destination, payload)
-                }) else {
+                    udp::Header::parse(source, destination, payload)
+                };
+                let Some((udp, data)) = parsed else {
                     return;
                 };
                 let datagram = Datagram {
-                    source: SocketAddrV4::new(ip(header.source), udp.source_port),
+                    source: SocketAddr::new(source, udp.source_port),
                     payload: data.to_vec(),
                 };
-                match self.sockets.deliver(
-                    SocketAddrV4::new(ip(header.destination), udp.destination_port),
-                    datagram,
-                ) {
+                match self
+                    .sockets
+                    .deliver(SocketAddr::new(destination, udp.destination_port), datagram)
+                {
                     Some(woken) => wakers.extend(woken),
                     None => self.dropped += 1,
                 }
             }
-            ipv4::PROTOCOL_TCP if !broadcast => {
-                let Some((segment, data)) = (if verified {
+            ipv4::PROTOCOL_TCP => {
+                let parsed = if verified {
                     tcp::Header::parse_verified(payload)
                 } else {
-                    tcp::Header::parse(header.source, header.destination, payload)
-                }) else {
+                    tcp::Header::parse(source, destination, payload)
+                };
+                let Some((segment, data)) = parsed else {
                     return;
                 };
-                let local = SocketAddrV4::new(ip(header.destination), segment.destination_port);
-                let remote = SocketAddrV4::new(ip(header.source), segment.source_port);
+                let local = SocketAddr::new(destination, segment.destination_port);
+                let remote = SocketAddr::new(source, segment.source_port);
+                let limit = self.segment_limit(source);
                 self.tcp(now, sink, |tcp, emit| {
-                    tcp.receive(local, remote, &segment, data, SEGMENT_LIMIT, now, emit)
+                    tcp.receive(local, remote, &segment, data, limit, now, emit)
                 });
             }
             _ => {}
@@ -1261,6 +1295,7 @@ impl Stack {
 }
 
 mod ipv6;
+mod link;
 
 #[cfg(test)]
 mod tests;

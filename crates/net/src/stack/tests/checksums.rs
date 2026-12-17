@@ -63,7 +63,7 @@ fn leaves_checksums_to_a_device_that_computes_them() {
     stack
         .tcp_connect(client, socket_address(PEER_ADDRESS, 80), 0, &mut device)
         .unwrap();
-    let (id, _) = bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    let (id, _) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
     stack
         .send_udp(
             id,
@@ -82,12 +82,14 @@ fn leaves_checksums_to_a_device_that_computes_them() {
     let packet = &syn.0[ethernet::HEADER_LENGTH..];
     let header = ipv4::Header::parse(packet).unwrap();
     let segment = &packet[header.header_length..header.total_length];
-    assert!(crate::tcp::Header::parse(header.source, header.destination, segment).is_none());
+    assert!(
+        crate::tcp::Header::parse(v4(header.source), v4(header.destination), segment).is_none()
+    );
     assert_eq!(
         segment[16..18],
         checksum::pseudo_header(
-            OUR_ADDRESS.0,
-            PEER_ADDRESS.0,
+            v4(OUR_ADDRESS),
+            v4(PEER_ADDRESS),
             ipv4::PROTOCOL_TCP,
             segment.len()
         )
@@ -98,8 +100,8 @@ fn leaves_checksums_to_a_device_that_computes_them() {
     let packet = &datagram[ethernet::HEADER_LENGTH..];
     let header = ipv4::Header::parse(packet).unwrap();
     let (_, payload) = udp::Header::parse(
-        header.source,
-        header.destination,
+        v4(header.source),
+        v4(header.destination),
         &packet[header.header_length..header.total_length],
     )
     .unwrap();
@@ -136,8 +138,8 @@ fn completes_the_checksums_of_what_waits_for_a_neighbor() {
 fn trusts_checksums_that_a_device_verified() {
     let mut stack = neighborly_stack();
     let mut frames = Frames::default();
-    listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
-    let (receiver, _) = bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7));
+    listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 80));
+    let (receiver, _) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 7));
     // Frames whose checksums are wrong, or were left for this host's device to complete.
     let mut opening = tcp_frame(&syn(80), &[]);
     let mut datagram = udp_frame(socket_address(OUR_ADDRESS, 7), b"unchecked");

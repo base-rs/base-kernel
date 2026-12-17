@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! `base-scheduler-conformance` datagram, stream and address resolution suites, run against `KernelSelector` in a base-kernel image over loopback, and `KernelSelector`'s own cases.
+//! `base-scheduler-conformance` datagram, stream and address resolution suites, run against `KernelSelector` in a base-kernel image over loopback, over IPv4 and over IPv6, and `KernelSelector`'s own cases.
 //!
 //! The target aborts on panic, so each case boots on its own; see `conformance.sh`.
 
@@ -23,13 +23,30 @@ fn scheduler() -> Scheduler {
 }
 
 fn run_datagram_case(test: impl AsyncFnOnce(&Scheduler, &KernelSocket, &KernelSocket)) {
+    run_datagram_case_in(SocketDomain::Ipv4, test);
+}
+
+fn run_datagram_case6(test: impl AsyncFnOnce(&Scheduler, &KernelSocket, &KernelSocket)) {
+    run_datagram_case_in(SocketDomain::Ipv6, test);
+}
+
+/// A fresh pair of datagram sockets of `domain`, bound to its loopback address.
+fn run_datagram_case_in(
+    domain: SocketDomain,
+    test: impl AsyncFnOnce(&Scheduler, &KernelSocket, &KernelSocket),
+) {
     let scheduler = scheduler();
     let never = Cancellation::never();
-    let local: SocketAddress = "127.0.0.1:0".parse().unwrap();
+    let local: SocketAddress = match domain {
+        SocketDomain::Ipv4 => "127.0.0.1:0",
+        SocketDomain::Ipv6 => "[::1]:0",
+    }
+    .parse()
+    .unwrap();
     scheduler.block_on(async {
         let open = || {
             scheduler.socket_open(
-                SocketDomain::Ipv4,
+                domain,
                 SocketType::Datagram,
                 Some(SocketProtocol::Udp),
                 &never,
@@ -61,12 +78,35 @@ mod packet_handles {
     base_scheduler_conformance::socket_packet_io_tests!(run: super::run_datagram_case);
 }
 
+mod datagram6 {
+    base_scheduler_conformance::socket_datagram_tests!(run: super::run_datagram_case6);
+}
+
+mod datagram_poll6 {
+    base_scheduler_conformance::socket_datagram_poll_tests!(run: super::run_datagram_case6);
+}
+
+mod packet_handles6 {
+    base_scheduler_conformance::socket_packet_io_tests!(run: super::run_datagram_case6);
+}
+
 /// A fresh connected pair over loopback: the client, and the server's accepted socket.
 fn run_stream_case(test: impl AsyncFnOnce(&Scheduler, &KernelSocket, &KernelSocket)) {
+    run_stream_case_in(SocketDomain::Ipv4, test);
+}
+
+fn run_stream_case6(test: impl AsyncFnOnce(&Scheduler, &KernelSocket, &KernelSocket)) {
+    run_stream_case_in(SocketDomain::Ipv6, test);
+}
+
+fn run_stream_case_in(
+    domain: SocketDomain,
+    test: impl AsyncFnOnce(&Scheduler, &KernelSocket, &KernelSocket),
+) {
     let scheduler = scheduler();
     scheduler.block_on(async {
         let (client, server) =
-            base_scheduler_conformance::socket::stream_pair(&scheduler, SocketDomain::Ipv4).await;
+            base_scheduler_conformance::socket::stream_pair(&scheduler, domain).await;
         test(&scheduler, &client, &server).await;
         scheduler.socket_close(client).await.unwrap();
         scheduler.socket_close(server).await.unwrap();
@@ -97,6 +137,22 @@ mod stream_messages {
 
 mod stream_message_poll {
     base_scheduler_conformance::socket_message_poll_tests!(run: super::run_stream_case);
+}
+
+mod stream6 {
+    base_scheduler_conformance::socket_tests!(run: super::run_stream_case6);
+}
+
+mod stream_poll6 {
+    base_scheduler_conformance::socket_poll_tests!(run: super::run_stream_case6);
+}
+
+mod stream_messages6 {
+    base_scheduler_conformance::socket_message_tests!(run: super::run_stream_case6);
+}
+
+mod stream_message_poll6 {
+    base_scheduler_conformance::socket_message_poll_tests!(run: super::run_stream_case6);
 }
 
 /// The stream helpers that Native and the readiness selector run outside the generated suites.
@@ -362,6 +418,10 @@ mod resolution {
     mod ipv4 {
         base_scheduler_conformance::address_resolution_ip_tests!(run: super::run_case, domain: base_scheduler::SocketDomain::Ipv4);
     }
+
+    mod ipv6 {
+        base_scheduler_conformance::address_resolution_ip_tests!(run: super::run_case, domain: base_scheduler::SocketDomain::Ipv6);
+    }
 }
 
 /// Signals, raised as the power button and Ctrl-C raise them, with a subscription held throughout, so that none raised with no other subscriber stops the machine.
@@ -501,6 +561,159 @@ mod selector {
             }
             assert_eq!(waiters(&socket), 0, "after being dropped");
             scheduler.socket_close(socket).await.unwrap();
+            scheduler.shutdown().await;
+        });
+    }
+
+    /// An IPv6 socket bound to `[::]` serves IPv4 peers too, naming them by IPv4-mapped addresses, as a dual-stack socket on Linux does; an IPv4 socket sees them as they are.
+    #[test]
+    fn dual_stack_sockets_map_ipv4_peers() {
+        use base_scheduler::{
+            SocketAccept, SocketConnect, SocketListen, SocketLocalAddress, SocketPacketWriter,
+            SocketPacketWriting, SocketPeerAddress,
+        };
+        use std::net::{Ipv4Addr, SocketAddrV6};
+        let mapped = |address: SocketAddress| match address {
+            SocketAddress::V4(address) => SocketAddress::V6(SocketAddrV6::new(
+                address.ip().to_ipv6_mapped(),
+                address.port(),
+                0,
+                0,
+            )),
+            address => address,
+        };
+        let scheduler = scheduler();
+        let never = Cancellation::never();
+        scheduler.block_on(async {
+            // TCP: an IPv6 listener accepts an IPv4 client.
+            let listener = scheduler
+                .socket_open(SocketDomain::Ipv6, SocketType::Stream, None, &never)
+                .await
+                .unwrap();
+            scheduler
+                .socket_bind(&listener, "[::]:0".parse().unwrap(), &never)
+                .await
+                .unwrap();
+            scheduler.socket_listen(&listener, 4, &never).await.unwrap();
+            let SocketAddress::V6(listening) = scheduler.socket_local_address(&listener).unwrap()
+            else {
+                panic!("an IPv6 socket's address is IPv6");
+            };
+            let client = scheduler
+                .socket_open(SocketDomain::Ipv4, SocketType::Stream, None, &never)
+                .await
+                .unwrap();
+            let server_address = SocketAddress::V4(std::net::SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                listening.port(),
+            ));
+            scheduler
+                .socket_connect(&client, server_address, &never)
+                .await
+                .unwrap();
+            let (server, peer) = scheduler.socket_accept(&listener, &never).await.unwrap();
+            let client_address = scheduler.socket_local_address(&client).unwrap();
+            assert!(client_address.is_ipv4());
+            assert_eq!(peer, mapped(client_address));
+            assert_eq!(
+                scheduler.socket_peer_address(&server).unwrap(),
+                mapped(client_address)
+            );
+            assert_eq!(
+                scheduler.socket_local_address(&server).unwrap(),
+                mapped(server_address)
+            );
+            assert_eq!(
+                scheduler.socket_peer_address(&client).unwrap(),
+                server_address
+            );
+            // UDP: an IPv6 socket hears an IPv4 one, and answers it at the mapped address.
+            let six = scheduler
+                .socket_open(SocketDomain::Ipv6, SocketType::Datagram, None, &never)
+                .await
+                .unwrap();
+            scheduler
+                .socket_bind(&six, "[::]:0".parse().unwrap(), &never)
+                .await
+                .unwrap();
+            let four = scheduler
+                .socket_open(SocketDomain::Ipv4, SocketType::Datagram, None, &never)
+                .await
+                .unwrap();
+            let SocketAddress::V6(hearing) = scheduler.socket_local_address(&six).unwrap() else {
+                panic!("an IPv6 socket's address is IPv6");
+            };
+            let to_six = SocketAddress::V4(std::net::SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                hearing.port(),
+            ));
+            let mut writer = scheduler.socket_packet_writer(&four).unwrap();
+            writer.write(b"four", Some(to_six), &never).await.unwrap();
+            // Sending bound it, to IPv4's wildcard, not IPv6's.
+            let from_four = scheduler.socket_local_address(&four).unwrap();
+            assert!(from_four.is_ipv4());
+            let mut reader = scheduler.socket_packet_reader(&six).unwrap();
+            let mut buffer = [0; 8];
+            let received = reader.read_into(&mut buffer, &never).await.unwrap();
+            assert_eq!(&buffer[..received.bytes], b"four");
+            let sender = received.address.unwrap();
+            assert_eq!(
+                sender,
+                mapped(SocketAddress::V4(std::net::SocketAddrV4::new(
+                    Ipv4Addr::LOCALHOST,
+                    from_four.port()
+                )))
+            );
+            let mut answering = scheduler.socket_packet_writer(&six).unwrap();
+            answering.write(b"six", Some(sender), &never).await.unwrap();
+            let mut hearing = scheduler.socket_packet_reader(&four).unwrap();
+            let received = hearing.read_into(&mut buffer, &never).await.unwrap();
+            assert_eq!(&buffer[..received.bytes], b"six");
+            assert_eq!(received.address, Some(to_six));
+            for socket in [listener, client, server, six, four] {
+                scheduler.socket_close(socket).await.unwrap();
+            }
+            scheduler.shutdown().await;
+        });
+    }
+
+    /// Addresses of the other family are refused, rather than taken for something else.
+    #[test]
+    fn refuses_addresses_of_the_other_family() {
+        use base_scheduler::SocketConnect;
+        let scheduler = scheduler();
+        let never = Cancellation::never();
+        scheduler.block_on(async {
+            for (domain, kind, address) in [
+                (SocketDomain::Ipv4, SocketType::Datagram, "[::1]:7"),
+                (SocketDomain::Ipv6, SocketType::Datagram, "127.0.0.1:7"),
+                (SocketDomain::Ipv4, SocketType::Stream, "[::1]:7"),
+            ] {
+                let socket = scheduler
+                    .socket_open(domain, kind, None, &never)
+                    .await
+                    .unwrap();
+                let error = scheduler
+                    .socket_bind(&socket, address.parse().unwrap(), &never)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    std::io::Error::from(error).kind(),
+                    std::io::ErrorKind::InvalidInput,
+                    "{address}"
+                );
+                if kind == SocketType::Stream {
+                    let error = scheduler
+                        .socket_connect(&socket, address.parse().unwrap(), &never)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        std::io::Error::from(error).kind(),
+                        std::io::ErrorKind::InvalidInput
+                    );
+                }
+                scheduler.socket_close(socket).await.unwrap();
+            }
             scheduler.shutdown().await;
         });
     }

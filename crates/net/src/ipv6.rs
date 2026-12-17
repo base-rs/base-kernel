@@ -99,10 +99,7 @@ impl core::fmt::Display for Prefix {
 
 /// The checksum of an upper-layer message of `next`, such as ICMPv6, from `source` to `destination`, over its pseudo-header (RFC 8200, section 8.1) and `message`, whose checksum field is zero, or holds a correct checksum, when the result is zero.
 pub fn checksum(source: Ipv6Addr, destination: Ipv6Addr, next: u8, message: &[u8]) -> u16 {
-    let mut sum = checksum::add(0, &source.octets());
-    sum = checksum::add(sum, &destination.octets());
-    sum = checksum::add(sum, &(message.len() as u32).to_be_bytes());
-    sum = checksum::add(sum, &[0, 0, 0, next]);
+    let sum = checksum::pseudo_sum(source.into(), destination.into(), next, message.len());
     checksum::finish(checksum::add(sum, message))
 }
 

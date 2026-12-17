@@ -15,7 +15,7 @@ pub(super) fn effects(stack: &mut Stack) -> (Vec<Waker>, Vec<Owner>) {
     (wakers, released)
 }
 
-pub(super) fn listener(stack: &mut Stack, address: SocketAddrV4) -> (TcpId, SocketAddrV4) {
+pub(super) fn listener(stack: &mut Stack, address: SocketAddr) -> (TcpId, SocketAddr) {
     let id = stack.tcp_open();
     let local = stack.tcp_bind(id, address).unwrap();
     stack.tcp_listen(id, 8).unwrap();
@@ -238,12 +238,12 @@ fn refuses_connections_to_ports_nobody_listens_on() {
         .unwrap();
     assert_eq!(stack.tcp_connected(client), Err(Error::ConnectionRefused));
     // The unspecified address means this host.
-    let (listening, local) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    let (listening, local) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
     let other = stack.tcp_open();
     stack
         .tcp_connect(
             other,
-            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local.port()),
+            v4_socket(Ipv4Addr::UNSPECIFIED, local.port()),
             0,
             &mut frames,
         )
@@ -264,7 +264,7 @@ fn holds_connections_to_the_backlog_and_takes_more_as_they_retry() {
         "listening binds an unbound socket"
     );
     stack.tcp_listen(listening, 0).unwrap();
-    let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, local.port());
+    let local = v4_socket(Ipv4Addr::LOCALHOST, local.port());
     let first = stack.tcp_open();
     stack.tcp_connect(first, local, 0, &mut frames).unwrap();
     let second = stack.tcp_open();
@@ -292,7 +292,7 @@ fn resets_the_connections_nobody_accepted_when_the_listener_closes() {
     assert_eq!(read(&mut stack, client, 8), Err(Error::ConnectionReset));
     // A connection being established is abandoned too: a listener that never answers keeps it half open.
     let mut network = routed_stack();
-    let (listening, _) = listener(&mut network, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    let (listening, _) = listener(&mut network, v4_socket(Ipv4Addr::UNSPECIFIED, 80));
     network.receive(&tcp_frame(&syn(80), &[]), 0, &mut frames, &mut Vec::new());
     network.tcp_close(listening, 0, &mut frames).unwrap();
     assert_eq!(
@@ -306,7 +306,7 @@ fn resets_the_connections_nobody_accepted_when_the_listener_closes() {
 fn hands_on_a_connection_reset_before_it_is_accepted() {
     let mut stack = neighborly_stack();
     let mut frames = Frames::default();
-    let (listening, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    let (listening, _) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 80));
     stack.receive(&tcp_frame(&syn(80), &[]), 0, &mut frames, &mut Vec::new());
     let (syn_ack, _) = sent_tcp(&frames.sent[0]);
     let ack = Header {
@@ -350,10 +350,7 @@ fn rejects_operations_that_do_not_fit_the_socket() {
     );
     assert_eq!(stack.tcp_bind(socket, local), Err(Error::AddressInUse));
     assert_eq!(
-        stack.tcp_bind(
-            socket,
-            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local.port())
-        ),
+        stack.tcp_bind(socket, v4_socket(Ipv4Addr::UNSPECIFIED, local.port())),
         Err(Error::AddressInUse),
         "the wildcard overlaps"
     );
@@ -538,7 +535,7 @@ fn tcp_frame_from(source: Address, header: &Header, payload: &[u8]) -> Vec<u8> {
         length - ipv4::MINIMUM_HEADER_LENGTH,
     );
     let segment = &mut packet[ipv4::MINIMUM_HEADER_LENGTH..];
-    header.write(segment, source, OUR_ADDRESS, &[payload]);
+    header.write(segment, v4(source), v4(OUR_ADDRESS), &[payload]);
     segment[header.length()..].copy_from_slice(payload);
     frame
 }
@@ -549,8 +546,8 @@ pub(super) fn sent_tcp(frame: &[u8]) -> (Header, Vec<u8>) {
     let header = ipv4::Header::parse(packet).unwrap();
     assert_eq!(header.protocol, ipv4::PROTOCOL_TCP);
     let (segment, payload) = Header::parse(
-        header.source,
-        header.destination,
+        v4(header.source),
+        v4(header.destination),
         &packet[header.header_length..header.total_length],
     )
     .unwrap();
@@ -601,7 +598,7 @@ fn connects_to_a_peer_after_resolving_it() {
         Some(SEGMENT_LIMIT as u16)
     );
     let local = stack.tcp_local_address(client).unwrap().unwrap();
-    assert_eq!(*local.ip(), ip(OUR_ADDRESS));
+    assert_eq!(local.ip(), v4(OUR_ADDRESS));
     let syn_ack = Header {
         source_port: 80,
         destination_port: local.port(),
@@ -640,9 +637,9 @@ fn connects_to_a_peer_after_resolving_it() {
 fn accepts_connections_from_the_network() {
     let mut stack = neighborly_stack();
     let mut frames = Frames::default();
-    let (wildcard, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    let (wildcard, _) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 80));
     let (exact, _) = listener(&mut stack, socket_address(OUR_ADDRESS, 8080));
-    let (_, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8081));
+    let (_, _) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 8081));
     let _ = exact;
     stack.receive(&tcp_frame(&syn(80), &[]), 0, &mut frames, &mut Vec::new());
     let (syn_ack, _) = sent_tcp(&frames.sent[0]);
@@ -708,7 +705,7 @@ fn resets_segments_for_nobody() {
         &mut frames,
         &mut Vec::new(),
     );
-    listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 81));
+    listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 81));
     stack.receive(
         &tcp_frame(
             &Header {
@@ -750,7 +747,7 @@ fn drops_segments_it_cannot_route() {
     // Without a gateway, a SYN from off the network cannot be answered.
     let mut stack = Stack::new(Some(interface(None)));
     let mut frames = Frames::default();
-    listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 80));
     stack.receive(
         &tcp_frame_from(Address([192, 0, 2, 1]), &syn(80), &[]),
         0,
@@ -880,7 +877,7 @@ fn keeps_bindings_apart() {
     let mut network = neighborly_stack();
     let idle = network.tcp_open();
     network
-        .tcp_bind(idle, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80))
+        .tcp_bind(idle, v4_socket(Ipv4Addr::UNSPECIFIED, 80))
         .unwrap();
     network.receive(&tcp_frame(&syn(80), &[]), 0, &mut frames, &mut Vec::new());
     assert_eq!(
@@ -907,15 +904,15 @@ fn connects_through_the_gateway_and_to_its_own_address() {
     assert_eq!(&frame[..6], &ROUTER.0, "to the gateway's link address");
     assert_eq!(sent_tcp(frame).0.flags, Flags::SYN);
     // This host's own interface address is reached over loopback, from that address.
-    let (listening, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    let (listening, _) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
     let port = stack.tcp_local_address(listening).unwrap().unwrap().port();
     let local = stack.tcp_open();
     stack
         .tcp_connect(local, socket_address(OUR_ADDRESS, port), 0, &mut frames)
         .unwrap();
     assert_eq!(
-        *stack.tcp_local_address(local).unwrap().unwrap().ip(),
-        ip(OUR_ADDRESS)
+        stack.tcp_local_address(local).unwrap().unwrap().ip(),
+        v4(OUR_ADDRESS)
     );
     assert_eq!(stack.tcp_connected(local), Ok(true));
     assert_eq!(frames.sent.len(), 1);
@@ -925,7 +922,7 @@ fn connects_through_the_gateway_and_to_its_own_address() {
 fn forgets_a_half_open_connection_the_peer_resets() {
     let mut stack = neighborly_stack();
     let mut frames = Frames::default();
-    let (listening, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    let (listening, _) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 80));
     stack.receive(&tcp_frame(&syn(80), &[]), 0, &mut frames, &mut Vec::new());
     stack.receive(
         &tcp_frame(
@@ -1106,7 +1103,7 @@ fn sends_owned_output_before_closing() {
 fn survives_hostile_segments() {
     let mut stack = neighborly_stack();
     let mut frames = Frames::default();
-    let (listening, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    let (listening, _) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 80));
     let hostile = Header {
         options: crate::tcp::Options {
             maximum_segment_size: Some(0),
@@ -1262,7 +1259,7 @@ fn acknowledges_a_new_connections_first_segments_at_once() {
 fn lets_a_new_syn_reopen_addresses_in_time_wait() {
     let mut stack = neighborly_stack();
     let mut frames = Frames::default();
-    let (listening, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    let (listening, _) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 80));
     stack.receive(&tcp_frame(&syn(80), &[]), 0, &mut frames, &mut Vec::new());
     let (syn_ack, _) = sent_tcp(frames.sent.last().unwrap());
     let ack = Header {

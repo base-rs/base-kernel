@@ -5,10 +5,11 @@
 //!
 //! Wakers are returned to the caller rather than woken here, so that the caller can wake them after releasing whatever lock guards the table.
 
+use crate::address;
 use crate::error::Error;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{IpAddr, SocketAddr};
 use core::ops::RangeInclusive;
 use core::task::Waker;
 
@@ -29,13 +30,13 @@ pub struct SocketId {
 /// A received datagram and its sender.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Datagram {
-    pub source: SocketAddrV4,
+    pub source: SocketAddr,
     pub payload: Vec<u8>,
 }
 
 #[derive(Debug, Default)]
 struct Socket {
-    local: Option<SocketAddrV4>,
+    local: Option<SocketAddr>,
     queue: VecDeque<Datagram>,
     queued: usize,
     waiters: Vec<Waker>,
@@ -55,11 +56,6 @@ pub struct UdpSockets {
     by_port: BTreeMap<u16, Vec<u32>>,
     /// The state of the generator choosing ephemeral ports.
     random: u64,
-}
-
-/// Whether a binding of `a` would conflict with one of `b`, on the same port.
-fn overlaps(a: Ipv4Addr, b: Ipv4Addr) -> bool {
-    a == b || a.is_unspecified() || b.is_unspecified()
 }
 
 impl UdpSockets {
@@ -116,35 +112,35 @@ impl UdpSockets {
         Ok(socket.waiters)
     }
 
-    pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddrV4>, Error> {
+    pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
         Ok(self.socket(id)?.local)
     }
 
-    fn port_is_free(&self, address: Ipv4Addr, port: u16) -> bool {
+    fn port_is_free(&self, address: IpAddr, port: u16) -> bool {
         self.by_port.get(&port).is_none_or(|indices| {
             indices.iter().all(|&index| {
                 let bound = self.slots[index as usize]
                     .socket
                     .as_ref()
                     .and_then(|socket| socket.local);
-                bound.is_none_or(|bound| !overlaps(address, *bound.ip()))
+                bound.is_none_or(|bound| !address::overlaps(address, bound.ip()))
             })
         })
     }
 
     /// Bind the socket to `address`, choosing an ephemeral port for port zero. The caller checks that the address is this host's.
-    pub fn bind(&mut self, id: SocketId, address: SocketAddrV4) -> Result<SocketAddrV4, Error> {
+    pub fn bind(&mut self, id: SocketId, address: SocketAddr) -> Result<SocketAddr, Error> {
         if self.socket(id)?.local.is_some() {
             return Err(Error::AddressInUse);
         }
         let port = if address.port() == 0 {
-            self.ephemeral_port(*address.ip())?
-        } else if self.port_is_free(*address.ip(), address.port()) {
+            self.ephemeral_port(address.ip())?
+        } else if self.port_is_free(address.ip(), address.port()) {
             address.port()
         } else {
             return Err(Error::AddressInUse);
         };
-        let local = SocketAddrV4::new(*address.ip(), port);
+        let local = SocketAddr::new(address.ip(), port);
         self.slots[id.index as usize]
             .socket
             .as_mut()
@@ -155,7 +151,7 @@ impl UdpSockets {
     }
 
     /// Choose a free ephemeral port, searching from a random one each time, so that one port does not predict the next (RFC 6056, section 3.3.2).
-    fn ephemeral_port(&mut self, address: Ipv4Addr) -> Result<u16, Error> {
+    fn ephemeral_port(&mut self, address: IpAddr) -> Result<u16, Error> {
         let count = u32::from(EPHEMERAL_PORTS.end() - EPHEMERAL_PORTS.start()) + 1;
         let offset = (self.next_random() % u64::from(count)) as u32;
         for step in 0..count {
@@ -176,23 +172,22 @@ impl UdpSockets {
         z ^ (z >> 31)
     }
 
-    /// Queue `datagram` on the socket bound to `destination`, preferring an exact address over a wildcard. Returns the wakers of its readers, or `None` if no socket receives it, or its queue is full.
-    pub fn deliver(&mut self, destination: SocketAddrV4, datagram: Datagram) -> Option<Vec<Waker>> {
+    /// Queue `datagram` on the socket bound to `destination`, preferring an exact address, then its family's wildcard, then IPv6's taking IPv4 (`address::closeness`). Returns the wakers of its readers, or `None` if no socket receives it, or its queue is full.
+    pub fn deliver(&mut self, destination: SocketAddr, datagram: Datagram) -> Option<Vec<Waker>> {
         let indices = self.by_port.get(&destination.port())?;
-        let bound = |index: &&u32| {
-            self.slots[**index as usize]
-                .socket
-                .as_ref()
-                .and_then(|socket| socket.local)
-        };
-        let index = *indices
+        let index = indices
             .iter()
-            .find(|index| bound(index).is_some_and(|local| local.ip() == destination.ip()))
-            .or_else(|| {
-                indices
-                    .iter()
-                    .find(|index| bound(index).is_some_and(|local| local.ip().is_unspecified()))
-            })?;
+            .filter_map(|&index| {
+                let local = self.slots[index as usize]
+                    .socket
+                    .as_ref()
+                    .and_then(|socket| socket.local)
+                    .expect("`by_port` lists open, bound sockets");
+                address::covers(local.ip(), destination.ip())
+                    .then(|| (address::closeness(local.ip(), destination.ip()), index))
+            })
+            .max_by_key(|&(closeness, _)| closeness)?
+            .1;
         let socket = self.slots[index as usize]
             .socket
             .as_mut()
@@ -280,8 +275,13 @@ mod tests {
         (counter.clone(), Waker::from(counter))
     }
 
-    fn address(octets: [u8; 4], port: u16) -> SocketAddrV4 {
-        SocketAddrV4::new(Ipv4Addr::from(octets), port)
+    fn address(octets: [u8; 4], port: u16) -> SocketAddr {
+        SocketAddr::new(core::net::Ipv4Addr::from(octets).into(), port)
+    }
+
+    fn address6(last: u16, port: u16) -> SocketAddr {
+        let ip = core::net::Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, last);
+        SocketAddr::new(ip.into(), port)
     }
 
     fn datagram(payload: &[u8]) -> Datagram {
@@ -289,6 +289,59 @@ mod tests {
             source: address([10, 0, 0, 1], 9),
             payload: payload.to_vec(),
         }
+    }
+
+    #[test]
+    fn serves_both_families_from_the_ipv6_wildcard() {
+        let mut sockets = UdpSockets::default();
+        let (dual, ipv4, ipv6) = (sockets.open(), sockets.open(), sockets.open());
+        let any6 = SocketAddr::new(core::net::Ipv6Addr::UNSPECIFIED.into(), 53);
+        sockets.bind(dual, any6).unwrap();
+        // Its wildcard covers IPv4's addresses, and IPv6's.
+        assert_eq!(
+            sockets.bind(ipv4, address([0, 0, 0, 0], 53)),
+            Err(Error::AddressInUse)
+        );
+        assert_eq!(
+            sockets.bind(ipv4, address([10, 0, 0, 2], 53)),
+            Err(Error::AddressInUse)
+        );
+        assert_eq!(
+            sockets.bind(ipv6, address6(2, 53)),
+            Err(Error::AddressInUse)
+        );
+        assert!(
+            sockets
+                .deliver(address([10, 0, 0, 2], 53), datagram(b"four"))
+                .is_some()
+        );
+        let from6 = Datagram {
+            source: address6(1, 9),
+            payload: b"six".to_vec(),
+        };
+        assert!(sockets.deliver(address6(2, 53), from6.clone()).is_some());
+        assert_eq!(
+            sockets.take_received(dual).unwrap().unwrap().payload,
+            b"four"
+        );
+        assert_eq!(sockets.take_received(dual).unwrap(), Some(from6));
+        // On another port, IPv4's wildcard and an IPv6 address do not conflict, and each takes its own family, before IPv6's wildcard.
+        sockets.bind(ipv4, address([0, 0, 0, 0], 54)).unwrap();
+        sockets.bind(ipv6, address6(2, 54)).unwrap();
+        assert!(
+            sockets
+                .deliver(address([10, 0, 0, 2], 54), datagram(b"to four"))
+                .is_some()
+        );
+        assert_eq!(
+            sockets.take_received(ipv4).unwrap().unwrap().payload,
+            b"to four"
+        );
+        assert!(
+            sockets
+                .deliver(address6(3, 54), datagram(b"nobody"))
+                .is_none()
+        );
     }
 
     #[test]

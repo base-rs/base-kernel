@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Autoconfigure IPv6 against Linux, without privileges: unshare -rn bench/ipv6.sh [--release]
 #
-# Inside a user and network namespace, boot the `network` example on a tap device of its own, on four CPUs, so that neighbor discovery crosses shards; advertise a prefix to it as a router would (bench/advertise.py); then wait for it to take an address in the prefix, and ping it there and at its link-local address.
+# Inside a user and network namespace, boot the `network` example on a tap device of its own, on four CPUs, so that neighbor discovery crosses shards; advertise a prefix to it as a router would (bench/advertise.py); then wait for it to take an address in the prefix, ping it there and at its link-local address, and echo UDP and TCP through its dual-stack sockets over IPv6, and over IPv4.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile="${1:-}"
@@ -44,4 +44,8 @@ done
 grep -q "$expected" "$log" || { echo "no addresses from the advertisement"; cat "$log"; exit 1; }
 ping -6 -c 3 -i 0.2 -W 2 "$link_local%$tap"
 ping -6 -c 3 -i 0.2 -W 2 "$global"
+python3 -I bench/udp_echo.py "$global" 200
+python3 -I bench/udp_echo.py "$link_local%$tap" 50
+python3 -I bench/tcp_echo.py "$global"
+python3 -I bench/udp_echo.py 10.80.0.2 50
 grep "IPv6" "$log"

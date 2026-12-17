@@ -6,7 +6,8 @@
 use super::Sequence;
 use crate::checksum;
 use crate::field;
-use crate::ipv4::{Address, PROTOCOL_TCP};
+use crate::ipv4::PROTOCOL_TCP;
+use core::net::IpAddr;
 
 /// The length of a header without options.
 pub const HEADER_LENGTH: usize = 20;
@@ -215,12 +216,9 @@ pub struct Header {
 }
 
 /// The checksum over the pseudo-header and `pieces`, which together are the TCP header and payload.
-fn segment_checksum(source: Address, destination: Address, pieces: &[&[u8]]) -> u16 {
+fn segment_checksum(source: IpAddr, destination: IpAddr, pieces: &[&[u8]]) -> u16 {
     let length: usize = pieces.iter().map(|piece| piece.len()).sum();
-    let mut sum = checksum::add(0, &source.0);
-    sum = checksum::add(sum, &destination.0);
-    sum = checksum::add(sum, &[0, PROTOCOL_TCP]);
-    sum = checksum::add(sum, &(length as u16).to_be_bytes());
+    let mut sum = checksum::pseudo_sum(source, destination, PROTOCOL_TCP, length);
     // A piece starting at an odd offset adds its bytes in the other halves of the words: its sum, byte-swapped (RFC 1071, section 2).
     let mut odd = false;
     for piece in pieces {
@@ -242,7 +240,7 @@ impl Header {
     }
 
     /// Parse and verify `segment`, sent from `source` to `destination`, returning its header and payload.
-    pub fn parse(source: Address, destination: Address, segment: &[u8]) -> Option<(Self, &[u8])> {
+    pub fn parse(source: IpAddr, destination: IpAddr, segment: &[u8]) -> Option<(Self, &[u8])> {
         let parsed = Self::parse_verified(segment)?;
         (segment_checksum(source, destination, &[segment]) == 0).then_some(parsed)
     }
@@ -267,13 +265,7 @@ impl Header {
     }
 
     /// Write the header, with its checksum, at the start of `bytes`, which holds at least `length()` bytes, for a segment whose payload is the concatenation of `payload`.
-    pub fn write(
-        &self,
-        bytes: &mut [u8],
-        source: Address,
-        destination: Address,
-        payload: &[&[u8]],
-    ) {
+    pub fn write(&self, bytes: &mut [u8], source: IpAddr, destination: IpAddr, payload: &[&[u8]]) {
         self.write_fields(bytes);
         let header = &mut bytes[..self.length()];
         assert!(payload.len() <= 3, "a payload has at most three pieces");
@@ -289,12 +281,12 @@ impl Header {
     pub fn write_partial(
         &self,
         bytes: &mut [u8],
-        source: Address,
-        destination: Address,
+        source: IpAddr,
+        destination: IpAddr,
         length: usize,
     ) {
         self.write_fields(bytes);
-        let sum = checksum::pseudo_header(source.0, destination.0, PROTOCOL_TCP, length);
+        let sum = checksum::pseudo_header(source, destination, PROTOCOL_TCP, length);
         bytes[16..18].copy_from_slice(&sum.to_be_bytes());
     }
 
@@ -318,8 +310,10 @@ impl Header {
 mod tests {
     use super::*;
 
-    const SOURCE: Address = Address([10, 77, 0, 1]);
-    const DESTINATION: Address = Address([10, 77, 0, 2]);
+    use core::net::Ipv4Addr;
+
+    const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1));
+    const DESTINATION: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2));
 
     fn header(options: Options) -> Header {
         Header {
@@ -340,6 +334,31 @@ mod tests {
             segment.extend_from_slice(piece);
         }
         segment
+    }
+
+    #[test]
+    fn checksums_over_ipv6() {
+        let source = IpAddr::V6(core::net::Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 1));
+        let destination = IpAddr::V6(core::net::Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 2));
+        let sent = header(Options::default());
+        let mut bytes = alloc::vec![0; sent.length()];
+        sent.write(&mut bytes, source, destination, &[b"hello"]);
+        bytes.extend_from_slice(b"hello");
+        assert_eq!(
+            Header::parse(source, destination, &bytes),
+            Some((sent, &b"hello"[..]))
+        );
+        assert_eq!(
+            Header::parse(SOURCE, DESTINATION, &bytes),
+            None,
+            "IPv4's pseudo-header"
+        );
+        // Partially, for a device to complete.
+        let mut partial = alloc::vec![0; sent.length()];
+        sent.write_partial(&mut partial, source, destination, bytes.len());
+        partial.extend_from_slice(b"hello");
+        checksum::complete(&mut partial, 0, CHECKSUM_OFFSET);
+        assert_eq!(partial, bytes);
     }
 
     #[test]
@@ -449,7 +468,7 @@ mod tests {
     fn rejects_corruption_and_bad_lengths() {
         let mut bytes = segment(&header(Options::default()), &[b"x"]);
         assert_eq!(
-            Header::parse(Address([10, 77, 0, 3]), DESTINATION, &bytes),
+            Header::parse(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 3)), DESTINATION, &bytes),
             None,
             "another pseudo-header"
         );

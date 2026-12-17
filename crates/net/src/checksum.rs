@@ -3,6 +3,8 @@
 
 //! The internet checksum (RFC 1071): the ones' complement of the ones' complement sum of 16-bit big-endian words.
 
+use core::net::IpAddr;
+
 /// Add `bytes` to a running ones' complement sum, as 16-bit big-endian words; an odd final byte is padded with zero. Chaining calls sums the concatenation only when every piece but the last has an even length; a piece at an odd offset is summed alone and its sum byte-swapped instead (RFC 1071, section 2).
 ///
 /// The words are summed in the processor's byte order, four bytes at a time into a 64-bit accumulator, which the compiler can vectorize, and folded and swapped into big-endian order once: the ones' complement sum does not depend on byte order but for that swap (RFC 1071, section 2).
@@ -47,13 +49,23 @@ pub fn finish(sum: u32) -> u16 {
     !fold(sum)
 }
 
-/// The folded sum of a TCP or UDP pseudo-header (RFC 9293, section 3.1; RFC 768), for a segment of `length` bytes: what a segment's checksum field holds when a device is to complete the checksum (see `complete`).
-pub fn pseudo_header(source: [u8; 4], destination: [u8; 4], protocol: u8, length: usize) -> u16 {
-    let sum = add(add(0, &source), &destination);
-    fold(add(
-        add(sum, &[0, protocol]),
-        &(length as u16).to_be_bytes(),
-    ))
+/// The running sum of a TCP or UDP pseudo-header, IPv4's (RFC 9293, section 3.1; RFC 768) or IPv6's (RFC 8200, section 8.1), for a segment of `length` bytes from `source` to `destination`, both of one family. The two sum alike, but for the addresses' lengths: IPv6's 32-bit length and next header add as IPv4's 16-bit length and protocol do, for a segment shorter than 64 KiB.
+pub fn pseudo_sum(source: IpAddr, destination: IpAddr, protocol: u8, length: usize) -> u32 {
+    let sum = match (source, destination) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => {
+            add(add(0, &source.octets()), &destination.octets())
+        }
+        (IpAddr::V6(source), IpAddr::V6(destination)) => {
+            add(add(0, &source.octets()), &destination.octets())
+        }
+        _ => panic!("a segment from {source} to {destination} mixes families"),
+    };
+    add(add(sum, &[0, protocol]), &(length as u16).to_be_bytes())
+}
+
+/// The folded sum of a pseudo-header (see `pseudo_sum`): what a segment's checksum field holds when a device is to complete the checksum (see `complete`).
+pub fn pseudo_header(source: IpAddr, destination: IpAddr, protocol: u8, length: usize) -> u16 {
+    fold(pseudo_sum(source, destination, protocol, length))
 }
 
 /// Complete the checksum of the segment at `start` in `frame`, which runs to the frame's end, storing it at `start + offset`, where the segment holds the sum of its pseudo-header: what a device that computes checksums does. A computed zero is stored as all ones, which UDP requires and TCP takes as the same.
@@ -74,6 +86,47 @@ pub fn checksum(bytes: &[u8]) -> u16 {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    #[test]
+    fn sums_pseudo_headers_of_either_family() {
+        use core::net::{Ipv4Addr, Ipv6Addr};
+        // IPv6's pseudo-header as RFC 8200 lays it out: addresses, a 32-bit length, and the next header after three zeros.
+        let (source, destination) = (
+            Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 2),
+        );
+        let mut layout = Vec::new();
+        layout.extend_from_slice(&source.octets());
+        layout.extend_from_slice(&destination.octets());
+        layout.extend_from_slice(&1000_u32.to_be_bytes());
+        layout.extend_from_slice(&[0, 0, 0, 6]);
+        assert_eq!(
+            pseudo_header(source.into(), destination.into(), 6, 1000),
+            fold(add(0, &layout))
+        );
+        // IPv4's: addresses, a zero, the protocol, and a 16-bit length.
+        let (source, destination) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let mut layout = Vec::new();
+        layout.extend_from_slice(&source.octets());
+        layout.extend_from_slice(&destination.octets());
+        layout.extend_from_slice(&[0, 17]);
+        layout.extend_from_slice(&1000_u16.to_be_bytes());
+        assert_eq!(
+            pseudo_header(source.into(), destination.into(), 17, 1000),
+            fold(add(0, &layout))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "mixes families")]
+    fn refuses_to_mix_families() {
+        let _ = pseudo_sum(
+            core::net::Ipv4Addr::LOCALHOST.into(),
+            core::net::Ipv6Addr::LOCALHOST.into(),
+            6,
+            0,
+        );
+    }
 
     #[test]
     fn rfc_1071_example() {

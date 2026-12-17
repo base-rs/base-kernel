@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Send UDP datagrams to an echo server and check every reply: udp_echo.py ADDRESS [COUNT] [PORT].
 
-Each datagram carries its sequence number and a payload of varying size, up to the largest that fits in one unfragmented frame; each must come back intact, from the server's address. Prints the round trips' median and 99th percentile, and exits with status 1 on any loss or mismatch.
+Each datagram carries its sequence number and a payload of varying size, up to the largest that fits in one unfragmented frame, over IPv4 or, for an address with colons, IPv6; each must come back intact, from the server's address. Prints the round trips' median and 99th percentile, and exits with status 1 on any loss or mismatch.
 """
 
 import socket
@@ -9,19 +9,22 @@ import statistics
 import sys
 import time
 
-LARGEST = 1472
+# The largest payload in a 1500-byte frame, after IPv4's or IPv6's header and UDP's.
+LARGEST = {socket.AF_INET: 1472, socket.AF_INET6: 1452}
 
 
 def main():
     address = sys.argv[1]
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
     port = int(sys.argv[3]) if len(sys.argv) > 3 else 7
-    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    largest = LARGEST[family]
+    client = socket.socket(family, socket.SOCK_DGRAM)
     client.settimeout(1.0)
     round_trips = []
     failures = 0
     for sequence in range(count):
-        size = 8 + (sequence * 37) % (LARGEST - 8)
+        size = 8 + (sequence * 37) % (largest - 8)
         payload = sequence.to_bytes(8, "big") + bytes((sequence + index) % 256 for index in range(size - 8))
         start = time.perf_counter()
         client.sendto(payload, (address, port))
@@ -31,7 +34,8 @@ def main():
             failures += 1
             continue
         round_trips.append(time.perf_counter() - start)
-        if reply != payload or source != (address, port):
+        # IPv6's source carries its flow and scope too, the scope apart from its address.
+        if reply != payload or source[:2] != (address.split("%")[0], port):
             failures += 1
     round_trips.sort()
     if round_trips:

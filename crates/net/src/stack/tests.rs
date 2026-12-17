@@ -3,10 +3,12 @@
 
 use super::*;
 use crate::ipv4::Cidr;
+use crate::neighbors::Resolution;
 use crate::neighbors::{ATTEMPTS, LIFETIME, RETRY_INTERVAL};
 use crate::udp_sockets::EPHEMERAL_PORTS;
 use alloc::sync::Arc;
 use alloc::task::Wake;
+use alloc::vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod checksums;
@@ -72,16 +74,68 @@ fn routed_stack() -> Stack {
     Stack::new(Some(interface(Some(GATEWAY))))
 }
 
-fn socket_address(address: Address, port: u16) -> SocketAddrV4 {
-    SocketAddrV4::new(ip(address), port)
+/// `address`, as the TCP and UDP headers take it.
+fn v4(address: Address) -> core::net::IpAddr {
+    ip(address).into()
 }
 
-fn loopback(port: u16) -> SocketAddrV4 {
-    SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+/// An IPv4 socket address.
+fn v4_socket(ip: Ipv4Addr, port: u16) -> SocketAddr {
+    SocketAddr::new(ip.into(), port)
+}
+
+fn socket_address(address: Address, port: u16) -> SocketAddr {
+    v4_socket(ip(address), port)
+}
+
+/// Where a TCP or UDP segment starts in an IPv4 frame, and a UDP datagram's payload in an IPv4 packet.
+const SEGMENT_START: usize = ethernet::HEADER_LENGTH + ipv4::MINIMUM_HEADER_LENGTH;
+const UDP_OFFSET: usize = ipv4::MINIMUM_HEADER_LENGTH;
+const PAYLOAD_OFFSET: usize = UDP_OFFSET + udp::HEADER_LENGTH;
+
+/// Write the IPv4 packet carrying a UDP datagram of `payload` into `packet`, returning its length. If `partial`, the checksum is left for a device to complete.
+fn write_udp_packet(
+    packet: &mut [u8],
+    source: SocketAddr,
+    destination: SocketAddr,
+    payload: &[&[u8]],
+    partial: bool,
+) -> usize {
+    let mut end = PAYLOAD_OFFSET;
+    for piece in payload {
+        packet[end..end + piece.len()].copy_from_slice(piece);
+        end += piece.len();
+    }
+    let header = udp::Header {
+        source_port: source.port(),
+        destination_port: destination.port(),
+    };
+    let segment = &mut packet[UDP_OFFSET..end];
+    if partial {
+        header.write_partial(segment, source.ip(), destination.ip());
+    } else {
+        header.write(segment, source.ip(), destination.ip());
+    }
+    let address = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => Address(ip.octets()),
+        IpAddr::V6(_) => unreachable!("an IPv4 packet"),
+    };
+    ipv4::Header::write(
+        packet,
+        ipv4::PROTOCOL_UDP,
+        address(source.ip()),
+        address(destination.ip()),
+        end - UDP_OFFSET,
+    );
+    end
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    v4_socket(Ipv4Addr::LOCALHOST, port)
 }
 
 /// A bound socket, and its address.
-fn bound(stack: &mut Stack, address: SocketAddrV4) -> (SocketId, SocketAddrV4) {
+fn bound(stack: &mut Stack, address: SocketAddr) -> (SocketId, SocketAddr) {
     let id = stack.open_udp();
     let local = stack.bind_udp(id, address).unwrap();
     (id, local)
@@ -119,7 +173,7 @@ fn arp_frame(
 }
 
 /// A UDP frame from the peer to `destination`.
-fn udp_frame(destination: SocketAddrV4, payload: &[u8]) -> Vec<u8> {
+fn udp_frame(destination: SocketAddr, payload: &[u8]) -> Vec<u8> {
     let mut frame = vec![0; ethernet::HEADER_LENGTH + PAYLOAD_OFFSET + payload.len()];
     ethernet::Header {
         destination: OURS,
@@ -339,9 +393,8 @@ fn delivers_over_loopback() {
 fn chooses_source_addresses_for_wildcard_bindings() {
     let mut stack = routed_stack();
     let mut frames = Frames::default();
-    let (sender, sender_address) = bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-    let (receiver, receiver_address) =
-        bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    let (sender, sender_address) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
+    let (receiver, receiver_address) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
     for destination in [
         loopback(receiver_address.port()),
         socket_address(OUR_ADDRESS, receiver_address.port()),
@@ -360,7 +413,7 @@ fn chooses_source_addresses_for_wildcard_bindings() {
         let datagram = stack.take_received(receiver).unwrap().unwrap();
         assert_eq!(
             datagram.source,
-            SocketAddrV4::new(*destination.ip(), sender_address.port()),
+            SocketAddr::new(destination.ip(), sender_address.port()),
             "to {destination}"
         );
     }
@@ -556,7 +609,7 @@ fn resolves_neighbors_before_sending() {
             (PEER, OUR_ADDRESS, PEER_ADDRESS)
         );
         let (udp, data) =
-            udp::Header::parse(header.source, header.destination, &frame[34..]).unwrap();
+            udp::Header::parse(v4(header.source), v4(header.destination), &frame[34..]).unwrap();
         assert_eq!(
             (udp.source_port, udp.destination_port, data),
             (4000, 7, payload)
@@ -700,7 +753,7 @@ fn asks_again_on_its_timer() {
 fn receives_datagrams_from_the_device() {
     let mut stack = routed_stack();
     let mut frames = Frames::default();
-    let (receiver, _) = bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7));
+    let (receiver, _) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 7));
     let (_, waker) = waker();
     stack.poll_receive(receiver, &waker).unwrap();
     let mut wakers = Vec::new();
@@ -772,7 +825,7 @@ fn closing_wakes_readers() {
 fn reports_exhausted_ports_when_binding_a_sender() {
     let mut stack = Stack::new(None);
     for _ in EPHEMERAL_PORTS {
-        bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
     }
     let sender = stack.open_udp();
     let result = stack.send_udp(
@@ -879,7 +932,7 @@ fn forgets_neighbors_not_heard_from() {
 fn drops_packets_from_impossible_sources() {
     let mut stack = routed_stack();
     let mut frames = Frames::default();
-    let (receiver, _) = bound(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7));
+    let (receiver, _) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 7));
     for source in [
         Address([127, 0, 0, 1]),
         OUR_ADDRESS,
@@ -953,7 +1006,7 @@ fn treats_the_unspecified_destination_as_this_host_and_rejects_port_zero() {
     let mut frames = Frames::default();
     let (receiver, receiver_address) = bound(&mut stack, loopback(0));
     let sender = stack.open_udp();
-    let unspecified = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, receiver_address.port());
+    let unspecified = v4_socket(Ipv4Addr::UNSPECIFIED, receiver_address.port());
     assert_eq!(
         stack.send_udp(
             sender,

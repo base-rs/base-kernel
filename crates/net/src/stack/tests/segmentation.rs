@@ -89,7 +89,7 @@ fn connected(stack: &mut Stack, device: &mut Segmenting) -> crate::tcp::SocketId
 #[test]
 fn hands_bursts_to_a_device_that_segments() {
     let mut stack = neighborly_stack();
-    stack.set_segmentation(BURST);
+    stack.set_segmentation(BURST, false);
     let mut device = Segmenting::default();
     let client = connected(&mut stack, &mut device);
     stack
@@ -103,6 +103,7 @@ fn hands_bursts_to_a_device_that_segments() {
             offset: crate::tcp::header::CHECKSUM_OFFSET,
             headers: SEGMENT_START + crate::tcp::header::HEADER_LENGTH,
             size: 536,
+            ipv6: false,
         },
         "cut at the peer's segment size, which it did not offer"
     );
@@ -113,7 +114,7 @@ fn hands_bursts_to_a_device_that_segments() {
     );
     assert_eq!(data, &[7; 4096][..]);
     // A connection the peer opens takes the burst too.
-    let (server, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 81));
+    let (server, _) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 81));
     stack.receive(&tcp_frame(&syn(81), &[]), 0, &mut device, &mut Vec::new());
     let (syn_ack, _) = sent_tcp(device.sent.last().unwrap());
     let ack = Header {
@@ -145,7 +146,7 @@ fn hands_bursts_to_a_device_that_segments() {
 #[test]
 fn holds_a_burst_for_a_neighbor_whole() {
     let mut stack = neighborly_stack();
-    stack.set_segmentation(BURST);
+    stack.set_segmentation(BURST, false);
     let mut device = Segmenting::default();
     let client = connected(&mut stack, &mut device);
     // The peer's link address forgotten, the burst waits for it, and so does a segment after it.
@@ -188,7 +189,7 @@ fn holds_a_burst_for_a_neighbor_whole() {
 #[test]
 fn keeps_bursts_off_loopback() {
     let mut stack = Stack::new(None);
-    stack.set_segmentation(BURST);
+    stack.set_segmentation(BURST, false);
     let (listening, local) = listener(&mut stack, loopback(0));
     let client = stack.tcp_open();
     let mut device = Segmenting::default();
@@ -214,6 +215,7 @@ fn refuses_bursts_for_a_sink_that_cannot_cut_them() {
             offset: crate::tcp::header::CHECKSUM_OFFSET,
             headers: SEGMENT_START + crate::tcp::header::HEADER_LENGTH,
             size: 1460,
+            ipv6: false,
         },
         |_| None,
     );
@@ -222,5 +224,5 @@ fn refuses_bursts_for_a_sink_that_cannot_cut_them() {
 #[test]
 #[should_panic(expected = "does not fit an IPv4 packet")]
 fn refuses_bursts_larger_than_a_packet() {
-    Stack::default().set_segmentation(65_535);
+    Stack::default().set_segmentation(65_535, false);
 }
