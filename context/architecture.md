@@ -338,6 +338,31 @@ IPv6 began on the link (`ipv6.rs`, `icmpv6.rs`, `slaac.rs`, `stack/ipv6.rs`). Th
 - Performance: `bench/run.py`, extended to the kernel as a second guest, with the Linux guest as the reference.
 - Inlining: a probe program built with the release profile, whose disassembly is checked so that the fast paths (`Instant::now`, allocation, uncontended lock release, an operation on the current shard) contain no calls into the kernel, as a test that fails when a change stops them inlining.
 
+## Drivers for production performance (proposed)
+
+A proposal, not yet scheduled: to match or beat Linux with `io_uring` in throughput and p99 latency on cloud VMs and KVM hosts, not only on a local tap device with vhost-net, whose host path bounds what any guest can show.
+
+- **GCP: gVNIC.** A native driver gives a direct path to Andromeda, with Toeplitz RSS and TSO; whether gVNIC offers USO is still to be checked. It should use the DQO queue format, not the legacy GQI. Third-generation machine types and later offer only gVNIC, and older ones offer virtio-net too. Which format each machine type offers is still to be checked: older ones may offer only GQI, so the driver may need both. By default the device has a queue per vCPU on third-generation machines, and one per two vCPUs on older ones, but at most 16 per vNIC (64 on a few types, such as C4N, Z4D and Z4M), so a large VM has far fewer queues than vCPUs.
+- **AWS: ENA, with low-latency queues (LLQ).** LLQ writes transmit descriptors and headers through device memory (a write-combined BAR) to the Nitro card, with no host software in the path. Nitro instances offer no virtio device, so the clouds step needs ENA in any case: its admin queue, asynchronous event notifications, and device reset. Whether newer instance types require LLQ is still to be checked, as is how ENA and gVNIC filter multicast, which IPv6's neighbor discovery needs, where the virtio driver negotiates no filter.
+- **KVM hosts.** The guest keeps virtio-net, and the host's backend changes: vhost-user over `AF_XDP`, or a virtio-capable SR-IOV VF through vhost-vdpa, removes the host's `sk_buff`s and vhost-net's scheduling stalls. A VF passed through VFIO instead would need its own driver in the guest (iavf, mlx5), not virtio-net. This is host work. It is first worth building as a benchmark rig, to tell the guest's limits from tap and vhost-net's.
+- **virtio-net, as a fallback.** Proposed: packed rings (`VIRTIO_F_RING_PACKED`), indirect descriptors, RSS (`VIRTIO_NET_F_RSS`), and USO. QEMU offers RSS over a tap with vhost-net only through its eBPF steering program, which needs BPF privileges on the host. Packed rings cut cache misses, but the in-kernel vhost-net is believed not to offer them (to be checked), so they would help only with vhost-user, vDPA or hardware. RSS and zero-copy come first.
+
+Guest work, across these drivers:
+
+- **Zero-copy.** By the current code, the guest copies a received byte two or three times: gathering a frame that spans mergeable buffers, into the connection's buffer, and into the application's. It copies a sent byte twice: into the send buffer, and into the frame. vhost-net copies once more each way. The proposal: receive into a page pool whose pages connections lease, copying segments under a copybreak instead, as Linux's drivers do (ENA's and gVNIC's defaults are believed to be 256 bytes; to be checked), and transmit through scatter-gather chains of indirect descriptors. This is the zero-copy step of the roadmap above.
+- **RSS, and fewer queues than vCPUs.** Program the device's indirection table and key directly. Then each shard could choose its ephemeral ports so that replies hash to its own queue, as Seastar's native stack does. With that, connections a shard starts are not forwarded, even when the device, not a tap, chooses queues; today `p % n` relies on the tap's steering. With fewer queues than vCPUs, shards no longer map one to a CPU.
+- **Handing frames between shards without locks.** Forwarding takes the other shard's lock, so a lock holder that the host preempts stalls other vCPUs (lock-holder preemption). Proposed: per-shard single-producer queues instead. Forwarding is rare on a tap today, so first measure how often it happens under the device's RSS.
+- **UDP for QUIC.** Transmit with USO (`VIRTIO_NET_F_HOST_USO`, UDP GSO; the host's tap needs Linux 6.2 or later). Deliver received datagrams to QUIC in per-flow batches within a selector turn, which works without UDP GRO on the device. This belongs to the QUIC step.
+- **Interrupt moderation and bounded polling.** Bound the receive and transmit work done per turn (`BATCH`, 64 frames, bounds receiving already). Use the device's interrupt coalescing (`VIRTIO_NET_F_NOTF_COAL`, gVNIC's or ENA's moderation) to flatten p99 latency under bursty fan-in. Which virtio backends offer `NOTF_COAL` is still to be checked; it is mainly vDPA and hardware.
+
+The proposed order:
+1. Zero-copy, packed rings, RSS and USO on virtio-net.
+2. Benchmark on KVM with vhost-user over `AF_XDP`.
+3. gVNIC with DQO, and ENA with LLQ.
+4. Per-flow UDP batching for QUIC.
+
+The first release's order stands for now: IPv6, DNS, then the clouds. The clouds step needs working ENA and gVNIC drivers, which are this proposal's starting point. Their performance features, and the rest of the proposal, then go into the zero-copy step and later work, in the order measurements on the clouds' own VMs give.
+
 ## Open questions
 
 - Performance targets for milestones 5–7, relative to the Linux guest; the current baseline is in [the proof of concept's record](hermit.md#measurements).
