@@ -3,10 +3,11 @@
 
 //! One connection's state machine (RFC 9293, section 3.10), with copying send and receive buffers.
 //!
-//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is CUBIC (RFC 9438), or Reno's (RFC 5681), with an initial window of ten segments (RFC 6928), growing only while it limits what is sent (RFC 7661); loss recovery is NewReno's (RFC 6582), or, when both sides offer selective acknowledgments (RFC 2018), follows the SACK scoreboard (RFC 6675); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). Resets and SYNs in a synchronized state are checked as RFC 5961 describes. With keep-alive on, an idle connection probes its peer, and gives up on one that does not answer (RFC 1122, section 4.2.3.6).
+//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is CUBIC (RFC 9438), or Reno's (RFC 5681), with an initial window of ten segments (RFC 6928), growing only while it limits what is sent (RFC 7661), and slow start ends before it overflows a queue (HyStart, as Linux runs it); loss recovery is NewReno's (RFC 6582), or, when both sides offer selective acknowledgments (RFC 2018), follows the SACK scoreboard (RFC 6675); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). The buffers grow as the path needs, as Linux's do: the receive buffer by dynamic right-sizing, to twice what the application reads in a round trip, and the send buffer to twice the congestion window, up to `BUFFER_LIMIT`. Resets and SYNs in a synchronized state are checked as RFC 5961 describes. With keep-alive on, an idle connection probes its peer, and gives up on one that does not answer (RFC 1122, section 4.2.3.6).
 
 use super::cubic::Cubic;
 use super::header::SACK_BLOCKS;
+use super::hystart::{self, HyStart};
 use super::{Flags, Header, Options, SackBlocks, Sequence, Timestamp};
 use crate::Error;
 use alloc::collections::VecDeque;
@@ -34,8 +35,10 @@ const TIMESTAMP_LIFETIME: u64 = 24 * 24 * 3_600 * 1_000_000_000;
 /// The timestamp clock's tick: a millisecond (RFC 7323, section 5.4, asks for one between a millisecond and a second).
 const TIMESTAMP_TICK: u64 = 1_000_000;
 
-/// The send and receive buffers' capacities, in bytes.
+/// The send and receive buffers' capacities at first, in bytes.
 pub const BUFFER: usize = 256 * 1024;
+/// The most the send and receive buffers grow to, in bytes, between Linux's default limits (`tcp_wmem`, 4 MiB, and `tcp_rmem`, 6 MiB) and a little beyond: a window for 100 Mbit/s over 300 ms, or 1 Gbit/s over 30 ms.
+pub const BUFFER_LIMIT: usize = 8 * 1024 * 1024;
 /// The segment size assumed of a peer that does not say (RFC 9293, section 3.7.1).
 pub const DEFAULT_SEGMENT_SIZE: usize = 536;
 /// The retransmission timeout before any round trip is measured (RFC 6298).
@@ -68,6 +71,8 @@ pub const KEEPALIVE_TIME: u64 = 7_200_000_000_000;
 pub const KEEPALIVE_INTERVAL: u64 = 75_000_000_000;
 /// How many keep-alive probes go unanswered before the connection gives up, as Linux's `tcp_keepalive_probes`.
 pub const KEEPALIVE_PROBES: u32 = 9;
+/// How far beyond its capacity the receive buffer may hold data that the window offered, as rounding to the window's scale kept offers that the buffer's room fell short of, before offers are taken back: far more than a peer that sends whole segments makes it hold, a few scale steps.
+const OVERFILL: usize = 64 * 1024;
 /// The initial congestion window, in segments (RFC 6928).
 const INITIAL_SEGMENTS: usize = 10;
 /// The most out-of-order segments held for reassembly.
@@ -143,6 +148,9 @@ pub struct Connection {
     /// The most to hand over in one emitted segment, for a device that cuts it into segments of `segment_size` (TCP segmentation offload); no more than one segment when zero or smaller.
     burst: usize,
     send_buffer: VecDeque<u8>,
+    /// The send buffer's capacity: `BUFFER`, grown as far as the socket table grants towards `send_wanted`, twice the congestion window, as Linux's `tcp_sndbuf_expand`, so that a window's data can wait for acknowledgment while the next is written.
+    send_capacity: usize,
+    send_wanted: usize,
     /// Sending is shut down: a FIN follows the buffered data.
     fin_queued: bool,
     fin_sent: bool,
@@ -163,6 +171,18 @@ pub struct Connection {
     offer_sack: bool,
     sack: bool,
     receive_buffer: VecDeque<u8>,
+    /// The receive buffer's capacity, which the window offers: `BUFFER`, grown as far as the socket table grants towards `receive_wanted`.
+    receive_capacity: usize,
+    /// The capacity dynamic right-sizing asks for, as Linux's `tcp_rcv_space_adjust`: twice what the application read in a round trip, and more while that grows.
+    receive_wanted: usize,
+    /// Bytes the application has read in all; when the current measurement of how fast it reads began, and the count then; and the most it has read in one.
+    read_total: u64,
+    space_since: (u64, u64),
+    space: usize,
+    /// The receiver's estimate of the round trip, by which it measures the application: from the echoes of its timestamps, or, without them, from how long a window takes to arrive, with the measurement under way, its end and its start; and the last echo used, so that each is used once.
+    receive_round_trip: Option<u64>,
+    window_mark: Option<(Sequence, u64)>,
+    receive_echo: u32,
     /// Segments beyond `receive_next`, ordered, waiting for the gap before them to fill, with when each range last grew, counted by `holds`, which orders the SACK blocks that report them.
     out_of_order: Vec<(Sequence, VecDeque<u8>, u64)>,
     holds: u64,
@@ -186,6 +206,8 @@ pub struct Connection {
     timeout: u64,
     smoothed: Option<u64>,
     variation: u64,
+    /// The least round trip measured, against which HyStart judges.
+    least_round_trip: Option<u64>,
     /// The segment being timed: the acknowledgment that covers it, and when it was sent.
     sample: Option<(Sequence, u64)>,
     retransmissions: u32,
@@ -201,6 +223,7 @@ pub struct Connection {
     // Congestion control.
     algorithm: Algorithm,
     cubic: Cubic,
+    hystart: HyStart,
     congestion_window: usize,
     threshold: usize,
     /// Whether the congestion window limited what was last sent, without which it does not grow (RFC 7661; RFC 9438, section 5.8).
@@ -271,10 +294,12 @@ impl Connection {
             segment_limit,
             burst: 0,
             send_buffer: VecDeque::new(),
+            send_capacity: BUFFER,
+            send_wanted: BUFFER,
             fin_queued: false,
             fin_sent: false,
             receive_next: Sequence(0),
-            receive_shift: shift_for(BUFFER),
+            receive_shift: shift_for(BUFFER_LIMIT),
             scaling: false,
             offer_timestamps: true,
             timestamps: false,
@@ -285,6 +310,14 @@ impl Connection {
             offer_sack: true,
             sack: false,
             receive_buffer: VecDeque::new(),
+            receive_capacity: BUFFER,
+            receive_wanted: BUFFER,
+            read_total: 0,
+            space_since: (0, 0),
+            space: 0,
+            receive_round_trip: None,
+            window_mark: None,
+            receive_echo: 0,
             out_of_order: Vec::new(),
             holds: 0,
             fin_at: None,
@@ -299,6 +332,7 @@ impl Connection {
             timeout: INITIAL_TIMEOUT,
             smoothed: None,
             variation: 0,
+            least_round_trip: None,
             sample: None,
             retransmissions: 0,
             probe: false,
@@ -307,6 +341,7 @@ impl Connection {
             quick_acks: QUICK_ACKS,
             algorithm: Algorithm::Cubic,
             cubic: Cubic::default(),
+            hystart: HyStart::default(),
             congestion_window: INITIAL_SEGMENTS * segment_limit.min(DEFAULT_SEGMENT_SIZE),
             threshold: usize::MAX,
             congestion_limited: false,
@@ -469,7 +504,112 @@ impl Connection {
     }
 
     fn receive_window(&self) -> usize {
-        BUFFER - self.receive_buffer.len()
+        self.receive_capacity
+            .saturating_sub(self.receive_buffer.len())
+    }
+
+    /// How much more buffer the connection asks for than it has: receive buffer for dynamic right-sizing, and send buffer for its congestion window.
+    pub fn growth(&self) -> usize {
+        self.receive_wanted - self.receive_capacity + self.send_wanted - self.send_capacity
+    }
+
+    /// Grow the buffers by `bytes` in all, which the socket table grants from its budget, the receive buffer first; asking for no more until they want more again.
+    pub fn grant(&mut self, bytes: usize) {
+        let receive = bytes.min(self.receive_wanted - self.receive_capacity);
+        self.receive_capacity += receive;
+        self.send_capacity += (bytes - receive).min(self.send_wanted - self.send_capacity);
+        self.receive_wanted = self.receive_capacity;
+        self.send_wanted = self.send_capacity;
+    }
+
+    /// How far the buffers have grown beyond `BUFFER` each, which counts against the socket table's budget.
+    pub fn grown(&self) -> usize {
+        self.receive_capacity + self.send_capacity - 2 * BUFFER
+    }
+
+    /// What is left of the window the last acknowledgment offered, whose right edge never moves back (RFC 9293, section 3.8.6.2.2), though data arriving, or rounding the window to its scale, would move it: a sender may have filled it already, and a window taken back from under it would refuse that data, and then, closed, its acknowledgments, whose sequence numbers lie beyond. Kept, as Linux keeps it, even beyond the receive buffer's end; unless the buffer already holds `OVERFILL` beyond it, which only a peer that sends tiny segments to make the edge creep, a scale's step at a time, could make it hold.
+    fn promised(&self) -> usize {
+        let edge = self.last_acknowledgment + self.advertised as u32;
+        if self.advertised > 0
+            && edge > self.receive_next
+            && self.receive_buffer.len() < self.receive_capacity + OVERFILL
+        {
+            (edge - self.receive_next) as usize
+        } else {
+            0
+        }
+    }
+
+    /// The window that segments may fill: the room in the receive buffer, or, if more, what is left of the window offered.
+    fn offered(&self) -> usize {
+        self.receive_window().max(self.promised())
+    }
+
+    /// The window field for a segment whose windows are shifted by `shift`: the room in the receive buffer, rounded down to the scale; unless that would take back some of what was offered, when what is left of that is, rounded up, as Linux's `tcp_select_window`.
+    fn window_field(&self, shift: u8) -> usize {
+        let kept = self.promised().div_ceil(1 << shift);
+        (self.receive_window() >> shift)
+            .max(kept)
+            .min(usize::from(u16::MAX))
+    }
+
+    /// A sample of the round trip, as the receiver sees it: one measured by a window's arrival only bounds it from above, so only a smaller one is taken, as on Linux (`tcp_rcv_rtt_update`).
+    fn sample_receive(&mut self, round_trip: u64, by_window: bool) {
+        self.receive_round_trip = Some(match self.receive_round_trip {
+            None => round_trip,
+            Some(estimate) if by_window => estimate.min(round_trip),
+            Some(estimate) => (7 * estimate + round_trip) / 8,
+        });
+    }
+
+    /// Measure the receiver's round trip as data arrives in order at `now`, in a segment of `length` bytes with `segment`'s timestamp: by the echo of this side's timestamp in a full segment, which the peer sent on the acknowledgment that carried it; or, without timestamps, by how long a window takes to arrive, which is at least a round trip.
+    fn measure_receive(&mut self, segment: &Header, length: usize, now: u64) {
+        if let Some(timestamp) = segment.options.timestamp.filter(|_| self.timestamps) {
+            let ticks = self.timestamp(now).wrapping_sub(timestamp.echo);
+            if timestamp.echo != 0
+                && timestamp.echo != self.receive_echo
+                && length >= self.segment_size
+                && (ticks as i32) >= 0
+                && u64::from(ticks) * TIMESTAMP_TICK <= MAXIMUM_TIMEOUT
+            {
+                self.receive_echo = timestamp.echo;
+                // Under a tick is a tick, as on Linux.
+                self.sample_receive(u64::from(ticks.max(1)) * TIMESTAMP_TICK, false);
+            }
+            return;
+        }
+        match self.window_mark {
+            Some((end, start)) if self.receive_next >= end => {
+                self.sample_receive(now.saturating_sub(start), true)
+            }
+            Some(_) => return,
+            None => {}
+        }
+        self.window_mark = Some((self.receive_next + self.receive_window() as u32, now));
+    }
+
+    /// Dynamic right-sizing (Linux's `tcp_rcv_space_adjust`): once a round trip, measure how much the application read; if more than ever before, want a buffer of twice that and a margin of segments, so that a sender in slow start can double its window, and more in proportion as the rate grew.
+    fn adjust_receive_space(&mut self, now: u64) {
+        // Until the receiver has a round trip, nothing is measured: what was read before it does not count towards the first.
+        let Some(round_trip) = self.receive_round_trip else {
+            self.space_since = (now, self.read_total);
+            return;
+        };
+        if now.saturating_sub(self.space_since.0) < round_trip {
+            return;
+        }
+        let read = (self.read_total - self.space_since.1) as usize;
+        if read > self.space {
+            let mut wanted = 2 * read + 16 * self.segment_size;
+            if let Some(more) =
+                (2 * wanted.min(BUFFER_LIMIT) * (read - self.space)).checked_div(self.space)
+            {
+                wanted += more;
+            }
+            self.receive_wanted = self.receive_wanted.max(wanted.min(BUFFER_LIMIT));
+            self.space = read;
+        }
+        self.space_since = (now, self.read_total);
     }
 
     // Reading and writing.
@@ -511,6 +651,7 @@ impl Connection {
         }
         if !peek {
             self.receive_buffer.drain(..copied);
+            self.read_total += copied as u64;
             // Advertise the opened window once it has grown enough to be worth a segment (RFC 1122, section 4.2.3.3); and, as Linux does, acknowledge at once data whose acknowledgment was delayed once the reader has taken it all, since the sender may be waiting for it.
             let opened = self.receive_window() - self.advertised.min(self.receive_window())
                 >= (BUFFER / 2).min(self.segment_size);
@@ -527,7 +668,7 @@ impl Connection {
         match self.state {
             _ if self.error.is_some() || self.fin_queued => true,
             State::SynSent | State::SynReceived => false,
-            State::Established | State::CloseWait => self.send_buffer.len() < BUFFER,
+            State::Established | State::CloseWait => self.send_buffer.len() < self.send_capacity,
             _ => true,
         }
     }
@@ -546,7 +687,7 @@ impl Connection {
             State::Established | State::CloseWait => {}
             _ => return Err(Error::BrokenPipe),
         }
-        let room = BUFFER - self.send_buffer.len();
+        let room = self.send_room();
         if room == 0 {
             return Err(Error::WouldBlock);
         }
@@ -564,7 +705,7 @@ impl Connection {
 
     /// Room in the send buffer.
     pub fn send_room(&self) -> usize {
-        BUFFER - self.send_buffer.len()
+        self.send_capacity.saturating_sub(self.send_buffer.len())
     }
 
     /// Send a FIN after the buffered data. Before the handshake has finished, a connection being opened is abandoned.
@@ -667,7 +808,7 @@ impl Connection {
 
     /// Whether a segment of `length` from `sequence` overlaps the receive window (RFC 9293, section 3.10.7.4).
     fn acceptable(&self, sequence: Sequence, length: usize) -> bool {
-        let window = self.receive_window();
+        let window = self.offered();
         let end = self.receive_next + window as u32;
         match (length, window) {
             (0, 0) => sequence == self.receive_next,
@@ -870,10 +1011,27 @@ impl Connection {
     }
 
     /// Grow the congestion window for an acknowledgment of `acknowledged` bytes, outside recovery, if it limited what was sent: in slow start by what was acknowledged, up to a segment (RFC 5681, section 3.1, with RFC 3465's limit), and beyond by the algorithm's increase.
-    fn grow(&mut self, acknowledged: usize, now: u64) {
+    fn grow(&mut self, acknowledged: usize, sample: Option<u64>, now: u64) {
+        self.grow_window(acknowledged, sample, now);
+        self.send_wanted = self
+            .send_wanted
+            .max((2 * self.congestion_window).min(BUFFER_LIMIT));
+    }
+
+    fn grow_window(&mut self, acknowledged: usize, sample: Option<u64>, now: u64) {
         let segment_size = self.segment_size;
         if self.congestion_window < self.threshold {
-            if self.congestion_limited {
+            // HyStart ends slow start as the window reaches the path's bandwidth-delay product: congestion avoidance takes over from the window it reached.
+            if self.hystart.acknowledged(
+                self.unacknowledged,
+                self.high,
+                sample,
+                self.least_round_trip,
+                self.congestion_window >= hystart::LEAST_WINDOW * segment_size,
+                now,
+            ) {
+                self.threshold = self.congestion_window;
+            } else if self.congestion_limited {
                 self.congestion_window += acknowledged.min(segment_size);
             }
             return;
@@ -900,6 +1058,7 @@ impl Connection {
 
     /// A loss, with `flight` bytes in flight: returns the slow start threshold, to half of what was in flight for Reno, to 70% for CUBIC, which remembers the window too.
     fn reduce(&mut self, flight: usize) -> usize {
+        self.hystart.reset();
         match self.algorithm {
             Algorithm::Reno => (flight / 2).max(2 * self.segment_size),
             Algorithm::Cubic => {
@@ -911,6 +1070,10 @@ impl Connection {
 
     /// Update the round-trip estimates with a sample (RFC 6298, section 2).
     fn measure(&mut self, round_trip: u64) {
+        self.least_round_trip = Some(
+            self.least_round_trip
+                .map_or(round_trip, |least| least.min(round_trip)),
+        );
         match self.smoothed {
             None => {
                 self.smoothed = Some(round_trip);
@@ -954,12 +1117,19 @@ impl Connection {
         let segment_size = self.segment_size;
         let advanced = acknowledgment > self.unacknowledged;
         let mut acknowledged = 0;
+        // A round trip for each acknowledgment of new data, from its echo, for HyStart, to the millisecond.
+        let mut sample = None;
         if advanced {
             let echo = segment
                 .options
                 .timestamp
                 .filter(|_| self.timestamps)
                 .map(|timestamp| timestamp.echo);
+            if let Some(echo) = echo.filter(|&echo| echo != 0) {
+                let ticks = self.timestamp(now).wrapping_sub(echo);
+                sample = Some(u64::from(ticks) * TIMESTAMP_TICK)
+                    .filter(|&round_trip| (ticks as i32) >= 0 && round_trip <= MAXIMUM_TIMEOUT);
+            }
             acknowledged = self.acknowledge(acknowledgment, echo, now);
         }
         // The SACK blocks, beyond the cumulative acknowledgment as it now stands.
@@ -983,7 +1153,7 @@ impl Connection {
                 }
                 // With SACK, the scoreboard says what is lost, and what is in flight.
                 Some(_) => {}
-                None => self.grow(acknowledged, now),
+                None => self.grow(acknowledged, sample, now),
             }
             self.duplicates = 0;
         }
@@ -1076,7 +1246,7 @@ impl Connection {
                 sequence = self.receive_next;
             }
             let room = self
-                .receive_window()
+                .offered()
                 .saturating_sub((sequence - self.receive_next) as usize);
             data = &data[..data.len().min(room)];
             // Nothing follows the FIN.
@@ -1101,6 +1271,8 @@ impl Connection {
                 self.receive_next = self.receive_next + data.len() as u32;
                 self.unacknowledged_received += data.len();
                 let filled = self.reassemble();
+                self.measure_receive(segment, data.len(), now);
+                self.adjust_receive_space(now);
                 let quick = self.quick_acks > 0;
                 if quick {
                     self.quick_acks -= 1;
@@ -1358,7 +1530,7 @@ impl Connection {
     fn header(&self, sequence: Sequence, flags: Flags, now: u64) -> Header {
         let syn = flags.contains(Flags::SYN);
         let shift = if syn { 0 } else { self.receive_shift };
-        let window = (self.receive_window() >> shift).min(usize::from(u16::MAX));
+        let window = self.window_field(shift);
         let offering = syn && self.state == State::SynSent && self.offer_timestamps;
         let timestamp = (self.timestamps || offering).then(|| Timestamp {
             value: self.timestamp(now),
@@ -1410,13 +1582,12 @@ impl Connection {
     }
 
     fn acknowledged(&mut self) {
+        // The window as the segment just sent offered it, from where it acknowledged.
+        self.advertised = self.window_field(self.receive_shift) << self.receive_shift;
         self.last_acknowledgment = self.receive_next;
         self.ack_pending = false;
         self.ack_deadline = None;
         self.unacknowledged_received = 0;
-        self.advertised = self
-            .receive_window()
-            .min(usize::from(u16::MAX) << self.receive_shift);
     }
 
     /// A segment carrying data was sent, acknowledging what has arrived: but no SACK blocks, which would take its payload's room, so that while data is held beyond a gap, a pending acknowledgment still follows to carry them.
@@ -1779,6 +1950,8 @@ impl Connection {
                 let flight = (self.high - self.unacknowledged) as usize;
                 self.threshold = self.reduce(flight);
                 self.cubic.timed_out();
+                // The path may have changed: HyStart judges against the round trips measured from here, as Linux's `bictcp_reset`.
+                self.least_round_trip = None;
                 self.congestion_window = self.segment_size;
                 self.recovery = None;
                 self.recover = Some(self.high);

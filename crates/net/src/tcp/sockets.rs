@@ -21,6 +21,8 @@ pub use crate::udp_sockets::EPHEMERAL_PORTS;
 
 /// The most connections being established for one listener, apart from its backlog of established ones waiting for `accept`, so that a flood of SYNs cannot take the backlog's place.
 pub const HALF_OPEN_LIMIT: usize = 256;
+/// The most that connections' buffers, in one table, may grow beyond `connection::BUFFER` in all: room for two connections with both buffers at `connection::BUFFER_LIMIT`, or many more grown less far, per shard. A connection grows its receive buffer only while its application reads quickly, and its send buffer only while its peer acknowledges quickly, but either may stop after, so that what it was granted then fills.
+pub const BUFFER_MEMORY: usize = 32 * 1024 * 1024;
 
 /// Output handed over to a socket, owned until it has been copied: any owner of bytes, which its caller can take back by downcasting.
 pub trait Output: Any + Send {
@@ -170,6 +172,9 @@ impl<F: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]], usize) -> bool + ?S
 
 #[derive(Default)]
 pub struct TcpSockets {
+    /// The budget for buffers' growth, if not `BUFFER_MEMORY`; and what the connections have been granted of it, kept as they grow and go, so that a grant costs nothing to count.
+    buffer_memory: Option<usize>,
+    granted: usize,
     slots: Vec<Slot>,
     free: Vec<u32>,
     /// The slots of the sockets bound to each port, while their handles are open.
@@ -298,6 +303,9 @@ impl TcpSockets {
     fn release_slot(&mut self, index: u32) {
         let slot = &mut self.slots[index as usize];
         let socket = slot.socket.take().expect("a released slot holds a socket");
+        if let Kind::Connection { connection, .. } = &socket.kind {
+            self.granted -= connection.grown();
+        }
         self.released.extend(socket.submissions);
         self.wakers.extend(socket.readers);
         self.wakers.extend(socket.writers);
@@ -868,6 +876,20 @@ impl TcpSockets {
         self.connections.contains_key(&(local, remote))
     }
 
+    /// Grant a connection's buffers the growth they ask for, as far as `BUFFER_MEMORY`, the most that this table's connections' buffers may have grown beyond `BUFFER` in all, allows: so that readers that slow down, or peers that stop acknowledging, after the buffers grew cannot hold more than that between them.
+    fn grant(&mut self, index: u32) {
+        let room = self
+            .buffer_memory
+            .unwrap_or(BUFFER_MEMORY)
+            .saturating_sub(self.granted);
+        let Kind::Connection { connection, .. } = &mut at(&mut self.slots, index).kind else {
+            unreachable!("the caller found a connection");
+        };
+        let granted = connection.growth().min(room);
+        connection.grant(granted);
+        self.granted += granted;
+    }
+
     /// Handle a segment from `remote` to `local`, whose route back carries segments of at most `segment_limit` bytes.
     #[allow(clippy::too_many_arguments)]
     pub fn receive(
@@ -888,6 +910,9 @@ impl TcpSockets {
             };
             if open || !connection.accepts_new_syn(segment) {
                 connection.receive(segment, payload, now);
+                if connection.growth() > 0 {
+                    self.grant(index);
+                }
                 self.transmit(index, now, emit);
                 return;
             }
@@ -1114,6 +1139,31 @@ impl TcpSockets {
             .connections()
             .filter_map(|(_, connection)| connection.next_deadline())
             .min();
+    }
+
+    /// Budget `bytes` for buffers' growth, rather than `BUFFER_MEMORY`.
+    #[cfg(test)]
+    pub(crate) fn budget_buffer_memory(&mut self, bytes: usize) {
+        self.buffer_memory = Some(bytes);
+    }
+
+    /// What the table counts as granted, and what its connections have grown by, which should be the same.
+    #[cfg(test)]
+    pub(crate) fn granted(&self) -> (usize, usize) {
+        let grown = self
+            .connections()
+            .map(|(_, connection)| connection.grown())
+            .sum();
+        (self.granted, grown)
+    }
+
+    /// How far a connection's buffers have grown beyond `connection::BUFFER`.
+    #[cfg(test)]
+    pub(crate) fn grown(&self, id: SocketId) -> usize {
+        find(&self.slots, id)
+            .and_then(|socket| socket.connection())
+            .map(|connection| connection.grown())
+            .expect("a connection")
     }
 
     /// The earliest of the connections' deadlines, found by looking at each.

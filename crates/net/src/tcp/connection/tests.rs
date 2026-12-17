@@ -75,6 +75,15 @@ fn pair_with(timestamps: bool, sack: bool) -> (Connection, Connection) {
     (client, server)
 }
 
+/// Fill `connection`'s receive buffer but for `room` bytes, as though its peer had sent the data, filling the window it was offered, so that nothing of that offer is left to keep.
+fn fill(connection: &mut Connection, room: usize) {
+    let fill = connection.receive_window() - room;
+    connection
+        .receive_buffer
+        .extend(core::iter::repeat_n(0, fill));
+    connection.advertised = 0;
+}
+
 fn read_all(connection: &mut Connection) -> Vec<u8> {
     let mut buffer = vec![0; BUFFER];
     match connection.read([&mut buffer[..]], false) {
@@ -102,7 +111,7 @@ fn shakes_hands_and_negotiates_options() {
     assert_eq!(header.flags, Flags::SYN);
     assert_eq!(header.sequence, CLIENT_ISS);
     assert_eq!(header.options.maximum_segment_size, Some(SEGMENT as u16));
-    assert_eq!(header.options.window_scale, Some(shift_for(BUFFER)));
+    assert_eq!(header.options.window_scale, Some(shift_for(BUFFER_LIMIT)));
     assert_eq!(header.window, u16::MAX, "a SYN's window is not scaled");
     assert_eq!(
         header.options.timestamp,
@@ -139,7 +148,7 @@ fn shakes_hands_and_negotiates_options() {
     assert_eq!(server.smoothed, Some(2_000), "and the SYN-ACK");
     assert_eq!(
         (client.send_shift, server.send_shift),
-        (shift_for(BUFFER), shift_for(BUFFER))
+        (shift_for(BUFFER_LIMIT), shift_for(BUFFER_LIMIT))
     );
     assert!(client.writable() && !client.readable());
 }
@@ -585,8 +594,7 @@ fn probes_a_closed_window_until_it_opens() {
 fn takes_acknowledgments_while_its_own_window_is_closed() {
     let (mut client, mut server) = pair();
     // Fill the server's receive buffer exactly, which a scaled window cannot quite do.
-    let room = server.receive_window();
-    server.receive_buffer.extend(core::iter::repeat_n(0, room));
+    fill(&mut server, 0);
     assert_eq!(server.receive_window(), 0);
     // The server sends data; the client's acknowledgment of it arrives with data the server cannot take.
     server.write([&b"reply"[..]]).unwrap();
@@ -1377,6 +1385,124 @@ fn keeps_alive_only_an_idle_synchronized_connection() {
     opening.set_keepalive(true, 0);
     emitted(&mut opening, 0);
     assert_eq!(opening.next_deadline(), opening.retransmit_deadline);
+}
+
+#[test]
+fn counts_no_reads_from_before_the_first_round_trip_towards_growth() {
+    let millisecond = 1_000_000;
+    let (mut client, mut server) = pair_with(true, true);
+    client.set_nodelay(true);
+    // Small requests, 500 bytes every 100 ms, each read at once, for a minute: no full segment, so no receive round trip, and nothing asked for.
+    let mut now = 0;
+    for _ in 0..600 {
+        now += 100 * millisecond;
+        client.write([&[1; 500][..]]).unwrap();
+        let segments = emitted(&mut client, now);
+        deliver(&mut server, &segments, now + millisecond);
+        read_all(&mut server);
+        deliver(
+            &mut client,
+            &emitted(&mut server, now + millisecond),
+            now + 2 * millisecond,
+        );
+    }
+    assert_eq!(server.receive_round_trip, None);
+    assert_eq!(server.growth(), 0);
+    // Then a full-sized request: the first round trip, from which reads are measured.
+    now += 100 * millisecond;
+    client.write([&vec![1; 2 * SEGMENT][..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, now), now + millisecond);
+    assert!(server.receive_round_trip.is_some());
+    assert_eq!(
+        server.growth(),
+        0,
+        "the minute's reads are not one round trip's"
+    );
+}
+
+#[test]
+fn never_takes_back_the_window_it_offered_nor_offers_beyond_the_buffer() {
+    let (mut client, mut server) = pair();
+    let shift = server.receive_shift;
+    assert_eq!(shift, 8);
+    // An offer of 512 bytes, then a byte: the room, 511, rounds down to 256, which would move the right edge back; what was offered is kept, rounded up.
+    fill(&mut server, 512);
+    server.ack_pending = true;
+    let offer = emitted(&mut server, 0);
+    assert_eq!(usize::from(offer[0].0.window) << shift, 512);
+    client.set_nodelay(true);
+    client.write([&b"x"[..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, 0), 0);
+    server.ack_pending = true;
+    let kept = emitted(&mut server, 0);
+    assert_eq!(usize::from(kept[0].0.window) << shift, 512);
+    // Data up to that edge is taken, a byte beyond the buffer's end; past it, none.
+    let segment = Header {
+        sequence: server.receive_next,
+        acknowledgment: server.high,
+        flags: Flags::ACK,
+        window: client.window_field(client.receive_shift) as u16,
+        ..Header::default()
+    };
+    server.receive(&segment, &[2; 600], 0);
+    assert_eq!(server.receive_buffer.len(), BUFFER + 1);
+    // Full, it offers nothing, whatever was offered before.
+    server.ack_pending = true;
+    assert_eq!(emitted(&mut server, 0)[0].0.window, 0);
+}
+
+#[test]
+fn forgets_the_least_round_trip_on_a_timeout() {
+    // The path may have changed: HyStart judges against round trips measured from here.
+    let (mut client, _) = pair();
+    client.least_round_trip = Some(5);
+    client.write([&b"lost"[..]]).unwrap();
+    emitted(&mut client, 0);
+    client.poll(client.next_deadline().unwrap());
+    assert_eq!(client.least_round_trip, None);
+}
+
+#[test]
+fn takes_what_was_sent_into_its_offer_after_its_buffer_fills() {
+    let (client, mut server) = pair();
+    // Room for 300 bytes: an offer of 256, the scale's step.
+    fill(&mut server, 300);
+    server.ack_pending = true;
+    assert_eq!(emitted(&mut server, 0)[0].0.window, 1);
+    let segment = |server: &Connection| Header {
+        sequence: server.receive_next,
+        acknowledgment: client.receive_next,
+        flags: Flags::ACK,
+        window: 100,
+        ..Header::default()
+    };
+    // The client sends 200 bytes, which leaves the buffer 100 bytes of room, less than a step: the offer of the 56 bytes left is kept, rounded up to a step, rather than taken back.
+    server.receive(&segment(&server), &[1; 200], 0);
+    server.ack_pending = true;
+    assert_eq!(emitted(&mut server, 0)[0].0.window, 1);
+    // Then 150, filling the room and more, as that offer allowed: with none left, what is left of the offer is still kept, rather than taken back from under the 106 bytes the client may have sent after.
+    server.receive(&segment(&server), &[2; 150], 0);
+    assert_eq!(server.receive_window(), 0);
+    server.ack_pending = true;
+    assert_eq!(emitted(&mut server, 0)[0].0.window, 1);
+    server.receive(&segment(&server), &[3; 106], 0);
+    assert_eq!(server.receive_buffer.len(), BUFFER - 300 + 456);
+    // Each acknowledgment rounds up what is left of the offer, which creeps by less than a step; a peer that fills it to its edge, as one sending whole segments does, closes it.
+    server.ack_pending = true;
+    assert_eq!(emitted(&mut server, 0)[0].0.window, 1);
+    let left = server.promised();
+    server.receive(&segment(&server), &vec![4; left], 0);
+    server.ack_pending = true;
+    assert_eq!(emitted(&mut server, 0)[0].0.window, 0);
+    // Overfilled by `OVERFILL`, as only a peer making the edge creep could make it, the buffer keeps no offer: it closes, and takes nothing.
+    fill(&mut server, 0);
+    server.receive_buffer.extend(vec![0; OVERFILL]);
+    server.advertised = 1 << server.receive_shift;
+    server.ack_pending = true;
+    assert_eq!(emitted(&mut server, 0)[0].0.window, 0);
+    let length = server.receive_buffer.len();
+    server.receive(&segment(&server), &[3], 0);
+    assert_eq!(server.receive_buffer.len(), length);
 }
 
 #[test]
@@ -2333,15 +2459,12 @@ fn probes_instead_when_the_window_closes_on_data_in_flight() {
 #[test]
 fn gives_up_probing_for_a_closed_socket() {
     let (mut client, mut server) = pair();
-    let room = server.receive_window();
-    server.receive_buffer.extend(core::iter::repeat_n(0, room));
+    fill(&mut server, 0);
     // The server's window closes; its socket then closes with output it cannot send.
     client.ack_pending = true;
     settle(&mut client, &mut server, 0);
     server.write([&b"never read"[..]]).unwrap();
-    client
-        .receive_buffer
-        .extend(core::iter::repeat_n(0, client.receive_window()));
+    fill(&mut client, 0);
     client.ack_pending = true;
     settle(&mut client, &mut server, 0);
     assert_eq!(server.window, 0);
