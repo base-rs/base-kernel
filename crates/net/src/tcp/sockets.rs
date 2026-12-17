@@ -172,8 +172,9 @@ impl<F: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]], usize) -> bool + ?S
 
 #[derive(Default)]
 pub struct TcpSockets {
-    /// The budget for buffers' growth, if not `BUFFER_MEMORY`.
+    /// The budget for buffers' growth, if not `BUFFER_MEMORY`; and what the connections have been granted of it, kept as they grow and go, so that a grant costs nothing to count.
     buffer_memory: Option<usize>,
+    granted: usize,
     slots: Vec<Slot>,
     free: Vec<u32>,
     /// The slots of the sockets bound to each port, while their handles are open.
@@ -302,6 +303,9 @@ impl TcpSockets {
     fn release_slot(&mut self, index: u32) {
         let slot = &mut self.slots[index as usize];
         let socket = slot.socket.take().expect("a released slot holds a socket");
+        if let Kind::Connection { connection, .. } = &socket.kind {
+            self.granted -= connection.grown();
+        }
         self.released.extend(socket.submissions);
         self.wakers.extend(socket.readers);
         self.wakers.extend(socket.writers);
@@ -872,20 +876,18 @@ impl TcpSockets {
         self.connections.contains_key(&(local, remote))
     }
 
-    /// Grant a connection's buffers the growth they ask for, as far as `BUFFER_MEMORY`, the most that this table's connections' buffers may have grown beyond `BUFFER` in all, allows: so that readers that slow down, or peers that stop acknowledging, after the buffers grew cannot hold more than that between them. Counted afresh each time, which is once a connection's round trip at most, while they grow.
+    /// Grant a connection's buffers the growth they ask for, as far as `BUFFER_MEMORY`, the most that this table's connections' buffers may have grown beyond `BUFFER` in all, allows: so that readers that slow down, or peers that stop acknowledging, after the buffers grew cannot hold more than that between them.
     fn grant(&mut self, index: u32) {
-        let grown: usize = self
-            .connections()
-            .map(|(_, connection)| connection.grown())
-            .sum();
         let room = self
             .buffer_memory
             .unwrap_or(BUFFER_MEMORY)
-            .saturating_sub(grown);
+            .saturating_sub(self.granted);
         let Kind::Connection { connection, .. } = &mut at(&mut self.slots, index).kind else {
             unreachable!("the caller found a connection");
         };
-        connection.grant(connection.growth().min(room));
+        let granted = connection.growth().min(room);
+        connection.grant(granted);
+        self.granted += granted;
     }
 
     /// Handle a segment from `remote` to `local`, whose route back carries segments of at most `segment_limit` bytes.
@@ -1143,6 +1145,16 @@ impl TcpSockets {
     #[cfg(test)]
     pub(crate) fn budget_buffer_memory(&mut self, bytes: usize) {
         self.buffer_memory = Some(bytes);
+    }
+
+    /// What the table counts as granted, and what its connections have grown by, which should be the same.
+    #[cfg(test)]
+    pub(crate) fn granted(&self) -> (usize, usize) {
+        let grown = self
+            .connections()
+            .map(|(_, connection)| connection.grown())
+            .sum();
+        (self.granted, grown)
     }
 
     /// How far a connection's buffers have grown beyond `connection::BUFFER`.

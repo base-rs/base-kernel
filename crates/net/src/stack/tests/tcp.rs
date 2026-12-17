@@ -1680,6 +1680,9 @@ fn grows_buffers_for_fast_connections_within_a_budget() {
             .iter()
             .flat_map(|&(client, server)| [stack.tcp.grown(client), stack.tcp.grown(server)])
             .collect();
+        let (granted, total) = stack.tcp.granted();
+        assert_eq!(granted, total);
+        assert_eq!(total, grown.iter().sum::<usize>());
         match budget {
             // Every client's send buffer and every server's receive buffer grew.
             None => assert!(grown.iter().all(|&grown| grown > 0), "{grown:?}"),
@@ -1689,5 +1692,12 @@ fn grows_buffers_for_fast_connections_within_a_budget() {
                 assert_eq!(&grown[2..], [0, 0]);
             }
         }
+        // Connections that go give back what they were granted.
+        for (client, server) in pairs {
+            stack.tcp_close(client, 300_000_000, &mut frames).unwrap();
+            stack.tcp_close(server, 300_000_000, &mut frames).unwrap();
+        }
+        stack.poll(u64::MAX / 2, &mut frames);
+        assert_eq!(stack.tcp.granted(), (0, 0));
     }
 }
