@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The neighbor table: the link addresses of next hops, learned through ARP, and the packets waiting for one.
+//! The neighbor table: the link addresses of next hops, learned through ARP or IPv6 neighbor discovery, and the packets waiting for one.
 //!
 //! The table is bounded: learned entries expire after `LIFETIME` unless refreshed, and at `CAPACITY` entries the oldest gives way to a new one, so a busy or hostile link cannot grow it without limit. A neighbor still in use when it expires keeps its link address while it is asked again, as Linux's probe state does, so that traffic to it does not stall; it is forgotten only if it does not answer.
 
@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 /// Packets held for one unresolved neighbor; older ones are dropped beyond this.
 pub const PENDING_LIMIT: usize = 8;
-/// How long to wait for an ARP reply before asking again, in nanoseconds.
+/// How long to wait for an answer before asking again, in nanoseconds.
 pub const RETRY_INTERVAL: u64 = 1_000_000_000;
 /// How many requests to send before giving up on a neighbor and dropping its packets.
 pub const ATTEMPTS: u32 = 3;
@@ -24,7 +24,7 @@ pub const CAPACITY: usize = 512;
 #[derive(Debug)]
 struct Entry<P> {
     mac: Option<MacAddress>,
-    /// IPv4 packets waiting for `mac`.
+    /// Packets waiting for `mac`.
     pending: VecDeque<P>,
     /// When `mac` was learned or the last request was sent, and how many requests have been.
     updated: u64,
@@ -55,13 +55,13 @@ impl<P> Entry<P> {
     }
 }
 
-/// The table, holding packets of type `P` for neighbors being resolved.
+/// The table of neighbors at addresses of type `A`, IPv4 or IPv6, holding packets of type `P` for neighbors being resolved.
 #[derive(Debug)]
-pub struct Neighbors<P = Vec<u8>> {
-    entries: BTreeMap<Address, Entry<P>>,
+pub struct Neighbors<P = Vec<u8>, A = Address> {
+    entries: BTreeMap<A, Entry<P>>,
 }
 
-impl<P> Default for Neighbors<P> {
+impl<P, A> Default for Neighbors<P, A> {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
@@ -74,26 +74,35 @@ impl<P> Default for Neighbors<P> {
 pub enum Resolution {
     /// Send to this link address.
     Known(MacAddress),
-    /// The packet is held; send an ARP request now if `request`. `dropped` packets were discarded to make room.
+    /// The packet is held; ask for the neighbor now if `request`. `dropped` packets were discarded to make room.
     Pending { request: bool, dropped: usize },
 }
 
 /// What `expire` found.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Expiry {
+#[derive(Debug, PartialEq, Eq)]
+pub struct Expiry<A = Address> {
     /// Neighbors to ask again.
-    pub retry: Vec<Address>,
+    pub retry: Vec<A>,
     /// Packets dropped with neighbors that never answered.
     pub dropped: usize,
 }
 
-impl<P> Neighbors<P> {
-    pub fn lookup(&self, address: Address) -> Option<MacAddress> {
+impl<A> Default for Expiry<A> {
+    fn default() -> Self {
+        Self {
+            retry: Vec::new(),
+            dropped: 0,
+        }
+    }
+}
+
+impl<P, A: Ord + Copy> Neighbors<P, A> {
+    pub fn lookup(&self, address: A) -> Option<MacAddress> {
         self.entries.get(&address).and_then(|entry| entry.mac)
     }
 
     /// Whether the table has an entry for `address`, resolved or not.
-    pub fn contains(&self, address: Address) -> bool {
+    pub fn contains(&self, address: A) -> bool {
         self.entries.contains_key(&address)
     }
 
@@ -113,7 +122,7 @@ impl<P> Neighbors<P> {
     }
 
     /// Record that `address` is at `mac`, at `now`, returning the packets that were waiting for it, and the packets dropped to make room.
-    pub fn learn(&mut self, address: Address, mac: MacAddress, now: u64) -> (Vec<P>, usize) {
+    pub fn learn(&mut self, address: A, mac: MacAddress, now: u64) -> (Vec<P>, usize) {
         let dropped = if self.entries.contains_key(&address) {
             0
         } else {
@@ -128,7 +137,7 @@ impl<P> Neighbors<P> {
     }
 
     /// Resolve `address` for `packet`: its link address if known, or else hold the packet until it is.
-    pub fn resolve(&mut self, address: Address, packet: P, now: u64) -> Resolution {
+    pub fn resolve(&mut self, address: A, packet: P, now: u64) -> Resolution {
         if let Some(entry) = self.entries.get_mut(&address)
             && let Some(mac) = entry.mac
         {
@@ -155,7 +164,7 @@ impl<P> Neighbors<P> {
     }
 
     /// The work due at `now`: neighbors to ask again, either unresolved or in use and learned more than `LIFETIME` ago, and those forgotten, either asked `ATTEMPTS` times without a reply, with their packets, or unused and learned more than `LIFETIME` ago.
-    pub fn expire(&mut self, now: u64) -> Expiry {
+    pub fn expire(&mut self, now: u64) -> Expiry<A> {
         let mut expiry = Expiry::default();
         self.entries.retain(|&address, entry| {
             if now < entry.deadline() {

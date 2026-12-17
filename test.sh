@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -206,6 +206,23 @@ lossy_check() {
 	fi
 }
 
+# ipv6_check: autoconfigure IPv6 from a router advertisement on a tap device in a user and network namespace (bench/ipv6.sh), where the host allows it, and ping both addresses.
+ipv6_check() {
+	local probe='ip tuntap add dev probe mode tap multi_queue && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ] && [ -w /dev/vhost-net ]'
+	if ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
+		echo "skip IPv6 autoconfiguration: no user namespaces, multiqueue tap devices, IPv6, KVM or vhost-net"
+		return
+	fi
+	local output
+	if output=$(timeout 300 unshare -rn ./bench/ipv6.sh ${PROFILE:-} 2>&1); then
+		echo "ok   IPv6 autoconfiguration: $(grep -o 'IPv6 [^v]*' <<<"$output" | tail -1)"
+	else
+		echo "FAIL IPv6 autoconfiguration (unshare -rn bench/ipv6.sh ${PROFILE:-})"
+		tail -20 <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+}
+
 PROFILE="${1:-}"
 TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
 ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
@@ -243,6 +260,7 @@ done
 dhcp_check
 stop_check
 lossy_check
+ipv6_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"

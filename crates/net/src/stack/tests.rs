@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod checksums;
 mod dhcp;
+mod ipv6;
 mod segmentation;
 mod shards;
 mod tcp;

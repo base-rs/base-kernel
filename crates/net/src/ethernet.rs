@@ -8,6 +8,7 @@ use crate::field;
 pub const HEADER_LENGTH: usize = 14;
 pub const TYPE_IPV4: u16 = 0x0800;
 pub const TYPE_ARP: u16 = 0x0806;
+pub const TYPE_IPV6: u16 = 0x86DD;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MacAddress(pub [u8; 6]);
