@@ -5,6 +5,8 @@
 //!
 //! The interface takes a link-local address, then an address in each prefix that routers advertise for it, each from the interface identifier its link address gives (RFC 4291, appendix A), as Linux does by default, so that a host keeps its addresses across restarts. Each address is tentative until a probe for it has gone unanswered for `PROBE_WAIT` (duplicate address detection, RFC 4862, section 5.4); one found to be another's is given up, and with the link-local address, autoconfiguration stops, as section 5.4.5 advises. Routers are asked for advertisements three times, `SOLICITATION_INTERVAL` apart, and then less and less often while none answers (RFC 7559), and again whenever the last router is lost.
 //!
+//! Configured by hand instead (`Client::fixed`), the interface takes its link-local address and the address it is given, each probed for as above, with the router it is given and the prefix it is in, all for good; it solicits no routers and ignores their advertisements.
+//!
 //! Like `dhcp::Client`, this does no I/O: the stack hands it advertisements and the time, sends what `poll` says, and takes each `Configuration` it makes, which every shard uses.
 //!
 //! The link is not trusted: each list is bounded, so that a hostile link cannot grow it without limit, and no advertisement shortens an address's life below two hours (RFC 4862, section 5.5.3).
@@ -67,6 +69,8 @@ pub struct Configuration {
     /// The prefixes on the link, besides link-local addresses, whose destinations are reached directly.
     pub on_link: Vec<Prefix>,
     pub dns: Vec<Ipv6Addr>,
+    /// The addresses found to be another host's, and given up, while they are remembered.
+    pub duplicates: Vec<Ipv6Addr>,
     /// The hop limit and MTU to send with.
     pub hop_limit: u8,
     pub mtu: usize,
@@ -82,6 +86,7 @@ impl Default for Configuration {
             routers: Vec::new(),
             on_link: Vec::new(),
             dns: Vec::new(),
+            duplicates: Vec::new(),
             hop_limit: ipv6::HOP_LIMIT,
             mtu: crate::MTU,
             managed: false,
@@ -213,8 +218,10 @@ pub struct Client {
     solicitations: u32,
     /// Whether the link-local address was found to be another's, which stops autoconfiguration.
     failed: bool,
-    /// The prefixes whose addresses were found to be another's, not to be made again until the address's valid lifetime would have ended, as Linux forgets a failed address then (at most `ADDRESS_LIMIT`).
-    duplicates: Vec<Expiring<Prefix>>,
+    /// Whether routers' advertisements configure the interface, rather than an address given by hand.
+    autoconfigure: bool,
+    /// The addresses found to be another's, with their prefixes, not to be made again until the address's valid lifetime would have ended, as Linux forgets a failed address then (at most `ADDRESS_LIMIT`).
+    duplicates: Vec<Expiring<(Prefix, Ipv6Addr)>>,
     /// Whether the configuration changed since it was last taken.
     changed: bool,
     random: u64,
@@ -237,13 +244,53 @@ impl Client {
             interval: SOLICITATION_INTERVAL,
             solicitations: 0,
             failed: false,
+            autoconfigure: true,
             duplicates: Vec::new(),
             changed: false,
             random: seed,
         };
         let start = now + client.delay();
-        client.add(Prefix::LINK_LOCAL, u64::MAX, u64::MAX, start);
+        let link_local = Prefix::LINK_LOCAL.with_identifier(client.identifier);
+        client.add(link_local, Prefix::LINK_LOCAL, u64::MAX, u64::MAX, start);
         client.solicitation = Some(start);
+        client
+    }
+
+    /// Configure the interface with link address `mac` by hand from `now`: with its link-local address, and `address` in `prefix`, through `router` if given, for good, each address probed for first as `new` probes, delayed at random by `seed`. Routers are neither solicited nor heeded.
+    pub fn fixed(
+        mac: MacAddress,
+        seed: u64,
+        now: u64,
+        address: Ipv6Addr,
+        prefix: Prefix,
+        router: Option<Ipv6Addr>,
+    ) -> Self {
+        let mut client = Self::new(mac, seed, now);
+        let start = client
+            .solicitation
+            .take()
+            .expect("`new` solicits from the start");
+        client.autoconfigure = false;
+        // Unless it is the link-local address already made.
+        if !client
+            .addresses
+            .iter()
+            .any(|entry| entry.address == address)
+        {
+            client.add(address, prefix, u64::MAX, u64::MAX, start);
+        }
+        // An address of the link-local prefix is on the link already.
+        if !prefix.address().is_unicast_link_local() {
+            client.on_link.push(Expiring {
+                value: prefix,
+                until: u64::MAX,
+            });
+        }
+        client.routers.extend(router.map(|value| Expiring {
+            value,
+            until: u64::MAX,
+        }));
+        client.changed = true;
         client
     }
 
@@ -261,10 +308,10 @@ impl Client {
         self.random(START_DELAY)
     }
 
-    /// Make an address in `prefix`, tentative until it has been probed for from `probe`.
-    fn add(&mut self, prefix: Prefix, valid: u64, preferred: u64, probe: u64) {
+    /// Make `address` in `prefix`, tentative until it has been probed for from `probe`.
+    fn add(&mut self, address: Ipv6Addr, prefix: Prefix, valid: u64, preferred: u64, probe: u64) {
         self.addresses.push(Entry {
-            address: prefix.with_identifier(self.identifier),
+            address,
             prefix,
             detection: Detection::Due(probe),
             valid,
@@ -293,38 +340,34 @@ impl Client {
         self.failed
     }
 
-    /// Learn that another host has `address`, which is tentative: give it up; and for the link-local address, every address, and stop. Returns whether it was tentative, so given up.
+    /// Learn that another host has `address`, which is tentative: give it up, remembering it, and saying so in the configuration; and for the link-local address, every address, and stop. Returns whether it was tentative, so given up.
     pub fn conflict(&mut self, address: Ipv6Addr) -> bool {
         if !self.is_tentative(address) {
             return false;
         }
+        if let Some(entry) = self.addresses.iter().find(|entry| entry.address == address)
+            && self.duplicates.len() < ADDRESS_LIMIT
+        {
+            self.duplicates.push(Expiring {
+                value: (entry.prefix, address),
+                until: entry.valid,
+            });
+        }
+        self.changed = true;
         if address.is_unicast_link_local() {
             self.failed = true;
             self.solicitation = None;
             // A global address may have been taken already, its probe having gone first.
-            self.changed |= self
-                .addresses
-                .iter()
-                .any(|entry| entry.detection == Detection::Done);
             self.addresses.clear();
         } else {
-            // Remembered, so that the next advertisement does not make it again.
-            if let Some(entry) = self.addresses.iter().find(|entry| entry.address == address)
-                && self.duplicates.len() < ADDRESS_LIMIT
-            {
-                self.duplicates.push(Expiring {
-                    value: entry.prefix,
-                    until: entry.valid,
-                });
-            }
             self.addresses.retain(|entry| entry.address != address);
         }
         true
     }
 
-    /// Take what an advertisement from the router at `router` says, at `now`.
+    /// Take what an advertisement from the router at `router` says, at `now`: nothing, for an interface configured by hand.
     pub fn advertise(&mut self, router: Ipv6Addr, advertisement: &RouterAdvertisement, now: u64) {
-        if self.failed {
+        if self.failed || !self.autoconfigure {
             return;
         }
         // A default router ends the search for one (RFC 4861, section 6.3.7); a router that is not one does not.
@@ -370,7 +413,7 @@ impl Client {
                 && !self
                     .duplicates
                     .iter()
-                    .any(|duplicate| duplicate.value == prefix)
+                    .any(|duplicate| duplicate.value.0 == prefix)
             {
                 self.autoconfigure(prefix, information.valid, information.preferred, now);
             }
@@ -386,7 +429,13 @@ impl Client {
             .find(|entry| entry.prefix == prefix)
         else {
             if valid > now && self.addresses.len() < ADDRESS_LIMIT {
-                self.add(prefix, valid, preferred, now);
+                self.add(
+                    prefix.with_identifier(self.identifier),
+                    prefix,
+                    valid,
+                    preferred,
+                    now,
+                );
             }
             return;
         };
@@ -506,6 +555,11 @@ impl Client {
             routers: self.routers.iter().map(|router| router.value).collect(),
             on_link: self.on_link.iter().map(|prefix| prefix.value).collect(),
             dns: self.dns.iter().map(|server| server.value).collect(),
+            duplicates: self
+                .duplicates
+                .iter()
+                .map(|duplicate| duplicate.value.1)
+                .collect(),
             hop_limit: self.hop_limit,
             mtu: self.mtu,
             managed: self.managed,

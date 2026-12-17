@@ -90,6 +90,27 @@ impl Stack {
         self.slaac = Some(slaac::Client::new(interface.mac, seed, now));
     }
 
+    /// Configure IPv6 on the interface by hand from `now`, with `address` in `prefix`, through `router` if given (see `slaac::Client::fixed`), probing for its addresses first, delayed at random by `seed`. Other stacks for the same interface take the changes as from `start_slaac`.
+    pub fn start_fixed_ipv6(
+        &mut self,
+        address: Ipv6Addr,
+        prefix: crate::ipv6::Prefix,
+        router: Option<Ipv6Addr>,
+        seed: u64,
+        now: u64,
+    ) {
+        let interface = self.interface.expect("configuration needs an interface");
+        self.slaac = Some(slaac::Client::fixed(
+            interface.mac,
+            seed,
+            now,
+            address,
+            prefix,
+            router,
+        ));
+        self.take_slaac_change();
+    }
+
     /// The change autoconfiguration last made to the interface's IPv6 configuration, since the last call.
     pub fn take_ipv6_change(&mut self) -> Option<slaac::Configuration> {
         self.ipv6_change.take()
