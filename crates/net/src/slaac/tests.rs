@@ -437,4 +437,12 @@ fn does_not_remake_duplicate_addresses() {
         assert!(client.conflict(prefix.with_identifier(identifier(MAC))));
     }
     assert_eq!(client.duplicates.len(), ADDRESS_LIMIT);
+    // Once the address's valid lifetime would have ended, the prefix may be tried again.
+    client.advertise(ROUTER, &ad, now + 86_400 * SECOND);
+    assert!(client.is_tentative(GLOBAL), "made again");
+    assert_eq!(
+        client.duplicates.len(),
+        ADDRESS_LIMIT - 1,
+        "the others a second later"
+    );
 }

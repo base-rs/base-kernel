@@ -213,8 +213,8 @@ pub struct Client {
     solicitations: u32,
     /// Whether the link-local address was found to be another's, which stops autoconfiguration.
     failed: bool,
-    /// The prefixes whose addresses were found to be another's, not to be made again (at most `ADDRESS_LIMIT`).
-    duplicates: Vec<Prefix>,
+    /// The prefixes whose addresses were found to be another's, not to be made again until the address's valid lifetime would have ended, as Linux forgets a failed address then (at most `ADDRESS_LIMIT`).
+    duplicates: Vec<Expiring<Prefix>>,
     /// Whether the configuration changed since it was last taken.
     changed: bool,
     random: u64,
@@ -312,7 +312,10 @@ impl Client {
             if let Some(entry) = self.addresses.iter().find(|entry| entry.address == address)
                 && self.duplicates.len() < ADDRESS_LIMIT
             {
-                self.duplicates.push(entry.prefix);
+                self.duplicates.push(Expiring {
+                    value: entry.prefix,
+                    until: entry.valid,
+                });
             }
             self.addresses.retain(|entry| entry.address != address);
         }
@@ -350,6 +353,7 @@ impl Client {
             let until = until(now, lifetime);
             self.changed |= update(&mut self.dns, server, until, now, SERVER_LIMIT);
         }
+        expire(&mut self.duplicates, now);
         for information in &advertisement.prefixes {
             let prefix = information.prefix;
             if prefix.address().is_unicast_link_local() {
@@ -363,7 +367,10 @@ impl Client {
             if information.autonomous
                 && prefix.length() == 64
                 && information.preferred <= information.valid
-                && !self.duplicates.contains(&prefix)
+                && !self
+                    .duplicates
+                    .iter()
+                    .any(|duplicate| duplicate.value == prefix)
             {
                 self.autoconfigure(prefix, information.valid, information.preferred, now);
             }
