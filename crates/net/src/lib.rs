@@ -22,6 +22,7 @@ pub mod icmpv6;
 pub mod ipv4;
 pub mod ipv6;
 pub mod neighbors;
+pub mod parameters;
 pub mod siphash;
 pub mod slaac;
 mod stack;

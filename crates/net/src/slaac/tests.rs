@@ -9,6 +9,8 @@ const MAC: MacAddress = MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
 const LINK_LOCAL: Ipv6Addr = Ipv6Addr::new(0xFE80, 0, 0, 0, 0x5054, 0xFF, 0xFE12, 0x3456);
 const GLOBAL: Ipv6Addr = Ipv6Addr::new(0x2001, 0xDB8, 1, 0, 0x5054, 0xFF, 0xFE12, 0x3456);
 const ROUTER: Ipv6Addr = Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 1);
+/// An address beyond every prefix here.
+const REMOTE_FOR_TESTS: Ipv6Addr = Ipv6Addr::new(0x2001, 0xDB8, 9, 0, 0, 0, 0, 1);
 const DNS: Ipv6Addr = Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x53);
 
 fn prefix() -> Prefix {
@@ -445,4 +447,38 @@ fn does_not_remake_duplicate_addresses() {
         ADDRESS_LIMIT - 1,
         "the others a second later"
     );
+}
+
+#[test]
+fn takes_an_address_given_by_hand() {
+    let fixed: Ipv6Addr = Ipv6Addr::new(0x2001, 0xDB8, 1, 0, 0, 0, 0, 5);
+    let mut client = Client::fixed(MAC, 7, 0, fixed, Prefix::new(fixed, 64), Some(ROUTER));
+    // The router and prefix at once; both addresses once probed for; no solicitation.
+    let configuration = client.take_change().expect("router and prefix");
+    assert_eq!(configuration.routers, vec![ROUTER]);
+    assert_eq!(configuration.on_link, vec![Prefix::new(fixed, 64)]);
+    assert!(configuration.addresses.is_empty());
+    let start = client.next_deadline();
+    assert_eq!(
+        poll(&mut client, start),
+        vec![Transmission::Probe(LINK_LOCAL), Transmission::Probe(fixed)]
+    );
+    poll(&mut client, start + PROBE_WAIT);
+    let configuration = client.take_change().expect("addresses");
+    assert!(configuration.has(fixed) && configuration.has(LINK_LOCAL));
+    assert_eq!(configuration.source(REMOTE_FOR_TESTS), Some(fixed));
+    // For good: nothing more is due, and advertisements change nothing.
+    assert_eq!(client.next_deadline(), u64::MAX);
+    client.advertise(
+        ROUTER,
+        &advertisement(0, vec![information(86_400, 14_400)]),
+        start,
+    );
+    assert_eq!(client.take_change(), None);
+    assert!(!client.is_tentative(GLOBAL));
+    // Without a router, and in the link-local prefix, which is on the link already.
+    let local = Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 5);
+    let mut client = Client::fixed(MAC, 7, 0, local, Prefix::new(local, 64), None);
+    let configuration = client.take_change().expect("changed");
+    assert!(configuration.routers.is_empty() && configuration.on_link.is_empty());
 }

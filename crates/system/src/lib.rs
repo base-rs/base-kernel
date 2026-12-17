@@ -88,15 +88,10 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
 /// How long boot waits for DHCP's first lease before starting the program, which may then find itself without an address until one is granted.
 const DHCP_WAIT: u64 = 10_000_000_000;
 
-/// Set up the network: loopback always, and a virtio-net device if there is one, configured by `ip=ADDRESS/PREFIX`, with `gateway=ADDRESS` optionally naming a router, or by DHCP with `ip=dhcp` or without `ip=`; with a queue pair, and so a shard of the network, for each CPU, as far as the device has them. With DHCP, boot waits up to `DHCP_WAIT` for a lease.
+/// Set up the network: loopback always, and a virtio-net device if there is one, configured for each family as the boot parameters say (`base_kernel_net::parameters`): by default, IPv4 by DHCP and IPv6 by SLAAC; with a queue pair, and so a shard of the network, for each CPU, as far as the device has them. With DHCP, boot waits up to `DHCP_WAIT` for a lease. Parameters that cannot be parsed leave the device unused.
 fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
+    use base_kernel_net::parameters::{Ipv4, Ipv6, Parameters};
     use drivers::net::virtio::{self, VirtioNet};
-    let parameter = |name: &[u8]| {
-        parameters
-            .clone()
-            .find_map(|word| word.strip_prefix(name))
-            .and_then(|value| core::str::from_utf8(value).ok())
-    };
     let device = drivers::pci::functions()
         .into_iter()
         .find(|function| function.vendor == virtio::VENDOR && function.device_id == virtio::DEVICE)
@@ -110,47 +105,46 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
         return;
     };
     let mac = base_kernel_net::ethernet::MacAddress(device.mac());
-    let address = match parameter(b"ip=") {
-        None | Some("dhcp") => None,
-        Some(text) => match base_kernel_net::ipv4::Cidr::parse(text) {
-            Some(address) => Some(address),
-            None => {
-                kprintln!("base-kernel: network {mac}: cannot parse ip={text}");
-                network::init(None);
-                return;
+    let words = parameters.filter_map(|word| core::str::from_utf8(word).ok());
+    let configuration = match Parameters::parse(words) {
+        Ok((configuration, warnings)) => {
+            for warning in warnings {
+                kprintln!("base-kernel: network {mac}: {warning}");
             }
-        },
-    };
-    let gateway = parameter(b"gateway=").and_then(|text| {
-        let gateway = base_kernel_net::ipv4::Address::parse(text);
-        if gateway.is_none() {
-            kprintln!(
-                "base-kernel: network {mac}: cannot parse gateway={text}; continuing without one"
-            );
+            configuration
         }
-        gateway
-    });
+        Err(message) => {
+            kprintln!("base-kernel: network {mac}: {message}");
+            network::init(None);
+            return;
+        }
+    };
     let pairs = device.into_pairs();
     let queues = pairs.len();
-    match (address, gateway) {
-        (None, _) => kprintln!("base-kernel: network {mac} by DHCP, {queues} queue pairs"),
-        (Some(address), Some(gateway)) => {
-            kprintln!("base-kernel: network {mac} {address} via {gateway}, {queues} queue pairs")
-        }
-        (Some(address), None) => {
-            kprintln!("base-kernel: network {mac} {address}, {queues} queue pairs")
-        }
-    }
-    network::init(Some((
-        pairs,
-        base_kernel_net::Interface {
-            mac,
-            address: address.unwrap_or(base_kernel_net::ipv4::Cidr::UNSPECIFIED),
-            gateway: gateway.filter(|_| address.is_some()),
-        },
-        address.is_none(),
-    )));
-    if address.is_none() {
+    let ipv4 = match configuration.ipv4 {
+        Ipv4::Dhcp => alloc::string::String::from("by DHCP"),
+        Ipv4::Static {
+            address,
+            gateway: Some(gateway),
+        } => alloc::format!("{address} via {gateway}"),
+        Ipv4::Static { address, .. } => alloc::format!("{address}"),
+        Ipv4::Off => alloc::string::String::from("off"),
+    };
+    let ipv6 = match configuration.ipv6 {
+        Ipv6::Slaac => alloc::string::String::from("by SLAAC"),
+        Ipv6::Static {
+            address,
+            prefix,
+            gateway: Some(gateway),
+        } => alloc::format!("{address}/{} via {gateway}", prefix.length()),
+        Ipv6::Static {
+            address, prefix, ..
+        } => alloc::format!("{address}/{}", prefix.length()),
+        Ipv6::Off => alloc::string::String::from("off"),
+    };
+    kprintln!("base-kernel: network {mac}: IPv4 {ipv4}, IPv6 {ipv6}, {queues} queue pairs");
+    network::init(Some((pairs, mac, configuration)));
+    if configuration.ipv4 == Ipv4::Dhcp {
         // No owner polls the shards before the program starts: poll them all, since the device chooses which queue receives the server's broadcasts.
         let deadline = time::monotonic_nanoseconds() + DHCP_WAIT;
         let mut wakers = alloc::vec::Vec::new();

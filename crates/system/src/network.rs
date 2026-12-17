@@ -18,6 +18,9 @@ use crate::{arch, cpu, kprintln, thread, time};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base_kernel_net::dhcp::Lease;
+use base_kernel_net::ethernet::MacAddress;
+use base_kernel_net::ipv4::Cidr;
+use base_kernel_net::parameters::{Ipv4, Ipv6, Parameters};
 use base_kernel_net::slaac::Configuration;
 use base_kernel_net::tcp::Owner;
 use base_kernel_net::{FrameSink, Interface, Stack, Steering};
@@ -141,31 +144,47 @@ impl FrameSink for Sink<'_, '_> {
 
 static SHARDS: Once<Vec<Mutex<Shard>>> = Once::new();
 
-/// Set up the network: a shard for each of the device's queue pairs, configured as `interface`, or by DHCP if `dhcp`, if the image has a device; otherwise one for each CPU, for loopback.
-pub(crate) fn init(device: Option<(Vec<QueuePair>, Interface, bool)>) {
+/// Set up the network: a shard for each of the device's queue pairs, its interface at link address `mac` configured as `parameters` say, if the image has a device; otherwise one for each CPU, for loopback. Shard 0 runs DHCP and IPv6's configuration, when they run.
+pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
     SHARDS.call_once(|| match device {
-        Some((pairs, interface, dhcp)) if !pairs.is_empty() => {
+        Some((pairs, mac, parameters)) if !pairs.is_empty() => {
             let count = pairs.len();
+            let (address, gateway) = match parameters.ipv4 {
+                Ipv4::Static { address, gateway } => (address, gateway),
+                Ipv4::Dhcp | Ipv4::Off => (Cidr::UNSPECIFIED, None),
+            };
+            let interface = Interface {
+                mac,
+                address,
+                gateway,
+            };
             let mut shards: Vec<_> = pairs
                 .into_iter()
                 .enumerate()
                 .map(|(index, pair)| shard(index, count, Some(interface), Some(pair)))
                 .collect();
-            if dhcp {
-                for shard in &mut shards {
-                    shard.get_mut().stack.configure(None);
-                }
-                let seed = arch::rdrand().unwrap_or(0);
-                shards[UDP]
-                    .get_mut()
-                    .stack
-                    .start_dhcp(seed, time::monotonic_nanoseconds());
+            let now = time::monotonic_nanoseconds();
+            let stack = &mut shards[UDP].get_mut().stack;
+            if parameters.ipv4 == Ipv4::Dhcp {
+                stack.start_dhcp(arch::rdrand().unwrap_or(0), now);
             }
             let seed = arch::rdrand().unwrap_or(0);
-            shards[UDP]
-                .get_mut()
-                .stack
-                .start_slaac(seed, time::monotonic_nanoseconds());
+            match parameters.ipv6 {
+                Ipv6::Slaac => stack.start_slaac(seed, now),
+                Ipv6::Static {
+                    address,
+                    prefix,
+                    gateway,
+                } => stack.start_fixed_ipv6(address, prefix, gateway, seed, now),
+                Ipv6::Off => {}
+            }
+            // The fixed configuration's router, at once, for every shard.
+            if let Some(configuration) = stack.take_ipv6_change() {
+                for shard in &mut shards {
+                    shard.get_mut().stack.configure_ipv6(configuration.clone());
+                }
+                *IPV6.lock() = (0, Some(configuration));
+            }
             shards
         }
         _ => loopback(),

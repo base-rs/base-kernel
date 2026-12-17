@@ -658,4 +658,36 @@ fn does_not_answer_pings_from_the_unspecified_address() {
     assert!(frames.sent.is_empty());
 }
 
+#[test]
+fn takes_an_address_given_by_hand() {
+    let fixed = Ipv6Addr::new(0x2001, 0xDB8, 1, 0, 0, 0, 0, 5);
+    let mut stack = Stack::new(Some(interface(None)));
+    stack.start_fixed_ipv6(fixed, Prefix::new(fixed, 64), Some(ROUTER_LINK_LOCAL), 1, 0);
+    // The router at once, for the other shards; the addresses once probed for.
+    let change = stack.take_ipv6_change().expect("router");
+    assert_eq!(change.routers, vec![ROUTER_LINK_LOCAL]);
+    let (sent, _) = advance(&mut stack);
+    let targets: Vec<_> = sent
+        .iter()
+        .map(|frame| match sent_icmp(frame).2 {
+            Message::NeighborSolicitation { target, .. } => target,
+            message => panic!("{message:?}"),
+        })
+        .collect();
+    assert_eq!(targets, vec![LINK_LOCAL, fixed]);
+    advance(&mut stack);
+    assert!(stack.take_ipv6_change().expect("addresses").has(fixed));
+    assert!(stack.ipv6().has(LINK_LOCAL));
+    // Routers' advertisements are not heeded.
+    let mut frames = Frames::default();
+    stack.receive(
+        &router_advertisement(Prefix::new(GLOBAL, 64)),
+        0,
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert_eq!(stack.take_ipv6_change(), None);
+    assert!(!stack.ipv6().has(GLOBAL));
+}
+
 mod transport;
