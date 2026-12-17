@@ -51,7 +51,7 @@ fn pair() -> (Connection, Connection) {
     pair_with(false, false)
 }
 
-/// A connected pair, with timestamps if `timestamps`, and selective acknowledgments if `sack`.
+/// A connected pair, with timestamps if `timestamps`, selective acknowledgments if `sack`, and Reno's congestion control.
 fn pair_with(timestamps: bool, sack: bool) -> (Connection, Connection) {
     let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
     client.offer_timestamps = timestamps;
@@ -69,6 +69,9 @@ fn pair_with(timestamps: bool, sack: bool) -> (Connection, Connection) {
     client.ack_pending = true;
     server.ack_pending = true;
     settle(&mut client, &mut server, 0);
+    // Reno, whose window tests can follow by hand; the simulator measures CUBIC.
+    client.algorithm = Algorithm::Reno;
+    server.algorithm = Algorithm::Reno;
     (client, server)
 }
 
@@ -1206,6 +1209,50 @@ fn counts_no_duplicate_that_reports_nothing_new() {
         client.receive(&duplicate, &[], 0);
     }
     assert!(client.recovery.is_some());
+}
+
+/// A round of bulk data from `client` at `now`: as much as the windows allow, delivered after 5 ms, and acknowledged 5 ms later.
+fn bulk_round(client: &mut Connection, server: &mut Connection, now: u64) {
+    let millisecond = 1_000_000;
+    let _ = client.write([&vec![1; BUFFER][..]]);
+    let segments = emitted(client, now);
+    deliver(server, &segments, now + 5 * millisecond);
+    read_all(server);
+    server.poll(server.next_deadline().unwrap().max(now + 5 * millisecond));
+    let acknowledgments = emitted(server, now + 5 * millisecond);
+    deliver(client, &acknowledgments, now + 10 * millisecond);
+}
+
+#[test]
+fn counts_no_idle_time_in_cubics_epoch() {
+    let millisecond = 1_000_000;
+    // How much the window grows in three round trips after `idle`, in congestion avoidance after a loss at 30 segments.
+    let growth = |idle: u64| {
+        let (mut client, mut server) = pair_with(false, false);
+        client.algorithm = Algorithm::Cubic;
+        client.set_nodelay(true);
+        client.smoothed = Some(10 * millisecond);
+        client.congestion_window = 30 * SEGMENT;
+        client.threshold = client.reduce(30 * SEGMENT);
+        client.congestion_window = client.threshold;
+        let mut now = 0;
+        for _ in 0..10 {
+            bulk_round(&mut client, &mut server, now);
+            now += 10 * millisecond;
+        }
+        // Everything acknowledged, and nothing sent while idle.
+        assert_eq!(client.unacknowledged, client.high);
+        now += idle;
+        let before = client.congestion_window;
+        for _ in 0..3 {
+            bulk_round(&mut client, &mut server, now);
+            now += 10 * millisecond;
+        }
+        client.congestion_window - before
+    };
+    let busy = growth(0);
+    let idle = growth(60_000 * millisecond);
+    assert!(idle <= busy + SEGMENT, "{busy} {idle}");
 }
 
 #[test]
