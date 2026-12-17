@@ -1135,3 +1135,94 @@ fn learns_only_unicast_link_addresses_not_its_own() {
     );
     assert_eq!(stack.neighbors().lookup(PEER_ADDRESS), Some(PEER));
 }
+
+#[test]
+fn ignores_a_family_turned_off() {
+    // IPv4 off: the interface has no IPv4 address, as before DHCP's lease, but answers nothing, takes no broadcasts, and sends none.
+    let mut stack = Stack::new(Some(Interface {
+        address: Cidr::UNSPECIFIED,
+        gateway: None,
+        ..interface(None)
+    }));
+    stack.turn_off(true, false);
+    let mut frames = Frames::default();
+    let mut wakers = Vec::new();
+    let (receiver, _) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 7));
+    let unspecified = Address([0; 4]);
+    stack.receive(&echo_request(unspecified), 0, &mut frames, &mut wakers);
+    stack.receive(
+        &arp_frame(
+            true,
+            (PEER, PEER_ADDRESS),
+            unspecified,
+            MacAddress::BROADCAST,
+        ),
+        0,
+        &mut frames,
+        &mut wakers,
+    );
+    stack.learn(
+        &arp_frame(
+            true,
+            (PEER, PEER_ADDRESS),
+            unspecified,
+            MacAddress::BROADCAST,
+        ),
+        0,
+        &mut frames,
+    );
+    stack.receive(
+        &udp_frame(socket_address(Address::BROADCAST, 7), b"x"),
+        0,
+        &mut frames,
+        &mut wakers,
+    );
+    assert!(frames.sent.is_empty());
+    assert_eq!(stack.take_received(receiver), Ok(None));
+    assert!(!stack.neighbors().contains(PEER_ADDRESS));
+    assert_eq!(
+        stack.send_udp(
+            receiver,
+            socket_address(Address::BROADCAST, 7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut wakers
+        ),
+        Err(Error::Unreachable)
+    );
+    // Loopback keeps it.
+    assert_eq!(
+        stack.send_udp(
+            receiver,
+            loopback(7),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut wakers
+        ),
+        Ok(1)
+    );
+    assert!(stack.take_received(receiver).unwrap().is_some());
+    // Its frames are not handed to other shards.
+    stack.set_shard(1, 4);
+    let arp = arp_frame(true, (PEER, PEER_ADDRESS), OUR_ADDRESS, OURS);
+    assert_eq!(stack.steer(&arp), Steering::Here);
+    // IPv6 off: neighbor discovery and pings go unanswered, and are not handed on.
+    let mut stack = Stack::new(Some(interface(None)));
+    stack.turn_off(false, true);
+    stack.set_shard(1, 4);
+    let solicitation = self::ipv6::solicitation_frame();
+    assert_eq!(stack.steer(&solicitation), Steering::Here);
+    stack.receive(&solicitation, 0, &mut frames, &mut wakers);
+    stack.learn(&solicitation, 0, &mut frames);
+    assert!(frames.sent.is_empty());
+    let socket = stack.open_udp();
+    let remote = SocketAddr::new(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 1).into(), 7);
+    assert_eq!(
+        stack.send_udp(socket, remote, &[b"x"], false, 0, &mut frames, &mut wakers),
+        Err(Error::Unreachable)
+    );
+}

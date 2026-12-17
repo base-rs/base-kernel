@@ -69,6 +69,8 @@ pub struct Configuration {
     /// The prefixes on the link, besides link-local addresses, whose destinations are reached directly.
     pub on_link: Vec<Prefix>,
     pub dns: Vec<Ipv6Addr>,
+    /// The addresses found to be another host's, and given up, while they are remembered.
+    pub duplicates: Vec<Ipv6Addr>,
     /// The hop limit and MTU to send with.
     pub hop_limit: u8,
     pub mtu: usize,
@@ -84,6 +86,7 @@ impl Default for Configuration {
             routers: Vec::new(),
             on_link: Vec::new(),
             dns: Vec::new(),
+            duplicates: Vec::new(),
             hop_limit: ipv6::HOP_LIMIT,
             mtu: crate::MTU,
             managed: false,
@@ -217,8 +220,8 @@ pub struct Client {
     failed: bool,
     /// Whether routers' advertisements configure the interface, rather than an address given by hand.
     autoconfigure: bool,
-    /// The prefixes whose addresses were found to be another's, not to be made again until the address's valid lifetime would have ended, as Linux forgets a failed address then (at most `ADDRESS_LIMIT`).
-    duplicates: Vec<Expiring<Prefix>>,
+    /// The addresses found to be another's, with their prefixes, not to be made again until the address's valid lifetime would have ended, as Linux forgets a failed address then (at most `ADDRESS_LIMIT`).
+    duplicates: Vec<Expiring<(Prefix, Ipv6Addr)>>,
     /// Whether the configuration changed since it was last taken.
     changed: bool,
     random: u64,
@@ -268,7 +271,14 @@ impl Client {
             .take()
             .expect("`new` solicits from the start");
         client.autoconfigure = false;
-        client.add(address, prefix, u64::MAX, u64::MAX, start);
+        // Unless it is the link-local address already made.
+        if !client
+            .addresses
+            .iter()
+            .any(|entry| entry.address == address)
+        {
+            client.add(address, prefix, u64::MAX, u64::MAX, start);
+        }
         // An address of the link-local prefix is on the link already.
         if !prefix.address().is_unicast_link_local() {
             client.on_link.push(Expiring {
@@ -330,30 +340,26 @@ impl Client {
         self.failed
     }
 
-    /// Learn that another host has `address`, which is tentative: give it up; and for the link-local address, every address, and stop. Returns whether it was tentative, so given up.
+    /// Learn that another host has `address`, which is tentative: give it up, remembering it, and saying so in the configuration; and for the link-local address, every address, and stop. Returns whether it was tentative, so given up.
     pub fn conflict(&mut self, address: Ipv6Addr) -> bool {
         if !self.is_tentative(address) {
             return false;
         }
+        if let Some(entry) = self.addresses.iter().find(|entry| entry.address == address)
+            && self.duplicates.len() < ADDRESS_LIMIT
+        {
+            self.duplicates.push(Expiring {
+                value: (entry.prefix, address),
+                until: entry.valid,
+            });
+        }
+        self.changed = true;
         if address.is_unicast_link_local() {
             self.failed = true;
             self.solicitation = None;
             // A global address may have been taken already, its probe having gone first.
-            self.changed |= self
-                .addresses
-                .iter()
-                .any(|entry| entry.detection == Detection::Done);
             self.addresses.clear();
         } else {
-            // Remembered, so that the next advertisement does not make it again.
-            if let Some(entry) = self.addresses.iter().find(|entry| entry.address == address)
-                && self.duplicates.len() < ADDRESS_LIMIT
-            {
-                self.duplicates.push(Expiring {
-                    value: entry.prefix,
-                    until: entry.valid,
-                });
-            }
             self.addresses.retain(|entry| entry.address != address);
         }
         true
@@ -407,7 +413,7 @@ impl Client {
                 && !self
                     .duplicates
                     .iter()
-                    .any(|duplicate| duplicate.value == prefix)
+                    .any(|duplicate| duplicate.value.0 == prefix)
             {
                 self.autoconfigure(prefix, information.valid, information.preferred, now);
             }
@@ -549,6 +555,11 @@ impl Client {
             routers: self.routers.iter().map(|router| router.value).collect(),
             on_link: self.on_link.iter().map(|prefix| prefix.value).collect(),
             dns: self.dns.iter().map(|server| server.value).collect(),
+            duplicates: self
+                .duplicates
+                .iter()
+                .map(|duplicate| duplicate.value.1)
+                .collect(),
             hop_limit: self.hop_limit,
             mtu: self.mtu,
             managed: self.managed,

@@ -69,6 +69,11 @@ fn solicitation(source: Ipv6Addr, target: Ipv6Addr, link: Option<MacAddress>) ->
     )
 }
 
+/// A neighbor solicitation from the peer for this host's link-local address, for other modules' tests.
+pub(in crate::stack) fn solicitation_frame() -> Vec<u8> {
+    solicitation(PEER_LINK_LOCAL, LINK_LOCAL, Some(PEER))
+}
+
 fn advertisement(target: Ipv6Addr, link: MacAddress, destination: Ipv6Addr) -> Vec<u8> {
     let mut message = vec![0; icmpv6::DISCOVERY_LIMIT];
     let length =

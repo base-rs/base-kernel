@@ -319,7 +319,9 @@ fn gives_up_duplicates() {
     assert!(client.conflict(GLOBAL));
     assert!(!client.is_tentative(GLOBAL));
     assert_eq!(poll(&mut client, now), vec![], "no probe for it");
-    assert_eq!(client.take_change(), None, "never taken");
+    let change = client.take_change().expect("reported");
+    assert!(!change.has(GLOBAL), "never taken");
+    assert_eq!(change.duplicates, vec![GLOBAL]);
     assert!(!client.has_failed());
 
     // Another host with the link-local address stops autoconfiguration: even after a global address was taken.
@@ -481,4 +483,14 @@ fn takes_an_address_given_by_hand() {
     let mut client = Client::fixed(MAC, 7, 0, local, Prefix::new(local, 64), None);
     let configuration = client.take_change().expect("changed");
     assert!(configuration.routers.is_empty() && configuration.on_link.is_empty());
+}
+
+#[test]
+fn takes_the_link_local_address_given_by_hand_once() {
+    let mut client = Client::fixed(MAC, 7, 0, LINK_LOCAL, Prefix::LINK_LOCAL, None);
+    let start = client.next_deadline();
+    assert_eq!(
+        poll(&mut client, start),
+        vec![Transmission::Probe(LINK_LOCAL)]
+    );
 }

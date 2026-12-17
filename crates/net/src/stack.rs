@@ -111,6 +111,9 @@ pub struct Stack {
     /// This stack's place among the host's shards: its index, and how many there are (none counts as one).
     shard: usize,
     shards: usize,
+    /// Whether IPv4, with ARP, or IPv6 is turned off on the interface (see `turn_off`).
+    ipv4_off: bool,
+    ipv6_off: bool,
 }
 
 /// Which shard should handle a received frame, as `Stack::steer` decides.
@@ -284,6 +287,21 @@ impl Stack {
         self.interface.as_ref()
     }
 
+    /// Turn IPv4, with ARP, off on the interface if `ipv4`, and IPv6 if `ipv6`: their frames are dropped, by the shard that receives them, and nothing is sent to their addresses over the interface. Loopback keeps both.
+    pub fn turn_off(&mut self, ipv4: bool, ipv6: bool) {
+        self.ipv4_off = ipv4;
+        self.ipv6_off = ipv6;
+    }
+
+    /// Whether the interface carries frames of `kind`: IPv4's and ARP's, and IPv6's, unless turned off.
+    fn carries(&self, kind: u16) -> bool {
+        match kind {
+            ethernet::TYPE_ARP | ethernet::TYPE_IPV4 => !self.ipv4_off,
+            ethernet::TYPE_IPV6 => !self.ipv6_off,
+            _ => true,
+        }
+    }
+
     /// This host's addresses.
     fn local(&self) -> Local<'_> {
         Local {
@@ -334,6 +352,10 @@ impl Stack {
         let Some(header) = ethernet::Header::parse(frame) else {
             return Steering::Here;
         };
+        // A family turned off is dropped where it arrives, not copied to every shard.
+        if !self.carries(header.kind) {
+            return Steering::Here;
+        }
         let packet = &frame[ethernet::HEADER_LENGTH..];
         // The packet's addresses, transport protocol and segment, of either family.
         let (source, destination, protocol, segment): (IpAddr, IpAddr, u8, &[u8]) =
@@ -710,6 +732,13 @@ impl Stack {
     /// The address this host sends to `remote` from, over the interface, if a route reaches it: IPv4's interface address, through its network or gateway; or an IPv6 address of the same scope (`slaac::Configuration::source`), on the link or through a router.
     fn route_source(&self, remote: IpAddr) -> Option<IpAddr> {
         let interface = self.interface?;
+        let off = match remote {
+            IpAddr::V4(_) => self.ipv4_off,
+            IpAddr::V6(_) => self.ipv6_off,
+        };
+        if off {
+            return None;
+        }
         match remote {
             // Before it has an address, the interface broadcasts from the unspecified one, as DHCP's clients must.
             IpAddr::V4(remote) => {
@@ -968,6 +997,9 @@ impl Stack {
         else {
             return;
         };
+        if !self.carries(header.kind) {
+            return;
+        }
         let payload = &frame[ethernet::HEADER_LENGTH..];
         if header.kind == ethernet::TYPE_IPV6 {
             // Multicast too: the groups are told apart by their IPv6 addresses.
@@ -1006,6 +1038,9 @@ impl Stack {
         else {
             return;
         };
+        if !self.carries(header.kind) {
+            return;
+        }
         if header.kind == ethernet::TYPE_IPV6
             && (header.destination == interface.mac
                 || crate::ipv6::is_multicast_mac(header.destination))

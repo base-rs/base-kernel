@@ -6,7 +6,7 @@
 //! - `ip=dhcp` (the default), `ip=off`, or `ip=ADDRESS/LENGTH`, such as `ip=10.77.0.2/24`, with `gateway=ADDRESS` naming a router for a static address.
 //! - `ipv6=slaac` (the default), `ipv6=off`, or `ipv6=ADDRESS/LENGTH`, such as `ipv6=2001:db8::5/64`, with `gateway6=ADDRESS` naming a router for a static address. A static address is used beside the link-local address, which neighbor discovery with routers needs, and routers' advertisements are then ignored, as configured by hand.
 //!
-//! So one image serves every setup: a cloud that leases IPv4 addresses, a virtual machine monitor that assigns them, or a network of one family alone. A value that cannot be parsed is a mistake to be fixed, not guessed at: the interface is then left unconfigured. A router that cannot be parsed is left out, with a warning.
+//! So one image serves every setup: a cloud that leases IPv4 addresses, a virtual machine monitor that assigns them, or a network of one family alone. Where a parameter is given more than once, the last is used, as Linux uses it, so that a later one overrides. A value that cannot be parsed is a mistake to be fixed, not guessed at: the interface is then left unconfigured. A router that cannot be parsed is left out, with a warning; one beyond the address's network, or, for IPv6, neither link-local nor in the address's prefix, is used, reached on the link, with a warning, since it is often a typing mistake.
 
 use crate::ipv4::{Address, Cidr};
 use crate::ipv6::Prefix;
@@ -71,7 +71,8 @@ impl Parameters {
             words
                 .clone()
                 .into_iter()
-                .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+                .filter_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+                .last()
         };
         let mut warnings = Vec::new();
         let ipv4 = match value("ip") {
@@ -81,10 +82,14 @@ impl Parameters {
                 let address = Cidr::parse(text).ok_or_else(|| format!("cannot parse ip={text}"))?;
                 let gateway = value("gateway").and_then(|text| {
                     let gateway = Address::parse(text);
-                    if gateway.is_none() {
-                        warnings.push(format!(
+                    match gateway {
+                        None => warnings.push(format!(
                             "cannot parse gateway={text}; continuing without one"
-                        ));
+                        )),
+                        Some(gateway) if !address.contains(gateway) => warnings.push(format!(
+                            "gateway={text} is beyond {address}; reaching it on the link"
+                        )),
+                        Some(_) => {}
                     }
                     gateway
                 });
@@ -97,15 +102,26 @@ impl Parameters {
             Some(text) => {
                 let (address, prefix) =
                     parse_ipv6(text).ok_or_else(|| format!("cannot parse ipv6={text}"))?;
-                if address.is_multicast() || address.is_unspecified() || address.is_loopback() {
+                if address.is_multicast()
+                    || address.is_unspecified()
+                    || address.is_loopback()
+                    || address.to_ipv4_mapped().is_some()
+                {
                     return Err(format!("ipv6={text} is no address for an interface"));
                 }
                 let gateway = value("gateway6").and_then(|text| {
-                    let gateway = text.parse().ok();
-                    if gateway.is_none() {
-                        warnings.push(format!(
-                            "cannot parse gateway6={text}; continuing without one"
-                        ));
+                    let gateway: Option<Ipv6Addr> = text.parse().ok();
+                    match gateway {
+                        None => warnings
+                            .push(format!("cannot parse gateway6={text}; continuing without one")),
+                        Some(gateway)
+                            if !gateway.is_unicast_link_local() && !prefix.contains(gateway) =>
+                        {
+                            warnings.push(format!(
+                                "gateway6={text} is neither link-local nor in {prefix}; reaching it on the link"
+                            ))
+                        }
+                        Some(_) => {}
                     }
                     gateway
                 });
@@ -189,6 +205,49 @@ mod tests {
     }
 
     #[test]
+    fn takes_the_last_of_repeated_parameters() {
+        let (parameters, _) = parse(&[
+            "ip=10.77.0.9/24",
+            "ipv6=off",
+            "ip=10.77.0.2/24",
+            "ipv6=2001:db8:1::5/128",
+        ])
+        .unwrap();
+        assert_eq!(parameters, without_routers(128));
+    }
+
+    #[test]
+    fn warns_of_routers_beyond_the_address() {
+        let (parameters, warnings) = parse(&[
+            "ip=10.77.0.2/24",
+            "gateway=10.78.0.1",
+            "ipv6=2001:db8:1::5/64",
+            "gateway6=2001:db8:2::1",
+        ])
+        .unwrap();
+        assert_eq!(
+            warnings,
+            vec![
+                String::from("gateway=10.78.0.1 is beyond 10.77.0.2/24; reaching it on the link"),
+                String::from(
+                    "gateway6=2001:db8:2::1 is neither link-local nor in 2001:db8:1::/64; reaching it on the link"
+                ),
+            ]
+        );
+        assert_eq!(
+            parameters.ipv4,
+            Ipv4::Static {
+                address: Cidr::parse("10.77.0.2/24").unwrap(),
+                gateway: Address::parse("10.78.0.1"),
+            },
+            "used all the same"
+        );
+        // A link-local router, as clouds give with a /128, is as expected.
+        let (_, warnings) = parse(&["ipv6=2001:db8:1::5/128", "gateway6=fe80::1"]).unwrap();
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
     fn turns_families_off() {
         let (parameters, _) = parse(&["ip=off", "ipv6=off"]).unwrap();
         assert_eq!(
@@ -222,7 +281,7 @@ mod tests {
             parse(&["ipv6=2001:db8::5/x"]),
             Err("cannot parse ipv6=2001:db8::5/x".into())
         );
-        for unusable in ["ff02::1/64", "::/0", "::1/128"] {
+        for unusable in ["ff02::1/64", "::/0", "::1/128", "::ffff:10.0.0.5/128"] {
             assert_eq!(
                 parse(&[&format!("ipv6={unusable}")]),
                 Err(format!("ipv6={unusable} is no address for an interface"))

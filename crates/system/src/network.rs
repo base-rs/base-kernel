@@ -163,6 +163,12 @@ pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
                 .enumerate()
                 .map(|(index, pair)| shard(index, count, Some(interface), Some(pair)))
                 .collect();
+            for shard in &mut shards {
+                shard
+                    .get_mut()
+                    .stack
+                    .turn_off(parameters.ipv4 == Ipv4::Off, parameters.ipv6 == Ipv6::Off);
+            }
             let now = time::monotonic_nanoseconds();
             let stack = &mut shards[UDP].get_mut().stack;
             if parameters.ipv4 == Ipv4::Dhcp {
@@ -259,6 +265,16 @@ fn configure_ipv6(from: usize, number: u64, configuration: Configuration) {
     let mut current = IPV6.lock();
     if number <= current.0 {
         return;
+    }
+    // An address another host has, configured by hand or made from a router's prefix, is worth saying once.
+    for duplicate in &configuration.duplicates {
+        if current
+            .1
+            .as_ref()
+            .is_none_or(|previous| !previous.duplicates.contains(duplicate))
+        {
+            kprintln!("base-kernel: network IPv6 {duplicate} is another host's; given up");
+        }
     }
     // Only changes of address, router or DNS server are worth a line, not of lifetimes.
     let shown = |configuration: &Configuration| {
