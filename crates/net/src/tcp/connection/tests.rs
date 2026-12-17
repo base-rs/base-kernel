@@ -51,7 +51,7 @@ fn pair() -> (Connection, Connection) {
     pair_with(false, false)
 }
 
-/// A connected pair, with timestamps if `timestamps`, and selective acknowledgments if `sack`.
+/// A connected pair, with timestamps if `timestamps`, selective acknowledgments if `sack`, and Reno's congestion control.
 fn pair_with(timestamps: bool, sack: bool) -> (Connection, Connection) {
     let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
     client.offer_timestamps = timestamps;
@@ -69,6 +69,9 @@ fn pair_with(timestamps: bool, sack: bool) -> (Connection, Connection) {
     client.ack_pending = true;
     server.ack_pending = true;
     settle(&mut client, &mut server, 0);
+    // Reno, whose window tests can follow by hand; the simulator measures CUBIC.
+    client.algorithm = Algorithm::Reno;
+    server.algorithm = Algorithm::Reno;
     (client, server)
 }
 

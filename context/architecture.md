@@ -295,6 +295,19 @@ Each milestone ends with something that runs in QEMU and a measurement or test t
 
    Isolated random losses, one a window, gain nothing from SACK. Against Linux, on a tap in a user and network namespace (`unshare -rn`, so that no root is needed) that delays frames to the guest by 5 ms and loses 1% of them (netem), and drops 1% of the guest's on ingress, a verified 16 MiB echo took 6.2–10.0 s with SACK against 9.2–17.3 s without, in five runs on three seeds, and 1.4 s against 2.6 s on a fourth, luckier one. Linux's counters in the namespace show it took every block the guest sent (no `TCPSACKDiscard`), and, sending to the guest, recovered 30 times by SACK with one timeout, where without SACK it timed out 17 times and failed 6 of its 13 recoveries. On the tap without loss, on a quiet host (load 1–6), echo and HTTP throughput did not change: 64-byte echo at 32 connections 601,000–655,000 requests per second against 619,000–629,000, HTTP 596,000–649,000 against 559,000–654,000. The receiver sends no D-SACK (RFC 2883), with which Linux would undo the retransmissions its loss probes and reordering heuristics find needless.
 
+   Then CUBIC (RFC 9438), Linux's congestion control, in `tcp/cubic.rs`, which connections use from here on; Reno's remains for tests and the simulator's comparisons. A loss takes the window to 70% of what was in flight, rather than half; then, in congestion avoidance, it grows towards a cubic function of the time since the epoch began, `W_max + C(t − K)³` with C = 0.4 segments a second cubed, aiming a round trip ahead and at most 1.5 times the window a round trip, concave as it returns to the window before the loss, W_max, which it reaches after K, and convex beyond, probing; and never more slowly than Reno's estimate, growing by 9/17 of a segment a round trip until the window before the loss and by one after, which on short round trips is the faster. A loss while still below the last maximum lowers it to 85% of the window (fast convergence). The arithmetic is in integers, without a floating-point unit's cube root: K by bisection, the cubic in microseconds in 128 bits, and growth counted in 1/1024ths of a byte, so that the small increase each acknowledgment brings adds up. And windows now grow only while they limit what is sent (RFC 7661; RFC 9438, section 5.8): when less than a segment of the window is left after sending, or, in slow start, as on Linux, at least half of it is in flight; time when it does not limit does not count in CUBIC's epoch, so that a connection that idled resumes the cubic where it left it. HyStart++ (RFC 9406), which ends slow start before it overflows a queue, is not here yet. In the simulator (`report`), with SACK:
+
+   | Path | Reno | CUBIC |
+   | --- | --- | --- |
+   | 1 MiB, one loss | 143 ms | 120 ms |
+   | 1 MiB, four losses in a window | 144 ms | 120 ms |
+   | 4 MiB, a queue of one round trip | 386 ms, 17 losses in one recovery | 386 ms, 46 in two |
+   | 2 MiB, 1% random loss each way | 1,110 ms | 825 ms |
+   | 32 MiB, 0.05% random loss | 4,611 ms | 4,165 ms |
+   | 32 MiB, 0.05% random loss, 20 ms round trips | 8,648 ms | 7,666 ms |
+
+   CUBIC regains the shallow queue's limit sooner, and so overflows it again. Through the lossy tap against Linux (`bench/lossy.sh`, 1% each way, 5 ms), the median of eight verified 16 MiB echoes fell from 7.5 s (0.6–12.9 s) with Reno's growth to 2.4 s (0.9–4.3 s); on the tap without loss, on a quiet host, throughput did not change. Long, fast paths gain less than they could while the receive buffer is 256 KiB: at 20 ms, the window it allows is about the path's bandwidth-delay product at 100 Mbit/s, which buffer autotuning is to lift.
+
 Then, in this order: IPv6, configured by SLAAC; files (read-only image, virtio-blk), QUIC over zero-copy UDP with segmentation offload, Firecracker and Cloud Hypervisor, aarch64, public-cloud devices.
 
 ## Testing

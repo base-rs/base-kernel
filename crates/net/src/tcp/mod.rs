@@ -4,6 +4,7 @@
 //! TCP (RFC 9293): segments, and the connections and sockets that exchange them.
 
 pub mod connection;
+mod cubic;
 pub mod header;
 mod sequence;
 mod sockets;

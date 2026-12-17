@@ -143,18 +143,20 @@ impl Transfer {
 
 /// Send `bytes` from one connection to another, through `forward`, with acknowledgments back through `reverse`, and return how it went once the receiver has read every byte, intact. Fails if that takes longer than `limit`. The connections use timestamps and selective acknowledgments, as Linux does by default.
 pub(super) fn transfer(bytes: usize, forward: Link, reverse: Link, limit: u64) -> Transfer {
-    transfer_with(true, bytes, forward, reverse, limit)
+    transfer_with(true, Algorithm::Cubic, bytes, forward, reverse, limit)
 }
 
-/// `transfer`, with selective acknowledgments only if `sack`, and otherwise NewReno's recovery.
+/// `transfer`, with selective acknowledgments only if `sack`, and otherwise NewReno's recovery, and `algorithm`'s congestion control.
 pub(super) fn transfer_with(
     sack: bool,
+    algorithm: Algorithm,
     bytes: usize,
     forward: Link,
     reverse: Link,
     limit: u64,
 ) -> Transfer {
     let (mut sender, mut receiver) = pair_with(true, sack);
+    sender.algorithm = algorithm;
     sender.set_nodelay(true);
     let data: Vec<u8> = (0..bytes).map(|index| (index % 251) as u8).collect();
     let (mut forward, mut reverse) = (Direction::new(forward), Direction::new(reverse));
@@ -267,13 +269,14 @@ fn recovers_from_losses_in_one_window() {
     assert_eq!(transfer.sender.fast_recoveries, 1, "{transfer:?}");
     assert_eq!(transfer.sender.retransmitted_segments, 4, "{transfer:?}");
     // With SACK, the four holes are repaired in one round trip, as one is; NewReno repairs one a round trip, each found by a partial acknowledgment.
-    let one = transfer_with(true, MEGABYTE, deep().dropping(&[100]), deep(), 2 * SECOND);
+    let one = super::simulation::transfer(MEGABYTE, deep().dropping(&[100]), deep(), 2 * SECOND);
     assert!(
         transfer.elapsed < one.elapsed + 2 * MILLISECOND,
         "{transfer:?}, {one:?}"
     );
     let newreno = transfer_with(
         false,
+        Algorithm::Reno,
         MEGABYTE,
         deep().dropping(&[100, 102, 104, 106]),
         deep(),
@@ -288,11 +291,11 @@ fn recovers_from_losses_in_one_window() {
 
 #[test]
 fn overflows_a_shallow_queue_in_slow_start() {
-    // Slow start overshoots the queue and loses segments in one window, which SACK repairs in one recovery, keeping the link busy.
+    // Slow start overshoots the queue and loses segments in one window, which SACK repairs in one recovery, keeping the link busy; CUBIC returns to the queue's limit soon after, and overflows it again.
     let transfer = transfer(4 * MEGABYTE, shallow(), shallow(), 30 * SECOND);
     assert!(transfer.dropped.0 > 10, "{transfer:?}");
     assert_eq!(transfer.sender.timeouts, 0, "{transfer:?}");
-    assert_eq!(transfer.sender.fast_recoveries, 1, "{transfer:?}");
+    assert_eq!(transfer.sender.fast_recoveries, 2, "{transfer:?}");
     assert_eq!(
         transfer.sender.retransmitted_segments, transfer.dropped.0,
         "{transfer:?}"
@@ -302,9 +305,40 @@ fn overflows_a_shallow_queue_in_slow_start() {
         "{transfer:?}"
     );
     // NewReno repairs them at one a round trip, at about half the link's rate.
-    let newreno = transfer_with(false, 4 * MEGABYTE, shallow(), shallow(), 30 * SECOND);
+    let newreno = transfer_with(
+        false,
+        Algorithm::Reno,
+        4 * MEGABYTE,
+        shallow(),
+        shallow(),
+        30 * SECOND,
+    );
     assert_eq!(newreno.sender.timeouts, 0, "{newreno:?}");
     assert!(newreno.goodput(4 * MEGABYTE) > RATE / 3, "{newreno:?}");
+}
+
+#[test]
+fn grows_back_faster_than_reno_after_sparse_losses() {
+    // A loss every 2,000 segments or so: each costs Reno half its window, regained a segment a round trip, and CUBIC 30%, regained along the cubic, or Reno's pace if that is faster.
+    let path = || deep().losing(500, 7);
+    let cubic = transfer(8 * MEGABYTE, path(), deep(), 30 * SECOND);
+    let reno = transfer_with(
+        true,
+        Algorithm::Reno,
+        8 * MEGABYTE,
+        path(),
+        deep(),
+        30 * SECOND,
+    );
+    assert!(
+        cubic.dropped.0 > 1 && cubic.dropped == reno.dropped,
+        "{cubic:?}, {reno:?}"
+    );
+    assert_eq!(cubic.sender.timeouts, 0, "{cubic:?}");
+    assert!(
+        cubic.elapsed < reno.elapsed * 19 / 20,
+        "{cubic:?}, {reno:?}"
+    );
 }
 
 #[test]
@@ -327,7 +361,7 @@ fn completes_through_random_loss() {
 #[ignore]
 fn report() {
     extern crate std;
-    let scenarios: [(&str, usize, Link, Link); 5] = [
+    let scenarios: [(&str, usize, Link, Link); 7] = [
         ("clean, deep queue", 4 * MEGABYTE, deep(), deep()),
         ("one loss", MEGABYTE, deep().dropping(&[100]), deep()),
         (
@@ -343,13 +377,36 @@ fn report() {
             deep().losing(10_000, 7),
             deep().losing(10_000, 11),
         ),
+        (
+            "0.05% random loss",
+            32 * MEGABYTE,
+            deep().losing(500, 7),
+            deep(),
+        ),
+        (
+            "0.05% random loss, 20 ms",
+            32 * MEGABYTE,
+            Link::new(RATE, 2 * DELAY).losing(500, 7),
+            Link::new(RATE, 2 * DELAY),
+        ),
+    ];
+    let configurations = [
+        ("NewReno", false, Algorithm::Reno),
+        ("Reno, SACK", true, Algorithm::Reno),
+        ("CUBIC, SACK", true, Algorithm::Cubic),
     ];
     for (name, bytes, forward, reverse) in scenarios {
-        for (recovery, sack) in [("NewReno", false), ("SACK", true)] {
-            let transfer =
-                transfer_with(sack, bytes, forward.clone(), reverse.clone(), 120 * SECOND);
+        for (configuration, sack, algorithm) in configurations {
+            let transfer = transfer_with(
+                sack,
+                algorithm,
+                bytes,
+                forward.clone(),
+                reverse.clone(),
+                300 * SECOND,
+            );
             std::println!(
-                "{name}, {recovery}: {} kB in {} ms, {} kB/s; dropped {:?}; {:?}",
+                "{name}, {configuration}: {} kB in {} ms, {} kB/s; dropped {:?}; {:?}",
                 bytes / 1024,
                 transfer.elapsed / MILLISECOND,
                 transfer.goodput(bytes) / 1000,

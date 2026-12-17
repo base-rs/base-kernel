@@ -3,8 +3,9 @@
 
 //! One connection's state machine (RFC 9293, section 3.10), with copying send and receive buffers.
 //!
-//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is NewReno (RFC 5681, RFC 6582), with an initial window of ten segments (RFC 6928), and loss recovery, when both sides offer selective acknowledgments (RFC 2018), follows the SACK scoreboard (RFC 6675); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). Resets and SYNs in a synchronized state are checked as RFC 5961 describes.
+//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is CUBIC (RFC 9438), or Reno's (RFC 5681), with an initial window of ten segments (RFC 6928), growing only while it limits what is sent (RFC 7661); loss recovery is NewReno's (RFC 6582), or, when both sides offer selective acknowledgments (RFC 2018), follows the SACK scoreboard (RFC 6675); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). Resets and SYNs in a synchronized state are checked as RFC 5961 describes.
 
+use super::cubic::Cubic;
 use super::header::SACK_BLOCKS;
 use super::{Flags, Header, Options, SackBlocks, Sequence, Timestamp};
 use crate::Error;
@@ -69,6 +70,16 @@ const OUT_OF_ORDER_LIMIT: usize = 64;
 const SCOREBOARD_LIMIT: usize = 128;
 /// How many duplicate acknowledgments, or with SACK how many segments' worth of data beyond a hole, mean that it is lost (RFC 5681, RFC 6675's DupThresh).
 const DUPLICATE_THRESHOLD: usize = 3;
+
+/// How the congestion window grows, and how far it falls on a loss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Algorithm {
+    /// Reno (RFC 5681): by a segment a round trip, and to half; for tests, and the simulator's comparisons.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests choose Reno"))]
+    Reno,
+    /// CUBIC (RFC 9438), as Linux by default.
+    Cubic,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -182,8 +193,12 @@ pub struct Connection {
     quick_acks: u32,
 
     // Congestion control.
+    algorithm: Algorithm,
+    cubic: Cubic,
     congestion_window: usize,
     threshold: usize,
+    /// Whether the congestion window limited what was last sent, without which it does not grow (RFC 7661; RFC 9438, section 5.8).
+    congestion_limited: bool,
     duplicates: u32,
     /// The highest sequence number sent when fast recovery began.
     recovery: Option<Sequence>,
@@ -276,8 +291,11 @@ impl Connection {
             probes: 0,
             last_invalid_ack: None,
             quick_acks: QUICK_ACKS,
+            algorithm: Algorithm::Cubic,
+            cubic: Cubic::default(),
             congestion_window: INITIAL_SEGMENTS * segment_limit.min(DEFAULT_SEGMENT_SIZE),
             threshold: usize::MAX,
+            congestion_limited: false,
             duplicates: 0,
             recovery: None,
             recover: None,
@@ -805,6 +823,46 @@ impl Connection {
         acknowledged
     }
 
+    /// Grow the congestion window for an acknowledgment of `acknowledged` bytes, outside recovery, if it limited what was sent: in slow start by what was acknowledged, up to a segment (RFC 5681, section 3.1, with RFC 3465's limit), and beyond by the algorithm's increase.
+    fn grow(&mut self, acknowledged: usize, now: u64) {
+        let segment_size = self.segment_size;
+        if self.congestion_window < self.threshold {
+            if self.congestion_limited {
+                self.congestion_window += acknowledged.min(segment_size);
+            }
+            return;
+        }
+        match self.algorithm {
+            Algorithm::Reno => {
+                if self.congestion_limited {
+                    self.congestion_window +=
+                        (segment_size * segment_size / self.congestion_window).max(1);
+                }
+            }
+            Algorithm::Cubic => {
+                self.congestion_window = self.cubic.grow(
+                    self.congestion_window,
+                    acknowledged,
+                    segment_size,
+                    self.smoothed.unwrap_or(0),
+                    now,
+                    self.congestion_limited,
+                );
+            }
+        }
+    }
+
+    /// A loss, with `flight` bytes in flight: returns the slow start threshold, to half of what was in flight for Reno, to 70% for CUBIC, which remembers the window too.
+    fn reduce(&mut self, flight: usize) -> usize {
+        match self.algorithm {
+            Algorithm::Reno => (flight / 2).max(2 * self.segment_size),
+            Algorithm::Cubic => {
+                self.cubic
+                    .reduce(self.congestion_window, flight, self.segment_size)
+            }
+        }
+    }
+
     /// Update the round-trip estimates with a sample (RFC 6298, section 2).
     fn measure(&mut self, round_trip: u64) {
         match self.smoothed {
@@ -876,13 +934,7 @@ impl Connection {
                 }
                 // With SACK, the scoreboard says what is lost, and what is in flight.
                 Some(_) => {}
-                None if self.congestion_window < self.threshold => {
-                    self.congestion_window += acknowledged.min(segment_size)
-                }
-                None => {
-                    self.congestion_window +=
-                        (segment_size * segment_size / self.congestion_window).max(1)
-                }
+                None => self.grow(acknowledged, now),
             }
             self.duplicates = 0;
         }
@@ -907,7 +959,7 @@ impl Connection {
                 && self.recover.is_none_or(|recover| acknowledgment > recover)
             {
                 let flight = (self.high - self.unacknowledged) as usize;
-                self.threshold = (flight / 2).max(2 * segment_size);
+                self.threshold = self.reduce(flight);
                 // Without SACK, the window is inflated by the segments the duplicates say have left the network; with it, the pipe counts them.
                 self.congestion_window = if self.sack {
                     self.threshold
@@ -1547,6 +1599,17 @@ impl Connection {
                 pipe += length;
             }
         }
+        // The congestion window limits what is sent when less than a segment of it is left; in slow start, as on Linux, when at least half of it is in flight, so that a sender that fills it in bursts still doubles it each round trip.
+        if sending {
+            let flight = if recovering {
+                pipe
+            } else {
+                (self.next - self.unacknowledged) as usize
+            };
+            self.congestion_limited = flight + self.segment_size > self.congestion_window
+                || (self.congestion_window < self.threshold
+                    && 2 * flight >= self.congestion_window);
+        }
         if self.ack_pending {
             // An acknowledgment carries the highest sequence number sent, which the peer expects even while this side goes back to retransmit, within the window the peer offers, as Linux's `tcp_acceptable_seq`.
             let edge = self.unacknowledged + self.window.min(u32::MAX as usize >> 1) as u32;
@@ -1638,7 +1701,7 @@ impl Connection {
                 }
                 // Go back to the first unacknowledged segment, and start again from one segment's window (RFC 5681, section 3.1).
                 let flight = (self.high - self.unacknowledged) as usize;
-                self.threshold = (flight / 2).max(2 * self.segment_size);
+                self.threshold = self.reduce(flight);
                 self.congestion_window = self.segment_size;
                 self.recovery = None;
                 self.recover = Some(self.high);
