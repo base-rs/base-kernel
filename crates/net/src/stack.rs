@@ -162,9 +162,9 @@ fn write_udp_packet(
     };
     let segment = &mut packet[UDP_OFFSET..end];
     if partial {
-        header.write_partial(segment, source_address, destination_address);
+        header.write_partial(segment, (*source.ip()).into(), (*destination.ip()).into());
     } else {
-        header.write(segment, source_address, destination_address);
+        header.write(segment, (*source.ip()).into(), (*destination.ip()).into());
     }
     ipv4::Header::write(
         packet,
@@ -228,6 +228,7 @@ impl<S: FrameSink> Router<'_, S> {
                 segment_length,
             );
             let segment = &mut packet[ipv4::MINIMUM_HEADER_LENGTH..];
+            let (source, destination) = (ip(source).into(), ip(destination).into());
             if partial {
                 header.write_partial(segment, source, destination, segment_length);
             } else {
@@ -1134,7 +1135,11 @@ impl Stack {
             if let Some((udp, data)) = (if verified {
                 udp::Header::parse_verified(payload)
             } else {
-                udp::Header::parse(header.source, header.destination, payload)
+                udp::Header::parse(
+                    ip(header.source).into(),
+                    ip(header.destination).into(),
+                    payload,
+                )
             }) && udp.destination_port == dhcp::CLIENT_PORT
             {
                 let event = self
@@ -1183,7 +1188,11 @@ impl Stack {
                 let Some((udp, data)) = (if verified {
                     udp::Header::parse_verified(payload)
                 } else {
-                    udp::Header::parse(header.source, header.destination, payload)
+                    udp::Header::parse(
+                        ip(header.source).into(),
+                        ip(header.destination).into(),
+                        payload,
+                    )
                 }) else {
                     return;
                 };
@@ -1203,7 +1212,11 @@ impl Stack {
                 let Some((segment, data)) = (if verified {
                     tcp::Header::parse_verified(payload)
                 } else {
-                    tcp::Header::parse(header.source, header.destination, payload)
+                    tcp::Header::parse(
+                        ip(header.source).into(),
+                        ip(header.destination).into(),
+                        payload,
+                    )
                 }) else {
                     return;
                 };

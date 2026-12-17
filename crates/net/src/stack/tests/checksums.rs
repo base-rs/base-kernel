@@ -82,12 +82,14 @@ fn leaves_checksums_to_a_device_that_computes_them() {
     let packet = &syn.0[ethernet::HEADER_LENGTH..];
     let header = ipv4::Header::parse(packet).unwrap();
     let segment = &packet[header.header_length..header.total_length];
-    assert!(crate::tcp::Header::parse(header.source, header.destination, segment).is_none());
+    assert!(
+        crate::tcp::Header::parse(v4(header.source), v4(header.destination), segment).is_none()
+    );
     assert_eq!(
         segment[16..18],
         checksum::pseudo_header(
-            OUR_ADDRESS.0,
-            PEER_ADDRESS.0,
+            v4(OUR_ADDRESS),
+            v4(PEER_ADDRESS),
             ipv4::PROTOCOL_TCP,
             segment.len()
         )
@@ -98,8 +100,8 @@ fn leaves_checksums_to_a_device_that_computes_them() {
     let packet = &datagram[ethernet::HEADER_LENGTH..];
     let header = ipv4::Header::parse(packet).unwrap();
     let (_, payload) = udp::Header::parse(
-        header.source,
-        header.destination,
+        v4(header.source),
+        v4(header.destination),
         &packet[header.header_length..header.total_length],
     )
     .unwrap();

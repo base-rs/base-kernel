@@ -72,6 +72,11 @@ fn routed_stack() -> Stack {
     Stack::new(Some(interface(Some(GATEWAY))))
 }
 
+/// `address`, as the TCP and UDP headers take it.
+fn v4(address: Address) -> core::net::IpAddr {
+    ip(address).into()
+}
+
 fn socket_address(address: Address, port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(ip(address), port)
 }
@@ -556,7 +561,7 @@ fn resolves_neighbors_before_sending() {
             (PEER, OUR_ADDRESS, PEER_ADDRESS)
         );
         let (udp, data) =
-            udp::Header::parse(header.source, header.destination, &frame[34..]).unwrap();
+            udp::Header::parse(v4(header.source), v4(header.destination), &frame[34..]).unwrap();
         assert_eq!(
             (udp.source_port, udp.destination_port, data),
             (4000, 7, payload)

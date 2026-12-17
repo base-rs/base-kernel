@@ -538,7 +538,7 @@ fn tcp_frame_from(source: Address, header: &Header, payload: &[u8]) -> Vec<u8> {
         length - ipv4::MINIMUM_HEADER_LENGTH,
     );
     let segment = &mut packet[ipv4::MINIMUM_HEADER_LENGTH..];
-    header.write(segment, source, OUR_ADDRESS, &[payload]);
+    header.write(segment, v4(source), v4(OUR_ADDRESS), &[payload]);
     segment[header.length()..].copy_from_slice(payload);
     frame
 }
@@ -549,8 +549,8 @@ pub(super) fn sent_tcp(frame: &[u8]) -> (Header, Vec<u8>) {
     let header = ipv4::Header::parse(packet).unwrap();
     assert_eq!(header.protocol, ipv4::PROTOCOL_TCP);
     let (segment, payload) = Header::parse(
-        header.source,
-        header.destination,
+        v4(header.source),
+        v4(header.destination),
         &packet[header.header_length..header.total_length],
     )
     .unwrap();
