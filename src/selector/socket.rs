@@ -16,7 +16,7 @@ use base_scheduler::{
 };
 use std::future::poll_fn;
 use std::io;
-use std::net::{Ipv4Addr, Shutdown, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, Waker};
@@ -24,6 +24,8 @@ use std::task::{Poll, Waker};
 /// A socket in the kernel's network, closed when dropped: closing a TCP connection lets it finish on its own.
 pub struct KernelSocket {
     kind: Kind,
+    /// Whether it was opened as an IPv6 socket, which also reaches IPv4 peers, by IPv4-mapped addresses (`::ffff:a.b.c.d`), as a dual-stack socket on Linux does.
+    ipv6: bool,
 }
 
 enum Kind {
@@ -153,6 +155,26 @@ impl KernelSocket {
         })
     }
 
+    /// `address`, given for this socket, as the stack takes it (see `inward`).
+    pub(crate) fn inward(&self, address: SocketAddress) -> io::Result<SocketAddr> {
+        inward(self.ipv6, address)
+    }
+
+    /// `address`, from the stack, as this socket reports it (see `outward`).
+    pub(crate) fn outward(&self, address: SocketAddr) -> SocketAddress {
+        outward(self.ipv6, address)
+    }
+
+    /// Whether the socket was opened as an IPv6 socket.
+    pub(crate) fn is_ipv6(&self) -> bool {
+        self.ipv6
+    }
+
+    /// The wildcard address of the socket's family, at port zero.
+    pub(crate) fn unspecified(&self) -> SocketAddr {
+        unspecified(self.ipv6)
+    }
+
     pub(crate) fn require_tcp(&self) -> io::Result<&Arc<Place>> {
         self.place().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "a stream socket is required")
@@ -209,12 +231,47 @@ pub(crate) fn unsupported(what: &str) -> io::Error {
     )
 }
 
-/// An IPv4 socket address; the stack has no IPv6 yet.
-pub(crate) fn ipv4(address: SocketAddress) -> io::Result<SocketAddrV4> {
-    match address {
-        SocketAddress::V4(address) => Ok(address),
-        SocketAddress::V6(_) => Err(unsupported("IPv6")),
+/// `address`, given for a socket of IPv6 if `ipv6`, or else IPv4, as the stack takes it: of the socket's family, with an IPv4-mapped address given to an IPv6 socket as the IPv4 address it maps.
+pub(crate) fn inward(ipv6: bool, address: SocketAddress) -> io::Result<SocketAddr> {
+    match (address, ipv6) {
+        (SocketAddress::V4(address), false) => Ok(address.into()),
+        (SocketAddress::V6(address), true) => Ok(match address.ip().to_ipv4_mapped() {
+            Some(ip) => SocketAddr::new(ip.into(), address.port()),
+            None => SocketAddr::new((*address.ip()).into(), address.port()),
+        }),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the address is not of the socket's family",
+        )),
     }
+}
+
+/// `address`, from the stack, as a socket of IPv6 if `ipv6`, or else IPv4, reports it: an IPv4 address to an IPv6 socket as IPv4-mapped.
+pub(crate) fn outward(ipv6: bool, address: SocketAddr) -> SocketAddress {
+    match (address, ipv6) {
+        (SocketAddr::V4(address), true) => SocketAddress::V6(SocketAddrV6::new(
+            address.ip().to_ipv6_mapped(),
+            address.port(),
+            0,
+            0,
+        )),
+        // Only IPv6's wildcard binding could reach an IPv4 socket, which is bound to IPv4's before the stack would bind it so.
+        (SocketAddr::V6(address), false) => SocketAddress::V4(std::net::SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            address.port(),
+        )),
+        (address, _) => address,
+    }
+}
+
+/// The wildcard address of IPv6 if `ipv6`, or else IPv4, at port zero.
+pub(crate) fn unspecified(ipv6: bool) -> SocketAddr {
+    let ip: IpAddr = if ipv6 {
+        Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        Ipv4Addr::UNSPECIFIED.into()
+    };
+    SocketAddr::new(ip, 0)
 }
 
 /// The waker a pending TCP operation registered with a socket, forgotten if the operation is dropped before it completes, so that abandoned and cancelled operations leave nothing behind.
@@ -339,21 +396,24 @@ impl<R: NameResolver> SocketOpen for KernelSelector<R> {
     ) -> OperationResult<KernelSocket> {
         cancellation.check()?;
         self.core.check_open()?;
-        let kind = match (domain, kind, protocol) {
-            (SocketDomain::Ipv4, SocketType::Datagram, None | Some(SocketProtocol::Udp)) => {
+        let ipv6 = match domain {
+            SocketDomain::Ipv4 => false,
+            SocketDomain::Ipv6 => true,
+        };
+        let kind = match (kind, protocol) {
+            (SocketType::Datagram, None | Some(SocketProtocol::Udp)) => {
                 Kind::Udp(network::with(network::UDP, |network| {
                     network.stack().open_udp()
                 }))
             }
-            (SocketDomain::Ipv4, SocketType::Stream, None | Some(SocketProtocol::Tcp)) => {
+            (SocketType::Stream, None | Some(SocketProtocol::Tcp)) => {
                 let shard = network::home();
                 let id = network::with(shard, |network| network.stack().tcp_open());
                 Kind::Tcp(Arc::new(Place::new((shard, id))))
             }
-            (SocketDomain::Ipv6, _, _) => return Err(unsupported("IPv6").into()),
             _ => return Err(unsupported("this kind of socket").into()),
         };
-        Ok(KernelSocket { kind })
+        Ok(KernelSocket { kind, ipv6 })
     }
 }
 
@@ -366,7 +426,7 @@ impl<R: NameResolver> SocketBind for KernelSelector<R> {
     ) -> OperationResult<()> {
         cancellation.check()?;
         self.core.check_open()?;
-        let address = ipv4(address)?;
+        let address = socket.inward(address)?;
         match &socket.kind {
             Kind::Udp(id) => network::with(network::UDP, |network| {
                 network.stack().bind_udp(*id, address)
@@ -401,9 +461,7 @@ impl<R: NameResolver> SocketLocalAddress for KernelSelector<R> {
             }
         }
         .map_err(io_error)?;
-        Ok(SocketAddress::V4(
-            local.unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-        ))
+        Ok(socket.outward(local.unwrap_or(socket.unspecified())))
     }
 }
 
@@ -414,7 +472,7 @@ impl<R: NameResolver> SocketPeerAddress for KernelSelector<R> {
             .ok_or_else(|| io_error(base_kernel_net::Error::NotConnected))?;
         let peer = network::with(shard, |network| network.stack().tcp_peer_address(id))
             .map_err(io_error)?;
-        Ok(SocketAddress::V4(peer))
+        Ok(socket.outward(peer))
     }
 }
 
@@ -436,7 +494,7 @@ impl<R: NameResolver> SocketListen for KernelSelector<R> {
                     let stack = network.stack();
                     let local = match stack.tcp_local_address(id)? {
                         Some(local) => local,
-                        None => stack.tcp_bind(id, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?,
+                        None => stack.tcp_bind(id, socket.unspecified())?,
                     };
                     Ok((shard, id, local, stack.tcp_settings(id)?))
                 })
@@ -529,8 +587,9 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
                         return Poll::Ready(Ok((
                             KernelSocket {
                                 kind: Kind::Tcp(Arc::new(Place::settled((shard, accepted)))),
+                                ipv6: socket.ipv6,
                             },
-                            SocketAddress::V4(peer),
+                            socket.outward(peer),
                         )));
                     }
                     Some(Err(error)) => return Poll::Ready(Err(io_error(error).into())),
@@ -564,7 +623,7 @@ impl<R: NameResolver> SocketConnect for KernelSelector<R> {
         cancellation.check()?;
         self.core.check_open()?;
         let place = socket.require_tcp()?;
-        let address = ipv4(address)?;
+        let address = socket.inward(address)?;
         place
             .settle(None, |(shard, id)| {
                 network::with(shard, |network| {

@@ -58,7 +58,12 @@ fn send_icmp(
 }
 
 /// Send a neighbor solicitation for `target` to its solicited-node group: from `source`, naming this host's link address, or a duplicate address probe from the unspecified address.
-fn solicit(interface: &Interface, source: Ipv6Addr, target: Ipv6Addr, sink: &mut impl FrameSink) {
+pub(super) fn solicit(
+    interface: &Interface,
+    source: Ipv6Addr,
+    target: Ipv6Addr,
+    sink: &mut impl FrameSink,
+) {
     let group = ipv6::solicited_node(target);
     let link = (!source.is_unspecified()).then_some(interface.mac);
     send_icmp(
@@ -142,7 +147,7 @@ impl Stack {
         self.dropped += release(held, interface, mac, ethernet::TYPE_IPV6, sink);
     }
 
-    /// Handle an IPv6 packet from link address `source_mac`, answering solicitations and pings if `answer`.
+    /// Handle an IPv6 packet from link address `source_mac`, answering solicitations and pings, and taking TCP and UDP, if `answer`; trusting a TCP or UDP checksum if `verified`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn receive_ipv6(
         &mut self,
@@ -150,9 +155,10 @@ impl Stack {
         source_mac: MacAddress,
         packet: &[u8],
         answer: bool,
+        verified: bool,
         now: u64,
         sink: &mut impl FrameSink,
-        _wakers: &mut Vec<Waker>,
+        wakers: &mut Vec<Waker>,
     ) {
         let Some(header) = Header::parse(packet) else {
             return;
@@ -169,6 +175,19 @@ impl Stack {
             return;
         }
         if header.next != ipv6::NEXT_ICMP {
+            // TCP and UDP to this host's addresses, from one that could answer.
+            if answer && unicast && !header.source.is_unspecified() {
+                self.receive_transport(
+                    header.next,
+                    header.source.into(),
+                    header.destination.into(),
+                    header.payload(packet),
+                    verified,
+                    now,
+                    sink,
+                    wakers,
+                );
+            }
             return;
         }
         let Some(message) = icmpv6::parse(&header, header.payload(packet)) else {

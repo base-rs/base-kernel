@@ -5,7 +5,7 @@
 //!
 //! `address_resolve` does what every resolver shares: it checks cancellation, rejects empty and NUL-containing names and services, maps the service to a port (numeric, or from a few well-known names), refuses names that are not IP literals when the hints ask for a numeric host, and makes an entry of each address the resolver returns for each transport the hints allow, in the resolver's order. The resolver, between, turns a name into IP addresses. It is a type parameter, so that an image links only the resolvers it uses, and chosen when the scheduler's type is: `Literals` by default, which knows IP literals, the absent name and `localhost`; a tuple tries its members in turn, so that `(Literals, Hosts, Dns)` would consult a hosts table and then DNS for what `Literals` declines.
 //!
-//! Where it differs from `getaddrinfo`: literals are what Rust's parsers accept, with a numeric IPv6 scope (`fe80::1%2`), but not `127.1`, octal or interface names; names under `localhost` are loopback, as RFC 6761 asks; without a family in the hints, the absent name and `localhost` are IPv4's alone, since only IPv4 is configured, and IPv6 literals are returned unless `address_configured` asks for configured families only, which does not yet drop IPv4 before the interface has an address; raw and other socket types are refused as `InvalidHints`; only `domain`, `http` and `https` are known by name; and a name whose addresses are all of a family not asked for is `NameNotFound`.
+//! Where it differs from `getaddrinfo`: literals are what Rust's parsers accept, with a numeric IPv6 scope (`fe80::1%2`), but not `127.1`, octal or interface names; names under `localhost` are loopback, as RFC 6761 asks; without a family in the hints, the absent name and `localhost` are IPv4's alone, since IPv4 is what every image configures (the resolver does not yet consult the interface's IPv6 configuration, which comes with the DNS client), and IPv6 literals are returned unless `address_configured` asks for configured families only, which does not yet drop IPv4 before the interface has an address; raw and other socket types are refused as `InvalidHints`; only `domain`, `http` and `https` are known by name; and a name whose addresses are all of a family not asked for is `NameNotFound`.
 
 // Only the kernel's selector, and the tests, run the pipeline.
 #![cfg_attr(
@@ -230,7 +230,7 @@ pub(crate) async fn address_resolve(
             address.set_port(port);
             address
         })
-        // Only IPv4 is configured: with `address_configured`, IPv6 addresses are left out.
+        // With `address_configured`, IPv6 addresses are left out: the resolver does not yet consult whether the interface has a global IPv6 address, as `getaddrinfo`'s `AI_ADDRCONFIG` would.
         .filter(|address| {
             hints
                 .domain

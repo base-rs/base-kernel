@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Bring up the network, answer ARP and ping, and echo UDP datagrams and TCP connections on port 7, for a while: `network [SECONDS]` (default 10).
+//! Bring up the network, answer ARP, neighbor discovery and pings, and echo UDP datagrams and TCP connections on port 7, over IPv4 and IPv6, for a while: `network [SECONDS]` (default 10). The sockets are IPv6 ones bound to `[::]:7`, which take IPv4 too, as a dual-stack server's do.
 //!
 //! Boot with a virtio-net device and an address, for example on the tap device `bktap0` (see the readme):
 //!
@@ -35,20 +35,20 @@ fn main() -> std::io::Result<()> {
     let socket = scheduler.block_on(async {
         let socket = scheduler
             .socket_open(
-                SocketDomain::Ipv4,
+                SocketDomain::Ipv6,
                 SocketType::Datagram,
                 Some(SocketProtocol::Udp),
                 &never,
             )
             .await?;
         scheduler
-            .socket_bind(&socket, "0.0.0.0:7".parse().unwrap(), &never)
+            .socket_bind(&socket, "[::]:7".parse().unwrap(), &never)
             .await?;
         let listener = scheduler
-            .socket_open(SocketDomain::Ipv4, SocketType::Stream, None, &never)
+            .socket_open(SocketDomain::Ipv6, SocketType::Stream, None, &never)
             .await?;
         scheduler
-            .socket_bind(&listener, "0.0.0.0:7".parse().unwrap(), &never)
+            .socket_bind(&listener, "[::]:7".parse().unwrap(), &never)
             .await?;
         scheduler.socket_listen(&listener, 128, &never).await?;
         std::io::Result::Ok((socket, listener))

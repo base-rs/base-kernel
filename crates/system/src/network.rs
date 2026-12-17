@@ -79,8 +79,10 @@ fn shard(
 ) -> Mutex<Shard> {
     let mut stack = Stack::new(interface);
     stack.set_shard(index, count);
-    if device.as_ref().is_some_and(QueuePair::segments) {
-        stack.set_segmentation(crate::drivers::net::virtio::SEGMENTATION_BURST);
+    for ipv6 in [false, true] {
+        if device.as_ref().is_some_and(|device| device.segments(ipv6)) {
+            stack.set_segmentation(crate::drivers::net::virtio::SEGMENTATION_BURST, ipv6);
+        }
     }
     // Unpredictable ephemeral ports and TCP sequence numbers, from the processor's random number generator.
     let random = || arch::rdrand().unwrap_or(0);
@@ -437,7 +439,7 @@ impl Shard {
     pub fn send_udp(
         &mut self,
         id: base_kernel_net::SocketId,
-        destination: core::net::SocketAddrV4,
+        destination: core::net::SocketAddr,
         payload: &[&[u8]],
         dont_route: bool,
         wakers: &mut Vec<Waker>,

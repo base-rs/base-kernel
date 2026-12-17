@@ -14,11 +14,11 @@ fn shard(index: usize, count: usize) -> Stack {
     stack
 }
 
-fn peer(port: u16) -> SocketAddrV4 {
+fn peer(port: u16) -> SocketAddr {
     socket_address(PEER_ADDRESS, port)
 }
 
-fn ours(port: u16) -> SocketAddrV4 {
+fn ours(port: u16) -> SocketAddr {
     socket_address(OUR_ADDRESS, port)
 }
 
@@ -66,7 +66,7 @@ fn steers_frames_to_the_shards_that_handle_them() {
         assert_eq!(stack.steer(frame), Steering::Here);
     }
     // A connection's first segment goes to whichever shard listens.
-    let (server, _) = listener(&mut stack, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 80));
+    let (server, _) = listener(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 80));
     let opening = tcp_frame(&syn(80), &[]);
     assert_eq!(stack.steer(&opening), Steering::Here);
     assert_eq!(
@@ -113,7 +113,7 @@ fn chooses_ephemeral_ports_from_its_own_partition() {
     for _ in 0..16 {
         let id = stack.tcp_open();
         let local = stack
-            .tcp_bind(id, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .tcp_bind(id, v4_socket(Ipv4Addr::UNSPECIFIED, 0))
             .unwrap();
         assert_eq!(local.port() % 4, 2);
         let client = stack.tcp_open();

@@ -5,7 +5,7 @@
 //!
 //! A receive registers its task's waker with the socket while the socket's queue is empty, and copies from the queued datagram once one arrives, consuming it unless peeking; an owned read waits for a datagram before it takes a buffer from its pool, so an idle reader holds none. A send completes at once: the stack queues the frame on the device, or delivers to a socket on this host.
 
-use super::socket::{KernelSocket, io_error, ipv4};
+use super::socket::{KernelSocket, inward, io_error, outward, unspecified};
 use super::{Core, KernelSelector, NameResolver};
 use base_kernel_net::{Datagram, SocketId};
 use base_kernel_system::network;
@@ -36,10 +36,10 @@ fn scatter<'a>(source: &[u8], ranges: impl Iterator<Item = &'a mut [u8]>) -> usi
 }
 
 /// The result of receiving `datagram` into `bytes` of `capacity`.
-fn result(datagram: &Datagram, bytes: usize, capacity: usize) -> SocketRecvResult {
+fn result(datagram: &Datagram, bytes: usize, capacity: usize, ipv6: bool) -> SocketRecvResult {
     SocketRecvResult {
         bytes,
-        address: Some(SocketAddress::V4(datagram.source)),
+        address: Some(outward(ipv6, datagram.source)),
         truncated: datagram.payload.len() > capacity,
         ..SocketRecvResult::default()
     }
@@ -65,6 +65,8 @@ impl Drop for WaitingReceive {
 pub struct KernelPacketReader<'scheduler> {
     selector: &'scheduler Core,
     id: SocketId,
+    /// Whether the socket is an IPv6 one, to which senders' addresses are reported as such.
+    ipv6: bool,
     pool: Option<HeapBufferPool>,
     closed: bool,
 }
@@ -165,7 +167,7 @@ impl SocketPacketReader for KernelPacketReader<'_> {
             buffer.as_mut()[..bytes].copy_from_slice(&datagram.payload[..bytes]);
             buffer.truncate(bytes);
             return Ok(Some(OwnedSocketRecvMessage::new(
-                result(&datagram, bytes, capacity),
+                result(&datagram, bytes, capacity, self.ipv6),
                 buffer,
             )));
         }
@@ -177,9 +179,10 @@ impl SocketPacketReader for KernelPacketReader<'_> {
         cancellation: &Cancellation,
     ) -> OperationResult<SocketRecvResult> {
         let capacity = buffer.len();
+        let ipv6 = self.ipv6;
         self.receive(cancellation, |datagram| {
             let bytes = scatter(&datagram.payload, std::iter::once(&mut *buffer));
-            (result(datagram, bytes, capacity), true)
+            (result(datagram, bytes, capacity, ipv6), true)
         })
         .await
     }
@@ -200,12 +203,13 @@ impl SocketPacketReader for KernelPacketReader<'_> {
         cancellation: &Cancellation,
     ) -> OperationResult<SocketRecvResult> {
         let capacity = buffers.iter().map(|buffer| buffer.len()).sum();
+        let ipv6 = self.ipv6;
         self.receive(cancellation, |datagram| {
             let bytes = scatter(
                 &datagram.payload,
                 buffers.iter_mut().map(|buffer| &mut **buffer),
             );
-            (result(datagram, bytes, capacity), !flags.peek)
+            (result(datagram, bytes, capacity, ipv6), !flags.peek)
         })
         .await
     }
@@ -218,6 +222,7 @@ impl SocketPacketReader for KernelPacketReader<'_> {
     ) -> (OperationResult<SocketRecvResult>, Buffers) {
         let count = buffers.buffer_count();
         let capacity = (0..count).map(|index| buffers.buffer(index).len()).sum();
+        let ipv6 = self.ipv6;
         let received = self
             .receive(cancellation, |datagram| {
                 // One range at a time: the sequence lends each range through its own mutable borrow.
@@ -228,7 +233,7 @@ impl SocketPacketReader for KernelPacketReader<'_> {
                     range[..copied].copy_from_slice(&datagram.payload[bytes..bytes + copied]);
                     bytes += copied;
                 }
-                (result(datagram, bytes, capacity), !flags.peek)
+                (result(datagram, bytes, capacity, ipv6), !flags.peek)
             })
             .await;
         (received, buffers)
@@ -244,6 +249,8 @@ impl SocketPacketReader for KernelPacketReader<'_> {
 pub struct KernelPacketWriter<'scheduler> {
     selector: &'scheduler Core,
     id: SocketId,
+    /// Whether the socket is an IPv6 one, which takes IPv6 addresses, IPv4-mapped for IPv4 peers.
+    ipv6: bool,
     closed: bool,
 }
 
@@ -266,7 +273,8 @@ impl KernelPacketWriter<'_> {
                 "a destination address is required: base-kernel's UDP sockets are never connected",
             )
         })?;
-        let destination = ipv4(address)?;
+        let destination = inward(self.ipv6, address)?;
+        let ipv6 = self.ipv6;
         let selector = self.selector;
         let id = self.id;
         let watched = !cancellation.is_never();
@@ -277,6 +285,13 @@ impl KernelPacketWriter<'_> {
                 return Poll::Ready(Err(error.into()));
             }
             let mut network = network::lock(network::UDP);
+            // An unbound IPv4 socket is bound to IPv4's wildcard, not to IPv6's, which the stack would choose, reaching both.
+            if !ipv6
+                && let Ok(None) = network.stack().local_address(id)
+                && let Err(error) = network.stack().bind_udp(id, unspecified(false))
+            {
+                return Poll::Ready(Err(io_error(error).into()));
+            }
             match network.send_udp(id, destination, &pieces(), flags.dont_route, &mut wakers) {
                 Err(base_kernel_net::Error::QueueFull) => {
                     if network.wait_for_transmit(context.waker()) {
@@ -396,6 +411,7 @@ impl<R: NameResolver> SocketPacketReading for KernelSelector<R> {
         Ok(KernelPacketReader {
             selector: &self.core,
             id: socket.require_udp()?,
+            ipv6: socket.is_ipv6(),
             pool: None,
             closed: false,
         })
@@ -410,6 +426,7 @@ impl<R: NameResolver> SocketPacketReading for KernelSelector<R> {
         Ok(KernelPacketReader {
             selector: &self.core,
             id: socket.require_udp()?,
+            ipv6: socket.is_ipv6(),
             pool: Some(pool),
             closed: false,
         })
@@ -426,6 +443,7 @@ impl<R: NameResolver> SocketPacketWriting for KernelSelector<R> {
         Ok(KernelPacketWriter {
             selector: &self.core,
             id: socket.require_udp()?,
+            ipv6: socket.is_ipv6(),
             closed: false,
         })
     }

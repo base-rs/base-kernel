@@ -3,11 +3,18 @@
 
 use super::*;
 use alloc::vec;
+use core::net::SocketAddrV4;
 
 mod simulation;
 
-const CLIENT: SocketAddrV4 = SocketAddrV4::new(core::net::Ipv4Addr::new(10, 77, 0, 1), 40_000);
-const SERVER: SocketAddrV4 = SocketAddrV4::new(core::net::Ipv4Addr::new(10, 77, 0, 2), 80);
+const CLIENT: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
+    core::net::Ipv4Addr::new(10, 77, 0, 1),
+    40_000,
+));
+const SERVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
+    core::net::Ipv4Addr::new(10, 77, 0, 2),
+    80,
+));
 /// Initial sequence numbers near the wrap, so that every test crosses it.
 const CLIENT_ISS: Sequence = Sequence(u32::MAX - 100);
 const SERVER_ISS: Sequence = Sequence(u32::MAX - 5_000);

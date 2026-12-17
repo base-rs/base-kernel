@@ -3,7 +3,7 @@
 
 //! virtio-net (virtio 1.x, section 5.1), with as many queue pairs as asked for and the device offers.
 //!
-//! The driver posts buffers and returns used ones; it has no protocol knowledge. With `VIRTIO_NET_F_MRG_RXBUF` and `VIRTIO_NET_F_GUEST_TSO4`, the device may deliver a TCP segment over IPv4 of up to about 64 KiB, which the host did not cut, across several receive buffers: the driver gathers them into one frame. With `VIRTIO_NET_F_HOST_TSO4`, a transmitted TCP segment may be up to about 64 KiB, which the device cuts into segments of the size its header gives: such frames are written into one of a few large buffers, which a transmit descriptor points at until the device returns it. Every frame is preceded by a 12-byte `virtio_net_hdr`. With `VIRTIO_NET_F_CSUM`, a transmitted frame's header can ask the device to complete its TCP or UDP checksum; with `VIRTIO_NET_F_GUEST_CSUM`, a received frame's header says whether the device verified its checksum, or that it has none yet, coming from the host, which then needs no verifying.
+//! The driver posts buffers and returns used ones; it has no protocol knowledge. With `VIRTIO_NET_F_MRG_RXBUF` and `VIRTIO_NET_F_GUEST_TSO4` or `VIRTIO_NET_F_GUEST_TSO6`, the device may deliver a TCP segment over IPv4 or IPv6 of up to about 64 KiB, which the host did not cut, across several receive buffers: the driver gathers them into one frame. With `VIRTIO_NET_F_HOST_TSO4` or `VIRTIO_NET_F_HOST_TSO6`, a transmitted TCP segment over that family may be up to about 64 KiB, which the device cuts into segments of the size its header gives: such frames are written into one of a few large buffers, which a transmit descriptor points at until the device returns it. Every frame is preceded by a 12-byte `virtio_net_hdr`. With `VIRTIO_NET_F_CSUM`, a transmitted frame's header can ask the device to complete its TCP or UDP checksum; with `VIRTIO_NET_F_GUEST_CSUM`, a received frame's header says whether the device verified its checksum, or that it has none yet, coming from the host, which then needs no verifying.
 //!
 //! With `VIRTIO_NET_F_MQ`, the device has up to `max_virtqueue_pairs` receive and transmit queue pairs, of which the driver enables some through the control queue; each pair is a `QueuePair`, for one shard of the network, raising its own MSI-X entry. Which pair the device delivers a frame to is its choice: a tap device sends a flow's frames to the queue that last transmitted on it, or else by a hash of the flow.
 
@@ -16,13 +16,15 @@ use core::ptr::read_volatile;
 
 /// The device completes transmitted frames' checksums.
 const FEATURE_CHECKSUM: u64 = 1 << 0;
-/// The device cuts transmitted TCP segments over IPv4 into segments of a given size (requires `FEATURE_CHECKSUM`).
+/// The device cuts transmitted TCP segments over IPv4, or over IPv6, into segments of a given size (requires `FEATURE_CHECKSUM`).
 const FEATURE_SEGMENTATION: u64 = 1 << 11;
+const FEATURE_SEGMENTATION6: u64 = 1 << 12;
 /// Received frames' headers say whether their checksums need verifying.
 const FEATURE_GUEST_CHECKSUM: u64 = 1 << 1;
 const FEATURE_MAC: u64 = 1 << 5;
-/// The device may deliver TCP segments over IPv4 that it did not cut into segments (requires `FEATURE_GUEST_CHECKSUM`; with `FEATURE_MERGEABLE`, across several buffers).
+/// The device may deliver TCP segments over IPv4, or over IPv6, that it did not cut into segments (requires `FEATURE_GUEST_CHECKSUM`; with `FEATURE_MERGEABLE`, across several buffers).
 const FEATURE_GUEST_SEGMENTATION: u64 = 1 << 7;
+const FEATURE_GUEST_SEGMENTATION6: u64 = 1 << 8;
 /// The device may spread a received frame across several buffers, saying how many in the first buffer's header.
 const FEATURE_MERGEABLE: u64 = 1 << 15;
 const FEATURE_CONTROL_QUEUE: u64 = 1 << 17;
@@ -38,10 +40,11 @@ const HEADER_LENGTH: usize = 12;
 const HEADER_NEEDS_CHECKSUM: u8 = 1;
 /// In a received header's flags: the device verified the checksum.
 const HEADER_DATA_VALID: u8 = 2;
-/// In the header's `gso_type`: a TCP segment over IPv4, to cut at `gso_size` (offset 4) after `hdr_len` bytes of headers (offset 2).
+/// In the header's `gso_type`: a TCP segment over IPv4, or IPv6, to cut at `gso_size` (offset 4) after `hdr_len` bytes of headers (offset 2).
 const HEADER_SEGMENT_TCP4: u8 = 1;
-/// The longest frame a receive gathers from several buffers: an IPv4 packet of up to 64 KiB, after the Ethernet header.
-const GATHER_LIMIT: usize = 14 + 65_535;
+const HEADER_SEGMENT_TCP6: u8 = 4;
+/// The longest frame a receive gathers from several buffers: an IPv6 packet's 40-byte header and payload of up to 64 KiB, after the Ethernet header, longer than any IPv4 packet.
+const GATHER_LIMIT: usize = 14 + 40 + 65_535;
 /// The large transmit buffers for segmented frames, per queue pair, and their size: a frame of up to 64 KiB of headers and payload, after the header. The device returns each once it has taken the frame, not once the peer has it, so they bound bursts waiting to be sent, not data in flight (unless the host's vhost-net copies nothing, with its `experimental_zcopytx`, and returns them only once the host has sent the data); with all of them lent, connections wait for one as for a full queue.
 const LARGE_BUFFERS: u16 = 16;
 const LARGE_SIZE: usize = 66 * 1024;
@@ -74,8 +77,9 @@ pub struct QueuePair {
     /// Whether the device completes transmitted checksums, and says which received ones need no verifying.
     checksums: bool,
     verifies: bool,
-    /// Large buffers for segmented frames, if the device segments.
+    /// Large buffers for segmented frames, if the device segments; and for which families it does, IPv4 and IPv6.
     large: Option<Large>,
+    segments: [bool; 2],
     /// Whether received frames may span several buffers; the frame being gathered from them, which may continue in the next `receive`; and the buffer to gather the next one in.
     mergeable: bool,
     gather: Option<Gather>,
@@ -155,9 +159,11 @@ impl VirtioNet {
             | FEATURE_MAC
             | FEATURE_CHECKSUM
             | FEATURE_SEGMENTATION
+            | FEATURE_SEGMENTATION6
             | FEATURE_GUEST_CHECKSUM
             | FEATURE_MERGEABLE
             | FEATURE_GUEST_SEGMENTATION
+            | FEATURE_GUEST_SEGMENTATION6
             | if pairs > 1 {
                 FEATURE_CONTROL_QUEUE | FEATURE_MULTIQUEUE
             } else {
@@ -168,9 +174,14 @@ impl VirtioNet {
                 wanted,
                 &[
                     (FEATURE_SEGMENTATION, FEATURE_CHECKSUM),
+                    (FEATURE_SEGMENTATION6, FEATURE_CHECKSUM),
                     // Without mergeable buffers, unsegmented frames would need receive buffers of 64 KiB each.
                     (
                         FEATURE_GUEST_SEGMENTATION,
+                        FEATURE_GUEST_CHECKSUM | FEATURE_MERGEABLE,
+                    ),
+                    (
+                        FEATURE_GUEST_SEGMENTATION6,
                         FEATURE_GUEST_CHECKSUM | FEATURE_MERGEABLE,
                     ),
                     (FEATURE_MULTIQUEUE, FEATURE_CONTROL_QUEUE),
@@ -233,10 +244,16 @@ impl VirtioNet {
             )?;
         }
         let transport = Arc::new(transport);
-        let segments = features & FEATURE_SEGMENTATION != 0;
+        let segments =
+            [FEATURE_SEGMENTATION, FEATURE_SEGMENTATION6].map(|feature| features & feature != 0);
         let large = queues
             .iter()
-            .map(|(_, transmit)| segments.then(|| Large::new(transmit.size)).transpose())
+            .map(|(_, transmit)| {
+                segments
+                    .contains(&true)
+                    .then(|| Large::new(transmit.size))
+                    .transpose()
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let pairs = queues
             .into_iter()
@@ -258,6 +275,7 @@ impl VirtioNet {
                     checksums: features & FEATURE_CHECKSUM != 0,
                     verifies: features & FEATURE_GUEST_CHECKSUM != 0,
                     large,
+                    segments,
                     mergeable: features & FEATURE_MERGEABLE != 0,
                     gather: None,
                     gathered: if features & FEATURE_MERGEABLE != 0 {
@@ -398,9 +416,9 @@ impl QueuePair {
         }
     }
 
-    /// Whether the device cuts large TCP segments (see `Transmitter::send_segmented`).
-    pub fn segments(&self) -> bool {
-        self.large.is_some()
+    /// Whether the device cuts large TCP segments over IPv6 if `ipv6`, or else IPv4 (see `Transmitter::send_segmented`).
+    pub fn segments(&self, ipv6: bool) -> bool {
+        self.segments[usize::from(ipv6)]
     }
 
     /// Notify the device of frames posted since the last flush.
@@ -501,7 +519,11 @@ impl Transmitter<'_> {
         let header = &mut bytes[..HEADER_LENGTH];
         header.fill(0);
         header[0] = HEADER_NEEDS_CHECKSUM;
-        header[1] = HEADER_SEGMENT_TCP4;
+        header[1] = if segmentation.ipv6 {
+            HEADER_SEGMENT_TCP6
+        } else {
+            HEADER_SEGMENT_TCP4
+        };
         header[2..4].copy_from_slice(&(segmentation.headers as u16).to_le_bytes());
         header[4..6].copy_from_slice(&(segmentation.size as u16).to_le_bytes());
         header[6..8].copy_from_slice(&(segmentation.start as u16).to_le_bytes());
