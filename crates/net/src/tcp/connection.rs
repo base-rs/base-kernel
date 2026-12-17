@@ -980,8 +980,9 @@ impl Connection {
         {
             if window > 0 {
                 self.probes = 0;
-                // A closed window opens: the probes' backoff ends, and data in flight is timed afresh, as Linux does.
+                // A closed window opens: the probes' backoff ends, and data in flight is timed afresh, as Linux does; and the time it was closed, which the peer limited, does not count in CUBIC's epoch.
                 if self.window == 0 {
+                    self.cubic.resume(now);
                     self.timeout = self.base_timeout();
                     self.retransmit_deadline =
                         (self.high != self.unacknowledged).then(|| now + self.timeout);
