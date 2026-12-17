@@ -1566,6 +1566,10 @@ impl Connection {
                 if fin {
                     flags = flags | Flags::FIN;
                 }
+                // New data after nothing was in flight: the idle time does not count in CUBIC's epoch.
+                if self.high == self.unacknowledged && self.next == self.high {
+                    self.cubic.resume(now);
+                }
                 let header = self.header(self.next, flags, now);
                 if !emit(&header, &pieces(&self.send_buffer, offset, length)) {
                     break;
@@ -1702,6 +1706,7 @@ impl Connection {
                 // Go back to the first unacknowledged segment, and start again from one segment's window (RFC 5681, section 3.1).
                 let flight = (self.high - self.unacknowledged) as usize;
                 self.threshold = self.reduce(flight);
+                self.cubic.timed_out();
                 self.congestion_window = self.segment_size;
                 self.recovery = None;
                 self.recover = Some(self.high);

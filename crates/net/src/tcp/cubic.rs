@@ -69,6 +69,19 @@ impl Cubic {
         (flight * BETA.0 / BETA.1).max(2 * segment)
     }
 
+    /// A retransmission timeout, after `reduce`: the first epoch after it grows from the window it begins with, as from a maximum, K being 0 (section 4.8).
+    pub fn timed_out(&mut self) {
+        self.maximum = 0;
+    }
+
+    /// Sending resumes at `now` with nothing in flight: the time since the last acknowledgment, idle, does not count in the epoch, as on Linux (`CA_EVENT_TX_START`), so that the cubic resumes where it left off.
+    pub fn resume(&mut self, now: u64) {
+        if let Some(epoch) = &mut self.epoch {
+            epoch.start += now.saturating_sub(self.last);
+        }
+        self.last = now;
+    }
+
     /// The window in congestion avoidance after an acknowledgment of `acknowledged` bytes at `now`, from `window`, with segments of `segment` bytes and a smoothed round trip of `round_trip` nanoseconds (section 4.2 to 4.4). The window grows only if `limited`, if it limited what was sent; while it does not, time does not count (section 5.8).
     pub fn grow(
         &mut self,
@@ -221,6 +234,19 @@ mod tests {
     }
 
     #[test]
+    fn grows_from_the_window_it_begins_with_after_a_timeout() {
+        let mut cubic = Cubic::default();
+        cubic.reduce(1000 * SEGMENT, 1000 * SEGMENT, SEGMENT);
+        cubic.timed_out();
+        // Slow start, after the timeout, reaches 300 segments: the cubic starts there, convex, rather than climbing back towards 1,000.
+        let window = cubic.grow(300 * SEGMENT, SEGMENT, SEGMENT, 0, SECOND, true);
+        let epoch = cubic.epoch.unwrap();
+        assert_eq!(epoch.return_time, 0);
+        assert_eq!(cubic.maximum, 300 * SEGMENT);
+        assert!(window - 300 * SEGMENT < SEGMENT);
+    }
+
+    #[test]
     fn grows_as_reno_at_least_on_short_round_trips() {
         // A round trip of a millisecond: the cubic would take seconds, Reno's estimate a segment every round trip or two.
         let round_trip = MILLISECOND;
@@ -262,8 +288,15 @@ mod tests {
         );
         let growth = next - grown;
         assert!(growth < SEGMENT, "{growth}");
+        // Nor, resuming after an idle hour with nothing in flight, does the hour.
+        let start = cubic.epoch.unwrap().start;
+        cubic.resume(7_201 * SECOND + 1);
+        assert_eq!(cubic.epoch.unwrap().start, start + 3_600 * SECOND);
+        assert_eq!(cubic.last, 7_201 * SECOND + 1);
         // Before any epoch, nothing moves.
         let mut idle = Cubic::default();
+        idle.resume(SECOND);
+        assert_eq!(idle.epoch, None);
         assert_eq!(
             idle.grow(window, SEGMENT, SEGMENT, round_trip, SECOND, false),
             window
