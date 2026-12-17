@@ -11,8 +11,8 @@ use base_kernel_system::network;
 use base_scheduler::{
     BufferPoolOptions, BufferPooling, Cancellation, HeapBufferPool, OperationResult, SocketAccept,
     SocketAddress, SocketBind, SocketClose, SocketConnect, SocketDomain, SocketGetOption,
-    SocketListen, SocketLocalAddress, SocketOpen, SocketOperation, SocketPeerAddress,
-    SocketProtocol, SocketSetOption, SocketShutdown, SocketType, TcpNoDelay,
+    SocketKeepalive, SocketListen, SocketLocalAddress, SocketOpen, SocketOperation,
+    SocketPeerAddress, SocketProtocol, SocketSetOption, SocketShutdown, SocketType, TcpNoDelay,
 };
 use std::future::poll_fn;
 use std::io;
@@ -91,8 +91,8 @@ impl Place {
         if let Some(to) = shard
             && to != from
         {
-            // Nothing waits on an unbound, unconnected socket, so it moves by being opened again there, with its option.
-            let nodelay = network::with(from, |shard| shard.stack().tcp_nodelay(id))?;
+            // Nothing waits on an unbound, unconnected socket, so it moves by being opened again there, with its options.
+            let settings = network::with(from, |shard| shard.stack().tcp_settings(id))?;
             network::with(from, |shard| {
                 shard.transmit(|stack, now, sink| stack.tcp_close(id, now, sink))
             })?;
@@ -100,7 +100,7 @@ impl Place {
                 shard.transmit(|stack, now, sink| {
                     let moved = stack.tcp_open();
                     stack
-                        .tcp_set_nodelay(moved, nodelay, now, sink)
+                        .tcp_set_settings(moved, settings, now, sink)
                         .map(|()| moved)
                 })
             })?;
@@ -430,7 +430,7 @@ impl<R: NameResolver> SocketListen for KernelSelector<R> {
         self.core.check_open()?;
         let place = socket.require_tcp()?;
         let backlog = usize::try_from(backlog).unwrap_or(0);
-        let (home, id, local, nodelay) = place
+        let (home, id, local, settings) = place
             .settle(None, |(shard, id)| {
                 network::with(shard, |network| {
                     let stack = network.stack();
@@ -438,7 +438,7 @@ impl<R: NameResolver> SocketListen for KernelSelector<R> {
                         Some(local) => local,
                         None => stack.tcp_bind(id, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?,
                     };
-                    Ok((shard, id, local, stack.tcp_nodelay(id)?))
+                    Ok((shard, id, local, stack.tcp_settings(id)?))
                 })
             })
             .map_err(io_error)?;
@@ -453,7 +453,7 @@ impl<R: NameResolver> SocketListen for KernelSelector<R> {
                     network.transmit(|stack, now, sink| {
                         let replica = stack.tcp_open();
                         let bound = stack
-                            .tcp_set_nodelay(replica, nodelay, now, sink)
+                            .tcp_set_settings(replica, settings, now, sink)
                             .and_then(|()| stack.tcp_bind(replica, local));
                         match bound {
                             Ok(_) => Ok(replica),
@@ -621,8 +621,44 @@ impl<R: NameResolver> SocketShutdown for KernelSelector<R> {
     }
 }
 
+impl<R: NameResolver> KernelSelector<R> {
+    /// Change a TCP socket's options, and those of a listener's copies, whose connections take them.
+    fn configure(
+        &self,
+        socket: &KernelSocket,
+        cancellation: &Cancellation,
+        change: impl Fn(&mut tcp::Settings),
+    ) -> OperationResult<()> {
+        cancellation.check()?;
+        self.core.check_open()?;
+        let place = socket.require_tcp()?;
+        for (shard, id) in place.listeners() {
+            network::with(shard, |network| {
+                network.transmit(|stack, now, sink| {
+                    let mut settings = stack.tcp_settings(id)?;
+                    change(&mut settings);
+                    stack.tcp_set_settings(id, settings, now, sink)
+                })
+            })
+            .map_err(io_error)?;
+        }
+        Ok(())
+    }
+
+    /// A TCP socket's options.
+    fn settings(
+        &self,
+        socket: &KernelSocket,
+        cancellation: &Cancellation,
+    ) -> OperationResult<tcp::Settings> {
+        cancellation.check()?;
+        self.core.check_open()?;
+        let (shard, id) = socket.require_tcp()?.get();
+        Ok(network::with(shard, |network| network.stack().tcp_settings(id)).map_err(io_error)?)
+    }
+}
+
 impl<R: NameResolver> SocketSetOption<TcpNoDelay> for KernelSelector<R> {
-    /// Set the option on the socket, and on a listener's copies, whose connections take it.
     async fn socket_set_option(
         &self,
         socket: &KernelSocket,
@@ -630,16 +666,7 @@ impl<R: NameResolver> SocketSetOption<TcpNoDelay> for KernelSelector<R> {
         value: bool,
         cancellation: &Cancellation,
     ) -> OperationResult<()> {
-        cancellation.check()?;
-        self.core.check_open()?;
-        let place = socket.require_tcp()?;
-        for (shard, id) in place.listeners() {
-            network::with(shard, |network| {
-                network.transmit(|stack, now, sink| stack.tcp_set_nodelay(id, value, now, sink))
-            })
-            .map_err(io_error)?;
-        }
-        Ok(())
+        self.configure(socket, cancellation, |settings| settings.nodelay = value)
     }
 }
 
@@ -650,10 +677,31 @@ impl<R: NameResolver> SocketGetOption<TcpNoDelay> for KernelSelector<R> {
         _: TcpNoDelay,
         cancellation: &Cancellation,
     ) -> OperationResult<bool> {
-        cancellation.check()?;
-        self.core.check_open()?;
-        let (shard, id) = socket.require_tcp()?.get();
-        Ok(network::with(shard, |network| network.stack().tcp_nodelay(id)).map_err(io_error)?)
+        Ok(self.settings(socket, cancellation)?.nodelay)
+    }
+}
+
+impl<R: NameResolver> SocketSetOption<SocketKeepalive> for KernelSelector<R> {
+    /// Keep-alive with Linux's default timing: probes after two hours idle, every 75 seconds, nine before giving up (`base_kernel_net::tcp::connection::KEEPALIVE_TIME` and the others).
+    async fn socket_set_option(
+        &self,
+        socket: &KernelSocket,
+        _: SocketKeepalive,
+        value: bool,
+        cancellation: &Cancellation,
+    ) -> OperationResult<()> {
+        self.configure(socket, cancellation, |settings| settings.keepalive = value)
+    }
+}
+
+impl<R: NameResolver> SocketGetOption<SocketKeepalive> for KernelSelector<R> {
+    async fn socket_get_option(
+        &self,
+        socket: &KernelSocket,
+        _: SocketKeepalive,
+        cancellation: &Cancellation,
+    ) -> OperationResult<bool> {
+        Ok(self.settings(socket, cancellation)?.keepalive)
     }
 }
 

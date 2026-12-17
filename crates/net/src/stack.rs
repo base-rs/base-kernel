@@ -857,20 +857,21 @@ impl Stack {
         self.tcp(now, sink, |tcp, emit| tcp.shutdown(id, how, now, emit))
     }
 
-    pub fn tcp_set_nodelay(
+    /// Set a TCP socket's options, and its connection's.
+    pub fn tcp_set_settings(
         &mut self,
         id: tcp::SocketId,
-        nodelay: bool,
+        settings: tcp::Settings,
         now: u64,
         sink: &mut impl FrameSink,
     ) -> Result<(), Error> {
         self.tcp(now, sink, |tcp, emit| {
-            tcp.set_nodelay(id, nodelay, now, emit)
+            tcp.set_settings(id, settings, now, emit)
         })
     }
 
-    pub fn tcp_nodelay(&self, id: tcp::SocketId) -> Result<bool, Error> {
-        self.tcp.nodelay(id)
+    pub fn tcp_settings(&self, id: tcp::SocketId) -> Result<tcp::Settings, Error> {
+        self.tcp.settings(id)
     }
 
     /// Close a TCP socket's handle; its connection finishes on its own.

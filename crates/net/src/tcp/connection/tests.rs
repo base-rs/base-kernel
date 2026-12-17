@@ -1256,6 +1256,130 @@ fn counts_no_idle_time_in_cubics_epoch() {
 }
 
 #[test]
+fn probes_an_idle_peer_and_gives_up_on_a_silent_one() {
+    let (mut client, mut server) = pair();
+    assert_eq!(client.next_deadline(), None, "off by default");
+    client.set_keepalive(true, 1_000);
+    assert!(client.keepalive());
+    let first = 1_000 + KEEPALIVE_TIME;
+    assert_eq!(client.next_deadline(), Some(first));
+    client.poll(first - 1);
+    assert!(emitted(&mut client, first - 1).is_empty());
+    // Idle long enough: a probe, one before the next sequence number to send, which the peer answers.
+    client.poll(first);
+    let probe = emitted(&mut client, first);
+    assert_eq!(probe.len(), 1);
+    assert_eq!(probe[0].0.sequence, client.unacknowledged + u32::MAX);
+    assert_eq!(probe[0].0.flags, Flags::ACK);
+    assert!(probe[0].1.is_empty());
+    assert_eq!(client.next_deadline(), Some(first + KEEPALIVE_INTERVAL));
+    deliver(&mut server, &probe, first);
+    let answer = emitted(&mut server, first);
+    assert_eq!(answer.len(), 1);
+    deliver(&mut client, &answer, first + 10);
+    assert_eq!(
+        client.next_deadline(),
+        Some(first + 10 + KEEPALIVE_TIME),
+        "heard from: idle again from the answer"
+    );
+    // A silent peer: a probe each interval, then a timeout and a reset.
+    let mut now = first + 10 + KEEPALIVE_TIME;
+    for _ in 0..KEEPALIVE_PROBES {
+        assert_eq!(client.next_deadline(), Some(now));
+        client.poll(now);
+        assert_eq!(emitted(&mut client, now).len(), 1);
+        now += KEEPALIVE_INTERVAL;
+    }
+    client.poll(now);
+    assert_eq!(client.state(), State::Closed);
+    assert_eq!(client.error(), Some(Error::TimedOut));
+    assert_eq!(emitted(&mut client, now)[0].0.flags, Flags::RST);
+}
+
+#[test]
+fn hears_a_live_peer_through_timestamps_and_a_rebooted_one_reset() {
+    for reset in [false, true] {
+        let (mut client, mut server) = pair_with(true, true);
+        client.set_keepalive(true, 0);
+        let due = client.next_deadline().unwrap();
+        client.poll(due);
+        let probe = emitted(&mut client, due);
+        assert_eq!(probe.len(), 1);
+        if reset {
+            // The peer rebooted: it answers an acknowledgment of nothing it knows with a reset at that acknowledgment (RFC 9293, section 3.10.7.1).
+            let rst = Header {
+                source_port: probe[0].0.destination_port,
+                destination_port: probe[0].0.source_port,
+                sequence: probe[0].0.acknowledgment,
+                acknowledgment: Sequence(0),
+                flags: Flags::RST,
+                window: 0,
+                options: Options::default(),
+            };
+            client.receive(&rst, &[], due + 1_000_000);
+            assert_eq!(client.state(), State::Closed);
+            assert_eq!(client.error(), Some(Error::ConnectionReset));
+        } else {
+            // A live peer, with timestamps: its answer passes PAWS, and counts as hearing from it.
+            deliver(&mut server, &probe, due + 1_000_000);
+            let answer = emitted(&mut server, due + 1_000_000);
+            assert_eq!(answer.len(), 1);
+            deliver(&mut client, &answer, due + 2_000_000);
+            assert_eq!(client.keepalive_probes, 0);
+            assert_eq!(
+                client.next_deadline(),
+                Some(due + 2_000_000 + KEEPALIVE_TIME)
+            );
+        }
+    }
+}
+
+#[test]
+fn keeps_alive_only_an_idle_synchronized_connection() {
+    let (mut client, mut server) = pair();
+    client.set_nodelay(true);
+    client.set_keepalive(true, 0);
+    // Data in flight: the retransmission timer watches the peer instead.
+    client.write([&b"data"[..]]).unwrap();
+    let data = emitted(&mut client, 5);
+    assert_eq!(client.next_deadline(), client.retransmit_deadline);
+    deliver(&mut server, &data, 5);
+    server.poll(server.next_deadline().unwrap());
+    deliver(&mut client, &emitted(&mut server, 5), 7);
+    assert_eq!(client.next_deadline(), Some(7 + KEEPALIVE_TIME));
+    // Turned off, nothing; on again, idle from then.
+    client.set_keepalive(false, 9);
+    assert_eq!(client.next_deadline(), None);
+    client.set_keepalive(true, 20);
+    client.set_keepalive(true, 30);
+    assert_eq!(
+        client.next_deadline(),
+        Some(20 + KEEPALIVE_TIME),
+        "already on"
+    );
+    // Closed for writing, waiting for the peer's FIN, it still probes.
+    client.shutdown_write();
+    let fin = emitted(&mut client, 40);
+    deliver(&mut server, &fin, 40);
+    deliver(&mut client, &emitted(&mut server, 40), 50);
+    assert_eq!(client.state(), State::FinWait2);
+    assert_eq!(client.next_deadline(), Some(50 + KEEPALIVE_TIME));
+    // A device without room keeps the probe until it has some.
+    client.poll(50 + KEEPALIVE_TIME);
+    client.transmit(50 + KEEPALIVE_TIME, &mut |_, _| false);
+    assert_eq!(emitted(&mut client, 50 + KEEPALIVE_TIME).len(), 1);
+    // One due, then turned off before it went: it does not go.
+    client.poll(50 + KEEPALIVE_TIME + KEEPALIVE_INTERVAL);
+    client.set_keepalive(false, 60 + KEEPALIVE_TIME + KEEPALIVE_INTERVAL);
+    assert!(emitted(&mut client, 60 + KEEPALIVE_TIME + KEEPALIVE_INTERVAL).is_empty());
+    // Before the handshake finishes, nothing.
+    let mut opening = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    opening.set_keepalive(true, 0);
+    emitted(&mut opening, 0);
+    assert_eq!(opening.next_deadline(), opening.retransmit_deadline);
+}
+
+#[test]
 fn keeps_a_bounded_scoreboard_of_plausible_blocks() {
     let (mut client, _) = pair_with(false, true);
     client.set_nodelay(true);
