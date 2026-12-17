@@ -1065,7 +1065,7 @@ fn survives_hostile_segments() {
         options: crate::tcp::Options {
             maximum_segment_size: Some(0),
             window_scale: Some(200),
-            timestamp: None,
+            ..crate::tcp::Options::default()
         },
         ..syn(80)
     };

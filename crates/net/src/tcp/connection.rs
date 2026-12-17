@@ -3,9 +3,10 @@
 
 //! One connection's state machine (RFC 9293, section 3.10), with copying send and receive buffers.
 //!
-//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is NewReno (RFC 5681, RFC 6582), with an initial window of ten segments (RFC 6928); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). Resets and SYNs in a synchronized state are checked as RFC 5961 describes.
+//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is NewReno (RFC 5681, RFC 6582), with an initial window of ten segments (RFC 6928), and loss recovery, when both sides offer selective acknowledgments (RFC 2018), follows the SACK scoreboard (RFC 6675); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). Resets and SYNs in a synchronized state are checked as RFC 5961 describes.
 
-use super::{Flags, Header, Options, Sequence, Timestamp};
+use super::header::SACK_BLOCKS;
+use super::{Flags, Header, Options, SackBlocks, Sequence, Timestamp};
 use crate::Error;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -64,6 +65,10 @@ pub const ORPHAN_PROBES: u32 = 8;
 const INITIAL_SEGMENTS: usize = 10;
 /// The most out-of-order segments held for reassembly.
 const OUT_OF_ORDER_LIMIT: usize = 64;
+/// The most ranges the SACK scoreboard keeps: a peer's report of more is ignored, and the data recovered as without it.
+const SCOREBOARD_LIMIT: usize = 128;
+/// How many duplicate acknowledgments, or with SACK how many segments' worth of data beyond a hole, mean that it is lost (RFC 5681, RFC 6675's DupThresh).
+const DUPLICATE_THRESHOLD: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -137,9 +142,13 @@ pub struct Connection {
     recent: u32,
     recent_at: u64,
     last_acknowledgment: Sequence,
+    /// Whether this side offers selective acknowledgments, and whether both sides take them (RFC 2018, section 2).
+    offer_sack: bool,
+    sack: bool,
     receive_buffer: VecDeque<u8>,
-    /// Segments beyond `receive_next`, ordered, waiting for the gap before them to fill.
-    out_of_order: Vec<(Sequence, VecDeque<u8>)>,
+    /// Segments beyond `receive_next`, ordered, waiting for the gap before them to fill, with when each range last grew, counted by `holds`, which orders the SACK blocks that report them.
+    out_of_order: Vec<(Sequence, VecDeque<u8>, u64)>,
+    holds: u64,
     /// Where the peer's FIN is, once it has arrived, possibly out of order.
     fin_at: Option<Sequence>,
     fin_received: bool,
@@ -182,6 +191,10 @@ pub struct Connection {
     recover: Option<Sequence>,
     /// Retransmit the first unacknowledged segment at once.
     retransmit_first: bool,
+    /// The scoreboard (RFC 6675): what the peer has selectively acknowledged beyond `unacknowledged`, as disjoint ranges in order, each from its first sequence number to the one after its last.
+    sacked: Vec<(Sequence, Sequence)>,
+    /// HighRxt: where the last retransmission in recovery ended, below which holes are not sent again.
+    retransmitted_to: Sequence,
 
     statistics: Statistics,
 
@@ -240,8 +253,11 @@ impl Connection {
             recent: 0,
             recent_at: 0,
             last_acknowledgment: Sequence(0),
+            offer_sack: true,
+            sack: false,
             receive_buffer: VecDeque::new(),
             out_of_order: Vec::new(),
+            holds: 0,
             fin_at: None,
             fin_received: false,
             read_shutdown: false,
@@ -266,6 +282,8 @@ impl Connection {
             recovery: None,
             recover: None,
             retransmit_first: false,
+            sacked: Vec::new(),
+            retransmitted_to: initial_send,
             statistics: Statistics::default(),
             close_deadline: None,
             orphaned: false,
@@ -322,6 +340,7 @@ impl Connection {
             self.recent_at = now;
             self.segment_size -= TIMESTAMP_LENGTH;
         }
+        self.sack = self.offer_sack && syn.options.sack_permitted;
         self.congestion_window = INITIAL_SEGMENTS * self.segment_size;
         // Both sides scale only if both offer to (RFC 7323, section 2.2).
         self.scaling = syn.options.window_scale.is_some();
@@ -751,6 +770,12 @@ impl Connection {
         self.send_buffer.drain(..data);
         self.unacknowledged = acknowledgment;
         self.next = self.next.max(acknowledgment);
+        // Ranges the cumulative acknowledgment reaches are behind it, or, if it stops within one, given up by the peer (RFC 2018, section 8), to be sent again as any unacknowledged data.
+        let behind = self
+            .sacked
+            .partition_point(|&(start, _)| start <= acknowledgment);
+        self.sacked.drain(..behind);
+        self.retransmitted_to = self.retransmitted_to.max(acknowledgment);
         if self
             .recover
             .is_some_and(|recover| acknowledgment >= recover)
@@ -820,25 +845,37 @@ impl Connection {
         }
         let window = usize::from(segment.window) << self.send_shift;
         let segment_size = self.segment_size;
-        if acknowledgment > self.unacknowledged {
+        let advanced = acknowledgment > self.unacknowledged;
+        let mut acknowledged = 0;
+        if advanced {
             let echo = segment
                 .options
                 .timestamp
                 .filter(|_| self.timestamps)
                 .map(|timestamp| timestamp.echo);
-            let acknowledged = self.acknowledge(acknowledgment, echo, now);
+            acknowledged = self.acknowledge(acknowledgment, echo, now);
+        }
+        // The SACK blocks, beyond the cumulative acknowledgment as it now stands.
+        let sacked = if self.sack {
+            self.take_sack(&segment.options.sack)
+        } else {
+            0
+        };
+        if advanced {
             match self.recovery {
                 // A full acknowledgment ends fast recovery (RFC 6582, section 3.2).
                 Some(recovery) if acknowledgment >= recovery => {
                     self.congestion_window = self.threshold;
                     self.recovery = None;
                 }
-                // A partial one: the next hole is lost too.
-                Some(_) => {
+                // A partial one, without SACK: the next hole is lost too.
+                Some(_) if !self.sack => {
                     self.retransmit_first = true;
                     self.congestion_window =
                         self.congestion_window.saturating_sub(acknowledged) + segment_size;
                 }
+                // With SACK, the scoreboard says what is lost, and what is in flight.
+                Some(_) => {}
                 None if self.congestion_window < self.threshold => {
                     self.congestion_window += acknowledged.min(segment_size)
                 }
@@ -848,25 +885,39 @@ impl Connection {
                 }
             }
             self.duplicates = 0;
-        } else if acknowledgment == self.unacknowledged
-            && payload.is_empty()
-            && !segment.flags.contains(Flags::FIN)
-            && window == self.window
-            && self.high != self.unacknowledged
-        {
-            // A duplicate acknowledgment (RFC 5681, section 2): the third means a segment is lost, unless it is from before the last recovery or timeout (RFC 6582, section 3.2); during recovery, each one means a segment has left the network.
+        }
+        // A duplicate acknowledgment (RFC 5681, section 2), or with SACK any that reports more data held beyond a gap (RFC 6675, section 2); with SACK, one that reports nothing new, such as a duplicate's report (RFC 2883), is none, but one that reports nothing at all still is, for a peer that takes SACK and sends no blocks.
+        let duplicate = sacked > 0
+            || (!advanced
+                && acknowledgment == self.unacknowledged
+                && payload.is_empty()
+                && !segment.flags.contains(Flags::FIN)
+                && window == self.window
+                && self.high != self.unacknowledged
+                && (!self.sack || segment.options.sack.is_empty()));
+        if duplicate {
+            // The third, or with SACK enough data held beyond the first unacknowledged byte, means it is lost, unless that is from before the last recovery or timeout (RFC 6582, section 3.2; RFC 6675, section 5); during recovery without SACK, each one means a segment has left the network.
             self.duplicates += 1;
             if self.recovery.is_some() {
-                self.congestion_window += segment_size;
-            } else if self.duplicates == 3
+                if !self.sack {
+                    self.congestion_window += segment_size;
+                }
+            } else if (self.duplicates as usize >= DUPLICATE_THRESHOLD
+                || self.lost(self.sacked.len(), self.sacked_bytes()))
                 && self.recover.is_none_or(|recover| acknowledgment > recover)
             {
                 let flight = (self.high - self.unacknowledged) as usize;
                 self.threshold = (flight / 2).max(2 * segment_size);
-                self.congestion_window = self.threshold + 3 * segment_size;
+                // Without SACK, the window is inflated by the segments the duplicates say have left the network; with it, the pipe counts them.
+                self.congestion_window = if self.sack {
+                    self.threshold
+                } else {
+                    self.threshold + 3 * segment_size
+                };
                 self.recovery = Some(self.high);
                 self.recover = Some(self.high);
                 self.retransmit_first = true;
+                self.retransmitted_to = self.unacknowledged;
                 self.sample = None;
                 self.statistics.fast_recoveries += 1;
             }
@@ -952,7 +1003,12 @@ impl Connection {
                 if quick {
                     self.quick_acks -= 1;
                 }
-                if filled || quick || self.unacknowledged_received >= 2 * self.segment_size {
+                // Data that fills a gap, or part of one, is acknowledged at once (RFC 5681, section 4.2).
+                if filled
+                    || quick
+                    || !self.out_of_order.is_empty()
+                    || self.unacknowledged_received >= 2 * self.segment_size
+                {
                     self.ack_pending = true;
                 } else if self.ack_deadline.is_none() {
                     self.ack_deadline = Some(now + ACK_DELAY);
@@ -986,26 +1042,28 @@ impl Connection {
 
     /// Keep data that arrived beyond a gap, as disjoint ranges in order, merging it with those it touches or overlaps: so that the window of segments that follows a loss is one range, rather than one entry each, and what is held, being within the receive window and disjoint, never exceeds it. A merge keeps the largest range and copies into it only what lies outside it, at either end, so that small segments cost their own bytes however large the ranges they join. At most `OUT_OF_ORDER_LIMIT` ranges, and so holes, are kept; data that would make another is dropped.
     fn hold(&mut self, sequence: Sequence, data: &[u8]) {
+        self.holds += 1;
+        let held = self.holds;
         let offset = |at: Sequence| (at - self.receive_next) as usize;
         let (start, end) = (offset(sequence), offset(sequence) + data.len());
         // The ranges from `first` to `last`, exclusive, touch or overlap the data.
         let first = self
             .out_of_order
-            .partition_point(|(at, bytes)| offset(*at) + bytes.len() < start);
+            .partition_point(|(at, bytes, _)| offset(*at) + bytes.len() < start);
         let last = self
             .out_of_order
-            .partition_point(|(at, _)| offset(*at) <= end);
+            .partition_point(|(at, _, _)| offset(*at) <= end);
         if first == last {
             if self.out_of_order.len() < OUT_OF_ORDER_LIMIT {
                 self.out_of_order
-                    .insert(first, (sequence, data.iter().copied().collect()));
+                    .insert(first, (sequence, data.iter().copied().collect(), held));
             }
             return;
         }
         let pieces: Vec<(usize, VecDeque<u8>)> = self
             .out_of_order
             .drain(first..last)
-            .map(|(at, bytes)| (offset(at), bytes))
+            .map(|(at, bytes, _)| (offset(at), bytes))
             .collect();
         let largest = (0..pieces.len())
             .max_by_key(|&index| pieces[index].1.len())
@@ -1050,16 +1108,128 @@ impl Connection {
         base.extend(front.iter().copied());
         base.rotate_right(front.len());
         self.out_of_order
-            .insert(first, (self.receive_next + merged_start as u32, base));
+            .insert(first, (self.receive_next + merged_start as u32, base, held));
+    }
+
+    /// The SACK blocks for an acknowledgment, while data is held beyond a gap: the range that grew last first, then the others by how recently they grew, so that blocks repeat across acknowledgments, in case some are lost; as many as fit beside a timestamp (RFC 2018, section 4).
+    fn sack_blocks(&self) -> SackBlocks {
+        let mut blocks = SackBlocks::default();
+        if !self.sack {
+            return blocks;
+        }
+        let limit = SACK_BLOCKS - usize::from(self.timestamps);
+        let mut before = u64::MAX;
+        while blocks.len() < limit
+            && let Some((start, bytes, held)) = self
+                .out_of_order
+                .iter()
+                .filter(|(_, _, held)| *held < before)
+                .max_by_key(|(_, _, held)| *held)
+        {
+            blocks.push(*start, *start + bytes.len() as u32);
+            before = *held;
+        }
+        blocks
+    }
+
+    /// Take an acknowledgment's SACK blocks into the scoreboard: those beyond `unacknowledged` and within what was sent; others, from a duplicate's report (RFC 2883), a reordered acknowledgment, or a confused or hostile peer, are ignored. Returns how many sequence numbers they newly acknowledged.
+    fn take_sack(&mut self, blocks: &SackBlocks) -> usize {
+        let mut newly = 0;
+        for (start, end) in blocks.iter() {
+            if self.unacknowledged < start && start < end && end <= self.high {
+                newly += self.mark_sacked(start, end);
+            }
+        }
+        newly
+    }
+
+    /// Add a range to the scoreboard, merging those it touches or overlaps, unless it would make one more range than `SCOREBOARD_LIMIT`. Returns how many of its sequence numbers were new to it.
+    fn mark_sacked(&mut self, start: Sequence, end: Sequence) -> usize {
+        let first = self.sacked.partition_point(|&(_, last)| last < start);
+        let last = self.sacked.partition_point(|&(first, _)| first <= end);
+        if first == last {
+            if self.sacked.len() >= SCOREBOARD_LIMIT {
+                return 0;
+            }
+            self.sacked.insert(first, (start, end));
+            return (end - start) as usize;
+        }
+        let known: usize = self.sacked[first..last]
+            .iter()
+            .map(|&(from, to)| (to.min(end) - from.max(start)) as usize)
+            .sum();
+        let merged = (
+            self.sacked[first].0.min(start),
+            self.sacked[last - 1].1.max(end),
+        );
+        self.sacked.splice(first..last, [merged]);
+        (end - start) as usize - known
+    }
+
+    fn sacked_bytes(&self) -> usize {
+        self.sacked
+            .iter()
+            .map(|&(start, end)| (end - start) as usize)
+            .sum()
+    }
+
+    /// IsLost (RFC 6675, section 4) for a hole beneath `ranges` SACKed ranges of `bytes` in all: lost if they are `DUPLICATE_THRESHOLD` or more, or more than one fewer segments' worth.
+    fn lost(&self, ranges: usize, bytes: usize) -> bool {
+        ranges >= DUPLICATE_THRESHOLD || bytes > (DUPLICATE_THRESHOLD - 1) * self.segment_size
+    }
+
+    /// The holes in the scoreboard, from `unacknowledged` up to `high`, each with whether it is lost: the last, beyond every range, never is.
+    fn holes(&self) -> impl Iterator<Item = (Sequence, Sequence, bool)> + '_ {
+        let mut ranges = self.sacked.len();
+        let mut bytes = self.sacked_bytes();
+        let mut from = self.unacknowledged;
+        self.sacked
+            .iter()
+            .copied()
+            .chain([(self.high, self.high)])
+            .map(move |(start, end)| {
+                let hole = (from, start, self.lost(ranges, bytes));
+                ranges = ranges.saturating_sub(1);
+                bytes -= (end - start) as usize;
+                from = end;
+                hole
+            })
+    }
+
+    /// The pipe (RFC 6675, section 4): an estimate of the sequence numbers in flight, which are those not SACKed and not lost, and those retransmitted.
+    fn pipe(&self) -> usize {
+        self.holes()
+            .map(|(from, to, lost)| {
+                let in_flight = if lost { 0 } else { (to - from) as usize };
+                let retransmitted = if self.retransmitted_to > from {
+                    (self.retransmitted_to.min(to) - from) as usize
+                } else {
+                    0
+                };
+                in_flight + retransmitted
+            })
+            .sum()
+    }
+
+    /// The next segment of a hole to retransmit in recovery (RFC 6675's NextSeg, rules 1 and 3): the first not yet retransmitted, of a lost hole if `lost`, of any below the highest SACKed range otherwise. Returns where it starts, and its length.
+    fn next_hole(&self, lost: bool) -> Option<(Sequence, usize)> {
+        let count = self.sacked.len();
+        self.holes()
+            .take(count)
+            .take_while(|&(_, _, hole_lost)| hole_lost || !lost)
+            .find_map(|(from, to, _)| {
+                let start = from.max(self.retransmitted_to);
+                (start < to).then(|| (start, ((to - start) as usize).min(self.segment_size)))
+            })
     }
 
     /// Move held segments that the gap's filling has reached into the receive buffer. Returns whether any were.
     fn reassemble(&mut self) -> bool {
         let mut filled = false;
-        while let Some((sequence, _)) = self.out_of_order.first()
+        while let Some((sequence, _, _)) = self.out_of_order.first()
             && *sequence <= self.receive_next
         {
-            let (sequence, data) = self.out_of_order.remove(0);
+            let (sequence, data, _) = self.out_of_order.remove(0);
             let skip = (self.receive_next - sequence) as usize;
             if skip < data.len() {
                 self.receive_buffer.extend(data.range(skip..));
@@ -1098,6 +1268,12 @@ impl Connection {
                 window_scale: (self.state == State::SynSent || self.scaling)
                     .then_some(self.receive_shift),
                 timestamp,
+                sack_permitted: if self.state == State::SynSent {
+                    self.offer_sack
+                } else {
+                    self.sack
+                },
+                ..Options::default()
             }
         } else {
             Options {
@@ -1139,6 +1315,32 @@ impl Connection {
         self.advertised = self
             .receive_window()
             .min(usize::from(u16::MAX) << self.receive_shift);
+    }
+
+    /// A segment carrying data was sent, acknowledging what has arrived: but no SACK blocks, which would take its payload's room, so that while data is held beyond a gap, a pending acknowledgment still follows to carry them.
+    fn acknowledged_with_data(&mut self) {
+        let blocks = self.ack_pending && self.sack && !self.out_of_order.is_empty();
+        self.acknowledged();
+        self.ack_pending = blocks;
+    }
+
+    /// Retransmit `length` bytes from `start`, a hole in the scoreboard, in recovery. Returns whether `emit` took the segment.
+    fn retransmit_hole(
+        &mut self,
+        start: Sequence,
+        length: usize,
+        now: u64,
+        emit: &mut impl FnMut(&Header, &[&[u8]]) -> bool,
+    ) -> bool {
+        let header = self.header(start, Flags::ACK, now);
+        let offset = (start - self.unacknowledged) as usize;
+        if !emit(&header, &pieces(&self.send_buffer, offset, length)) {
+            return false;
+        }
+        self.count_sent(start, length);
+        self.retransmitted_to = start + length as u32;
+        self.acknowledged_with_data();
+        true
     }
 
     /// Emit the segments the connection has to send now, through `emit`, which returns `false` when it has no room for one; the rest wait for the next call.
@@ -1212,7 +1414,10 @@ impl Connection {
             // Only what was sent: an acknowledgment of more could not be taken.
             let in_flight =
                 ((self.high - self.unacknowledged) as usize).min(self.send_buffer.len());
-            let length = in_flight.min(self.segment_size);
+            let unsacked = self.sacked.first().map_or(usize::MAX, |&(start, _)| {
+                (start - self.unacknowledged) as usize
+            });
+            let length = in_flight.min(self.segment_size).min(unsacked);
             let fin = self.fin_sent && length == self.send_buffer.len();
             let flags = if fin {
                 Flags::ACK | Flags::FIN
@@ -1223,19 +1428,47 @@ impl Connection {
             if emit(&header, &pieces(&self.send_buffer, 0, length)) {
                 self.count_sent(self.unacknowledged, length);
                 self.retransmit_first = false;
-                self.acknowledged();
+                self.retransmitted_to = self
+                    .retransmitted_to
+                    .max(self.unacknowledged + length as u32);
+                self.acknowledged_with_data();
+            }
+        }
+        // In recovery with SACK, what may be sent is the congestion window less the pipe, and lost holes go first (RFC 6675, section 5).
+        let recovering = sending && self.sack && self.recovery.is_some();
+        let mut pipe = if recovering { self.pipe() } else { 0 };
+        if recovering {
+            while self.congestion_window.saturating_sub(pipe) >= self.segment_size
+                && let Some((start, length)) = self.next_hole(true)
+                && self.retransmit_hole(start, length, now, emit)
+            {
+                pipe += length;
             }
         }
         if sending {
             loop {
+                // After a timeout, what the peer has since selectively acknowledged is not sent again.
+                if let Some(&(_, end)) = self
+                    .sacked
+                    .iter()
+                    .find(|&&(start, end)| start <= self.next && self.next < end)
+                {
+                    self.next = end;
+                    continue;
+                }
                 let offset = (self.next - self.unacknowledged) as usize;
                 let in_flight = offset;
                 let available = self.send_buffer.len().saturating_sub(offset);
                 let fin_due = self.fin_queued && offset <= self.send_buffer.len();
-                let allowance = self
-                    .window
-                    .min(self.congestion_window)
-                    .saturating_sub(in_flight);
+                let allowance = if recovering {
+                    self.window
+                        .saturating_sub(offset)
+                        .min(self.congestion_window.saturating_sub(pipe))
+                } else {
+                    self.window
+                        .min(self.congestion_window)
+                        .saturating_sub(in_flight)
+                };
                 let mut length = available
                     .min(allowance)
                     .min(self.segment_size.max(self.burst));
@@ -1249,11 +1482,19 @@ impl Connection {
                 {
                     length -= tail;
                 }
+                // Sending again after a timeout, stop short of what the peer holds: a segment so cut is sent however short.
+                let mut cut = false;
+                if let Some(&(start, _)) = self.sacked.iter().find(|&&(start, _)| start > self.next)
+                    && ((start - self.next) as usize) < length
+                {
+                    length = (start - self.next) as usize;
+                    cut = true;
+                }
                 let fin = fin_due && length == available;
                 if length == 0 && !fin {
                     break;
                 }
-                let short = length < self.segment_size && !fin;
+                let short = length < self.segment_size && !fin && !cut;
                 // The sender's silly window avoidance (RFC 1122, section 4.2.3.4): while data is in flight, a short segment that the windows cut short waits, unless it is at least half the largest window the peer has offered.
                 if short && length < available && in_flight > 0 && length < self.largest_window / 2
                 {
@@ -1278,9 +1519,11 @@ impl Connection {
                     break;
                 }
                 self.count_sent(self.next, length);
-                self.acknowledged();
+                self.acknowledged_with_data();
+                pipe += length;
                 let end = self.next + (length + usize::from(fin)) as u32;
-                if self.sample.is_none() && self.next == self.high {
+                // In recovery, which clears the sample, nothing is timed: the acknowledgment that covers new data waits for the holes below it, which are sent again (Karn's algorithm, RFC 6298, section 3).
+                if self.sample.is_none() && self.next == self.high && self.recovery.is_none() {
                     self.sample = Some((end, now));
                 }
                 if !length.is_multiple_of(self.segment_size) {
@@ -1295,10 +1538,20 @@ impl Connection {
                 }
             }
         }
+        // With no new data to send, holes not yet taken for lost, which keep the acknowledgments coming (RFC 6675's NextSeg, rule 3).
+        if recovering {
+            while self.congestion_window.saturating_sub(pipe) >= self.segment_size
+                && let Some((start, length)) = self.next_hole(false)
+                && self.retransmit_hole(start, length, now, emit)
+            {
+                pipe += length;
+            }
+        }
         if self.ack_pending {
             // An acknowledgment carries the highest sequence number sent, which the peer expects even while this side goes back to retransmit, within the window the peer offers, as Linux's `tcp_acceptable_seq`.
             let edge = self.unacknowledged + self.window.min(u32::MAX as usize >> 1) as u32;
-            let header = self.header(self.high.min(edge), Flags::ACK, now);
+            let mut header = self.header(self.high.min(edge), Flags::ACK, now);
+            header.options.sack = self.sack_blocks();
             if emit(&header, &[]) {
                 self.acknowledged();
             }
@@ -1390,6 +1643,9 @@ impl Connection {
                 self.recovery = None;
                 self.recover = Some(self.high);
                 self.duplicates = 0;
+                // What the peer selectively acknowledged, it may have given up (RFC 2018, section 8): only what it reports from here is skipped.
+                self.sacked.clear();
+                self.retransmitted_to = self.unacknowledged;
                 self.next = self.unacknowledged;
                 self.short_end = None;
                 // The window closed on data in flight: nothing may be sent again until it opens, so probe it instead. What was sent is not forgotten: the peer may yet acknowledge it (RFC 9293, section 3.8.6).

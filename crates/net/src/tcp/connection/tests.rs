@@ -46,15 +46,16 @@ fn settle(a: &mut Connection, b: &mut Connection, now: u64) -> usize {
     }
 }
 
-/// A connected pair, after the three-way handshake at time zero, without timestamps, so that segments carry `SEGMENT` bytes.
+/// A connected pair, after the three-way handshake at time zero, without timestamps, so that segments carry `SEGMENT` bytes, and without selective acknowledgments, so that loss recovery is NewReno's.
 fn pair() -> (Connection, Connection) {
-    pair_with(false)
+    pair_with(false, false)
 }
 
-/// A connected pair, with timestamps if `timestamps`.
-fn pair_with(timestamps: bool) -> (Connection, Connection) {
+/// A connected pair, with timestamps if `timestamps`, and selective acknowledgments if `sack`.
+fn pair_with(timestamps: bool, sack: bool) -> (Connection, Connection) {
     let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
     client.offer_timestamps = timestamps;
+    client.offer_sack = sack;
     let syn = emitted(&mut client, 0);
     let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT, 0);
     settle(&mut client, &mut server, 0);
@@ -158,15 +159,15 @@ fn sends_timestamps_only_if_both_offer_them() {
     assert!(!server.timestamps);
     assert_eq!(server.segment_size, SEGMENT);
     // This side, told not to offer them, takes none that the peer offers.
-    let (client, server) = pair_with(false);
+    let (client, server) = pair_with(false, false);
     assert!(!client.timestamps && !server.timestamps);
-    let (client, server) = pair_with(true);
+    let (client, server) = pair_with(true, false);
     assert!(client.timestamps && server.timestamps);
 }
 
 #[test]
 fn echoes_the_latest_timestamp_and_rejects_older_ones() {
-    let (mut client, mut server) = pair_with(true);
+    let (mut client, mut server) = pair_with(true, false);
     client.set_nodelay(true);
     client.write([&b"one"[..]]).unwrap();
     let first = emitted(&mut client, 5 * TIMESTAMP_TICK);
@@ -221,7 +222,7 @@ fn echoes_the_latest_timestamp_and_rejects_older_ones() {
 
 #[test]
 fn forgets_a_timestamp_after_24_days() {
-    let (mut client, mut server) = pair_with(true);
+    let (mut client, mut server) = pair_with(true, false);
     client.set_nodelay(true);
     client.write([&b"one"[..]]).unwrap();
     let first = emitted(&mut client, 0);
@@ -292,7 +293,7 @@ fn takes_a_silent_peers_timestamp_after_24_days() {
 
 #[test]
 fn takes_no_timestamp_from_a_segment_whose_acknowledgment_is_refused() {
-    let (mut client, mut server) = pair_with(true);
+    let (mut client, mut server) = pair_with(true, false);
     client.set_nodelay(true);
     client.write([&b"one"[..]]).unwrap();
     let mut first = emitted(&mut client, TIMESTAMP_TICK);
@@ -307,7 +308,7 @@ fn takes_no_timestamp_from_a_segment_whose_acknowledgment_is_refused() {
 
 #[test]
 fn measures_retransmissions_by_their_timestamps() {
-    let (mut client, mut server) = pair_with(true);
+    let (mut client, mut server) = pair_with(true, false);
     client.set_nodelay(true);
     client.write([&b"lost"[..]]).unwrap();
     emitted(&mut client, 0);
@@ -327,7 +328,7 @@ fn measures_retransmissions_by_their_timestamps() {
         (3 * before.unwrap() / 2 + before.unwrap().abs_diff(50 * TIMESTAMP_TICK)) / 4
     );
     // An echo of a time this side has not reached measures nothing.
-    let (mut client, mut server) = pair_with(true);
+    let (mut client, mut server) = pair_with(true, false);
     client.set_nodelay(true);
     client.write([&b"lost"[..]]).unwrap();
     emitted(&mut client, 0);
@@ -403,7 +404,7 @@ fn scales_windows_only_if_both_offer_to() {
             options: Options {
                 maximum_segment_size: Some(0),
                 window_scale: Some(20),
-                timestamp: None,
+                ..Options::default()
             },
             ..Header::default()
         },
@@ -816,7 +817,7 @@ fn holds_out_of_order_data_as_merged_ranges() {
         server
             .out_of_order
             .iter()
-            .map(|(sequence, bytes)| {
+            .map(|(sequence, bytes, _)| {
                 (
                     (*sequence - start) as usize,
                     bytes.iter().copied().collect::<Vec<_>>(),
@@ -860,7 +861,7 @@ fn holds_out_of_order_data_as_merged_ranges() {
     let held: usize = server
         .out_of_order
         .iter()
-        .map(|(_, bytes)| bytes.len())
+        .map(|(_, bytes, _)| bytes.len())
         .sum();
     assert!(held <= window);
     assert_eq!(server.out_of_order.len(), 1);
@@ -922,6 +923,378 @@ fn retransmits_the_next_hole_on_a_partial_acknowledgment() {
     settle(&mut client, &mut server, 0);
     assert_eq!(client.recovery, None);
     assert_eq!(read_all(&mut server).len(), 8 * SEGMENT);
+}
+
+#[test]
+fn takes_selective_acknowledgments_only_if_both_offer_them() {
+    let mut client = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
+    let syn = emitted(&mut client, 0);
+    assert!(syn[0].0.options.sack_permitted);
+    let mut server = Connection::accept(SERVER, CLIENT, &syn[0].0, SERVER_ISS, SEGMENT, 0);
+    let syn_ack = emitted(&mut server, 0);
+    assert!(syn_ack[0].0.options.sack_permitted);
+    deliver(&mut client, &syn_ack, 0);
+    assert!(client.sack && server.sack);
+    // A peer that offers none is offered none in reply.
+    let plain = Header {
+        options: Options {
+            sack_permitted: false,
+            ..syn[0].0.options
+        },
+        ..syn[0].0
+    };
+    let mut server = Connection::accept(SERVER, CLIENT, &plain, SERVER_ISS, SEGMENT, 0);
+    assert!(!server.sack);
+    assert!(!emitted(&mut server, 0)[0].0.options.sack_permitted);
+    // A side that does not offer them takes none.
+    let (client, server) = pair_with(false, false);
+    assert!(!client.sack && !server.sack);
+}
+
+/// The blocks of the last of `segments`.
+fn blocks(segments: &[Segment]) -> Vec<(Sequence, Sequence)> {
+    segments.last().unwrap().0.options.sack.iter().collect()
+}
+
+/// Where a segment's data starts and ends.
+fn edges(segment: &Segment) -> (Sequence, Sequence) {
+    (
+        segment.0.sequence,
+        segment.0.sequence + segment.1.len() as u32,
+    )
+}
+
+#[test]
+fn reports_held_data_in_sack_blocks_latest_first() {
+    let (mut client, mut server) = pair_with(false, true);
+    client.set_nodelay(true);
+    client.write([&vec![7; 10 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 10);
+    // Each segment beyond the gap is acknowledged at once: its block first, then the others by how recently they grew.
+    deliver(&mut server, &segments[1..2], 0);
+    assert_eq!(blocks(&emitted(&mut server, 0)), [edges(&segments[1])]);
+    deliver(&mut server, &segments[3..4], 0);
+    assert_eq!(
+        blocks(&emitted(&mut server, 0)),
+        [edges(&segments[3]), edges(&segments[1])]
+    );
+    for index in [5, 7, 9] {
+        deliver(&mut server, &segments[index..=index], 0);
+    }
+    assert_eq!(
+        blocks(&emitted(&mut server, 0)),
+        [9, 7, 5, 3].map(|index| edges(&segments[index])),
+        "four at most"
+    );
+    // A segment that joins two ranges makes their union the latest.
+    deliver(&mut server, &segments[2..3], 0);
+    assert_eq!(
+        blocks(&emitted(&mut server, 0)),
+        [
+            (segments[1].0.sequence, edges(&segments[3]).1),
+            edges(&segments[9]),
+            edges(&segments[7]),
+            edges(&segments[5])
+        ]
+    );
+    // Data that fills the first gap, but not the others, is acknowledged at once.
+    deliver(&mut server, &segments[..1], 0);
+    let acknowledgment = emitted(&mut server, 0);
+    assert_eq!(acknowledgment[0].0.acknowledgment, segments[4].0.sequence);
+    assert_eq!(
+        blocks(&acknowledgment),
+        [9, 7, 5].map(|index| edges(&segments[index]))
+    );
+    // While data is held, a segment of data carries no blocks, and an acknowledgment that does follows it; with nothing to acknowledge, none follows.
+    server.set_nodelay(true);
+    server.write([&b"reply"[..]]).unwrap();
+    deliver(&mut server, &segments[6..7], 0);
+    let sent = emitted(&mut server, 0);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].1, b"reply");
+    assert!(sent[0].0.options.sack.is_empty());
+    assert!(sent[1].1.is_empty());
+    assert_eq!(
+        blocks(&sent),
+        [
+            (segments[5].0.sequence, edges(&segments[7]).1),
+            edges(&segments[9])
+        ]
+    );
+    server.write([&b"more"[..]]).unwrap();
+    assert_eq!(emitted(&mut server, 0).len(), 1);
+    // Beside a timestamp, three at most.
+    let (mut client, mut server) = pair_with(true, true);
+    client.set_nodelay(true);
+    client.write([&vec![7; 10 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    for index in [1, 3, 5, 7] {
+        deliver(&mut server, &segments[index..=index], 0);
+    }
+    assert_eq!(
+        blocks(&emitted(&mut server, 0)),
+        [7, 5, 3].map(|index| edges(&segments[index]))
+    );
+}
+
+#[test]
+fn retransmits_every_lost_hole_at_once_with_sack() {
+    let (mut client, mut server) = pair_with(false, true);
+    client.set_nodelay(true);
+    client.write([&vec![9; 10 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 10);
+    // The second, fourth and sixth are lost.
+    let mut acknowledgments = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if ![1, 3, 5].contains(&index) {
+            deliver(&mut server, core::slice::from_ref(segment), 0);
+            acknowledgments.extend(emitted(&mut server, 0));
+        }
+    }
+    deliver(&mut client, &acknowledgments, 0);
+    assert!(client.recovery.is_some());
+    assert_eq!(client.statistics().fast_recoveries, 1);
+    assert_eq!(
+        client.congestion_window,
+        9 * SEGMENT / 2,
+        "half what was in flight when the third report came, uninflated"
+    );
+    // A device without room takes none of them; they wait.
+    client.transmit(0, &mut |_, _| false);
+    assert!(client.retransmit_first);
+    // Every hole that so much beyond it shows lost goes at once, rather than one a round trip.
+    let retransmitted = emitted(&mut client, 0);
+    assert_eq!(
+        retransmitted
+            .iter()
+            .map(|(header, _)| header.sequence)
+            .collect::<Vec<_>>(),
+        [1, 3, 5].map(|index| segments[index].0.sequence)
+    );
+    assert_eq!(client.pipe(), 3 * SEGMENT);
+    deliver(&mut server, &retransmitted, 0);
+    let acknowledgment = emitted(&mut server, 0);
+    assert_eq!(acknowledgment.len(), 1);
+    assert_eq!(acknowledgment[0].0.acknowledgment, edges(&segments[9]).1);
+    assert!(acknowledgment[0].0.options.sack.is_empty());
+    deliver(&mut client, &acknowledgment, 0);
+    assert_eq!(client.recovery, None);
+    assert!(client.sacked.is_empty());
+    assert_eq!(client.congestion_window, client.threshold);
+    assert_eq!(client.statistics().retransmitted_segments, 3);
+    assert_eq!(read_all(&mut server).len(), 10 * SEGMENT);
+}
+
+#[test]
+fn sends_new_data_before_holes_not_yet_lost() {
+    let (mut client, mut server) = pair_with(false, true);
+    client.set_nodelay(true);
+    client.write([&vec![9; 12 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 10, "the initial window");
+    // The first and the ninth are lost: too little arrives beyond the ninth to show it lost.
+    let mut acknowledgments = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if index != 0 && index != 8 {
+            deliver(&mut server, core::slice::from_ref(segment), 0);
+            acknowledgments.extend(emitted(&mut server, 0));
+        }
+    }
+    deliver(&mut client, &acknowledgments, 0);
+    assert_eq!(client.congestion_window, 5 * SEGMENT);
+    // The first, which is lost; then new data, as the window less the pipe allows; then the ninth, which keeps acknowledgments coming.
+    let sent = emitted(&mut client, 0);
+    let first_new = segments[9].0.sequence + SEGMENT as u32;
+    assert_eq!(
+        sent.iter()
+            .map(|(header, _)| header.sequence)
+            .collect::<Vec<_>>(),
+        [
+            segments[0].0.sequence,
+            first_new,
+            first_new + SEGMENT as u32,
+            segments[8].0.sequence
+        ]
+    );
+    assert_eq!(client.pipe(), client.congestion_window);
+    deliver(&mut server, &sent, 0);
+    settle(&mut client, &mut server, 0);
+    assert_eq!(client.recovery, None);
+    assert_eq!(read_all(&mut server).len(), 12 * SEGMENT);
+}
+
+#[test]
+fn times_nothing_in_sack_recovery() {
+    let millisecond = 1_000_000;
+    let (mut client, mut server) = pair_with(false, true);
+    client.set_nodelay(true);
+    client.write([&vec![9; 30 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    let mut acknowledgments = Vec::new();
+    for segment in &segments[1..] {
+        deliver(&mut server, core::slice::from_ref(segment), 5 * millisecond);
+        acknowledgments.extend(emitted(&mut server, 5 * millisecond));
+    }
+    deliver(&mut client, &acknowledgments, 10 * millisecond);
+    // The first segment again, then new data, which is not timed: its acknowledgment waits for the holes below it.
+    let sent = emitted(&mut client, 10 * millisecond);
+    assert_eq!(sent[0].0.sequence, segments[0].0.sequence);
+    assert!(sent.len() > 1);
+    assert_eq!(client.sample, None);
+    // Once recovery ends, timing begins again.
+    deliver(&mut server, &sent, 15 * millisecond);
+    settle(&mut client, &mut server, 20 * millisecond);
+    assert_eq!(client.recovery, None);
+    client.write([&vec![9; SEGMENT][..]]).unwrap();
+    emitted(&mut client, 20 * millisecond);
+    assert!(client.sample.is_some());
+}
+
+#[test]
+fn times_no_segment_sent_again_in_newreno_recovery() {
+    let (mut client, mut server) = pair();
+    client.set_nodelay(true);
+    client.write([&vec![9; 20 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    // The first and third are lost.
+    let mut duplicates = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if index != 0 && index != 2 {
+            deliver(&mut server, core::slice::from_ref(segment), 0);
+            duplicates.extend(emitted(&mut server, 0));
+        }
+    }
+    deliver(&mut client, &duplicates, 0);
+    // The first again, then new data, which the inflated window allows, and which is not timed: its acknowledgment waits for the holes below it, which go again.
+    let sent = emitted(&mut client, 0);
+    assert_eq!(sent[0].0.sequence, segments[0].0.sequence);
+    assert!(sent.len() > 1);
+    assert_eq!(client.sample, None);
+    // The partial acknowledgment sends the third again, and more new data, still untimed.
+    deliver(&mut server, &sent[..1], 0);
+    deliver(&mut client, &emitted(&mut server, 0), 0);
+    let hole = emitted(&mut client, 0);
+    assert_eq!(hole[0].0.sequence, segments[2].0.sequence);
+    assert_eq!(client.sample, None);
+}
+
+#[test]
+fn counts_no_duplicate_that_reports_nothing_new() {
+    let (mut client, mut server) = pair_with(false, true);
+    client.set_nodelay(true);
+    client.write([&vec![9; 10 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    deliver(&mut server, &segments[..5], 0);
+    let acknowledgment = emitted(&mut server, 0);
+    deliver(&mut client, &acknowledgment, 0);
+    assert_eq!(client.unacknowledged, segments[5].0.sequence);
+    // Three acknowledgments of nothing new, each reporting a duplicate below the cumulative acknowledgment (RFC 2883): no loss.
+    let mut duplicate = acknowledgment.last().unwrap().0;
+    let mut sack = SackBlocks::default();
+    sack.push(segments[2].0.sequence, segments[3].0.sequence);
+    duplicate.options.sack = sack;
+    for _ in 0..3 {
+        client.receive(&duplicate, &[], 0);
+    }
+    assert_eq!(client.duplicates, 0);
+    assert_eq!(client.recovery, None);
+    // Three that report nothing at all, from a peer that takes SACK and sends no blocks, still mean a loss.
+    duplicate.options.sack = SackBlocks::default();
+    for _ in 0..3 {
+        client.receive(&duplicate, &[], 0);
+    }
+    assert!(client.recovery.is_some());
+}
+
+#[test]
+fn keeps_a_bounded_scoreboard_of_plausible_blocks() {
+    let (mut client, _) = pair_with(false, true);
+    client.set_nodelay(true);
+    client.write([&vec![9; 10 * SEGMENT][..]]).unwrap();
+    emitted(&mut client, 0);
+    let first = client.unacknowledged;
+    let sack = |blocks: &[(Sequence, Sequence)]| {
+        let mut sack = SackBlocks::default();
+        for &(start, end) in blocks {
+            sack.push(start, end);
+        }
+        sack
+    };
+    // From the first unacknowledged byte, which the cumulative acknowledgment would cover; from before it, as a duplicate's report (RFC 2883); beyond what was sent; and backwards: all ignored.
+    let implausible = sack(&[
+        (first, first + 100),
+        (Sequence(first.0.wrapping_sub(100)), first + 10),
+        (first + 100, client.high + 1),
+        (first + 200, first + 100),
+    ]);
+    assert_eq!(client.take_sack(&implausible), 0);
+    assert!(client.sacked.is_empty());
+    // Ranges merge with those they touch or overlap, counting only what is new.
+    assert_eq!(
+        client.take_sack(&sack(&[
+            (first + 100, first + 200),
+            (first + 300, first + 400)
+        ])),
+        200
+    );
+    assert_eq!(client.mark_sacked(first + 150, first + 350), 100);
+    assert_eq!(client.mark_sacked(first + 400, first + 450), 50);
+    assert_eq!(client.sacked, [(first + 100, first + 450)]);
+    // At most `SCOREBOARD_LIMIT` ranges: one more is ignored, though ranges still merge.
+    for index in 0..SCOREBOARD_LIMIT as u32 {
+        client.mark_sacked(first + 1000 + 2 * index, first + 1001 + 2 * index);
+    }
+    assert_eq!(client.sacked.len(), SCOREBOARD_LIMIT);
+    assert_eq!(client.mark_sacked(first + 5000, first + 5001), 0);
+    assert_eq!(client.mark_sacked(first + 450, first + 460), 10);
+    assert_eq!(client.sacked.len(), SCOREBOARD_LIMIT);
+}
+
+#[test]
+fn skips_what_the_peer_holds_when_sending_again_after_a_timeout() {
+    for cut in [false, true] {
+        let (mut client, mut server) = pair_with(false, true);
+        client.set_nodelay(true);
+        client.write([&vec![9; 10 * SEGMENT][..]]).unwrap();
+        let segments = emitted(&mut client, 0);
+        // The first two are lost, and every acknowledgment of the rest: the timer expires, and what was reported is forgotten.
+        deliver(&mut server, &segments[2..], 0);
+        emitted(&mut server, 0);
+        client.mark_sacked(segments[2].0.sequence, client.high);
+        let timeout = client.next_deadline().unwrap();
+        client.poll(timeout);
+        assert!(client.sacked.is_empty());
+        let first = emitted(&mut client, timeout);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0.sequence, segments[0].0.sequence);
+        deliver(&mut server, &first, timeout);
+        let mut acknowledgment = emitted(&mut server, timeout);
+        assert_eq!(
+            blocks(&acknowledgment),
+            [(segments[2].0.sequence, client.high)]
+        );
+        if cut {
+            // A block that starts within the next segment cuts it short, however short.
+            let mut sack = SackBlocks::default();
+            sack.push(segments[1].0.sequence + 500, client.high);
+            acknowledgment[0].0.options.sack = sack;
+        }
+        // The acknowledgment reports what the peer holds: only the rest is sent again.
+        deliver(&mut client, &acknowledgment, timeout);
+        let again = emitted(&mut client, timeout);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].0.sequence, segments[1].0.sequence);
+        assert_eq!(again[0].1.len(), if cut { 500 } else { SEGMENT });
+        assert_eq!(client.next, client.high);
+        if !cut {
+            deliver(&mut server, &again, timeout);
+            settle(&mut client, &mut server, timeout);
+            assert_eq!(read_all(&mut server).len(), 10 * SEGMENT);
+            assert_eq!(client.statistics().retransmitted_segments, 2);
+        }
+    }
 }
 
 #[test]

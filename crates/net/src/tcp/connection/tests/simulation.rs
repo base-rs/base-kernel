@@ -141,9 +141,20 @@ impl Transfer {
     }
 }
 
-/// Send `bytes` from one connection to another, through `forward`, with acknowledgments back through `reverse`, and return how it went once the receiver has read every byte, intact. Fails if that takes longer than `limit`.
+/// Send `bytes` from one connection to another, through `forward`, with acknowledgments back through `reverse`, and return how it went once the receiver has read every byte, intact. Fails if that takes longer than `limit`. The connections use timestamps and selective acknowledgments, as Linux does by default.
 pub(super) fn transfer(bytes: usize, forward: Link, reverse: Link, limit: u64) -> Transfer {
-    let (mut sender, mut receiver) = pair_with(true);
+    transfer_with(true, bytes, forward, reverse, limit)
+}
+
+/// `transfer`, with selective acknowledgments only if `sack`, and otherwise NewReno's recovery.
+pub(super) fn transfer_with(
+    sack: bool,
+    bytes: usize,
+    forward: Link,
+    reverse: Link,
+    limit: u64,
+) -> Transfer {
+    let (mut sender, mut receiver) = pair_with(true, sack);
     sender.set_nodelay(true);
     let data: Vec<u8> = (0..bytes).map(|index| (index % 251) as u8).collect();
     let (mut forward, mut reverse) = (Direction::new(forward), Direction::new(reverse));
@@ -252,23 +263,48 @@ fn recovers_from_losses_in_one_window() {
         4 * SECOND,
     );
     assert_eq!(transfer.dropped.0, 4);
-    // NewReno: a hole each round trip, the next found by a partial acknowledgment.
     assert_eq!(transfer.sender.timeouts, 0, "{transfer:?}");
     assert_eq!(transfer.sender.fast_recoveries, 1, "{transfer:?}");
     assert_eq!(transfer.sender.retransmitted_segments, 4, "{transfer:?}");
+    // With SACK, the four holes are repaired in one round trip, as one is; NewReno repairs one a round trip, each found by a partial acknowledgment.
+    let one = transfer_with(true, MEGABYTE, deep().dropping(&[100]), deep(), 2 * SECOND);
+    assert!(
+        transfer.elapsed < one.elapsed + 2 * MILLISECOND,
+        "{transfer:?}, {one:?}"
+    );
+    let newreno = transfer_with(
+        false,
+        MEGABYTE,
+        deep().dropping(&[100, 102, 104, 106]),
+        deep(),
+        4 * SECOND,
+    );
+    assert_eq!(newreno.sender.retransmitted_segments, 4, "{newreno:?}");
+    assert!(
+        newreno.elapsed > one.elapsed + 2 * 2 * DELAY,
+        "{newreno:?}, {one:?}"
+    );
 }
 
 #[test]
 fn overflows_a_shallow_queue_in_slow_start() {
-    // Slow start overshoots the queue and loses segments in one window, which NewReno repairs at one a round trip, at about half the link's rate: the baseline that SACK is to improve.
+    // Slow start overshoots the queue and loses segments in one window, which SACK repairs in one recovery, keeping the link busy.
     let transfer = transfer(4 * MEGABYTE, shallow(), shallow(), 30 * SECOND);
     assert!(transfer.dropped.0 > 10, "{transfer:?}");
     assert_eq!(transfer.sender.timeouts, 0, "{transfer:?}");
+    assert_eq!(transfer.sender.fast_recoveries, 1, "{transfer:?}");
     assert_eq!(
         transfer.sender.retransmitted_segments, transfer.dropped.0,
         "{transfer:?}"
     );
-    assert!(transfer.goodput(4 * MEGABYTE) > RATE / 3, "{transfer:?}");
+    assert!(
+        transfer.goodput(4 * MEGABYTE) > RATE * 3 / 4,
+        "{transfer:?}"
+    );
+    // NewReno repairs them at one a round trip, at about half the link's rate.
+    let newreno = transfer_with(false, 4 * MEGABYTE, shallow(), shallow(), 30 * SECOND);
+    assert_eq!(newreno.sender.timeouts, 0, "{newreno:?}");
+    assert!(newreno.goodput(4 * MEGABYTE) > RATE / 3, "{newreno:?}");
 }
 
 #[test]
@@ -309,14 +345,17 @@ fn report() {
         ),
     ];
     for (name, bytes, forward, reverse) in scenarios {
-        let transfer = transfer(bytes, forward, reverse, 120 * SECOND);
-        std::println!(
-            "{name}: {} kB in {} ms, {} kB/s; dropped {:?}; {:?}",
-            bytes / 1024,
-            transfer.elapsed / MILLISECOND,
-            transfer.goodput(bytes) / 1000,
-            transfer.dropped,
-            transfer.sender
-        );
+        for (recovery, sack) in [("NewReno", false), ("SACK", true)] {
+            let transfer =
+                transfer_with(sack, bytes, forward.clone(), reverse.clone(), 120 * SECOND);
+            std::println!(
+                "{name}, {recovery}: {} kB in {} ms, {} kB/s; dropped {:?}; {:?}",
+                bytes / 1024,
+                transfer.elapsed / MILLISECOND,
+                transfer.goodput(bytes) / 1000,
+                transfer.dropped,
+                transfer.sender
+            );
+        }
     }
 }
