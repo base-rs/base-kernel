@@ -21,6 +21,8 @@ pub use crate::udp_sockets::EPHEMERAL_PORTS;
 
 /// The most connections being established for one listener, apart from its backlog of established ones waiting for `accept`, so that a flood of SYNs cannot take the backlog's place.
 pub const HALF_OPEN_LIMIT: usize = 256;
+/// The most that connections' receive buffers, in one table, may grow beyond `connection::BUFFER` in all: room for four connections at `connection::BUFFER_LIMIT`, or many more grown less far, per shard. A connection grows its buffer only while its application reads quickly, but may stop reading after, so that what it was granted then fills.
+pub const RECEIVE_MEMORY: usize = 32 * 1024 * 1024;
 
 /// Output handed over to a socket, owned until it has been copied: any owner of bytes, which its caller can take back by downcasting.
 pub trait Output: Any + Send {
@@ -170,6 +172,8 @@ impl<F: FnMut(SocketAddrV4, SocketAddrV4, &Header, &[&[u8]], usize) -> bool + ?S
 
 #[derive(Default)]
 pub struct TcpSockets {
+    /// The budget for receive buffers' growth, if not `RECEIVE_MEMORY`.
+    receive_memory: Option<usize>,
     slots: Vec<Slot>,
     free: Vec<u32>,
     /// The slots of the sockets bound to each port, while their handles are open.
@@ -868,6 +872,22 @@ impl TcpSockets {
         self.connections.contains_key(&(local, remote))
     }
 
+    /// Grant a connection's receive buffer the growth it asks for, as far as `RECEIVE_MEMORY`, the most that this table's connections' receive buffers may have grown beyond `BUFFER` in all, allows: so that readers that slow down after their buffers grew cannot hold more than that between them. Counted afresh each time, which is once a connection's round trip at most, while it grows.
+    fn grant_receive(&mut self, index: u32) {
+        let grown: usize = self
+            .connections()
+            .map(|(_, connection)| connection.receive_grown())
+            .sum();
+        let room = self
+            .receive_memory
+            .unwrap_or(RECEIVE_MEMORY)
+            .saturating_sub(grown);
+        let Kind::Connection { connection, .. } = &mut at(&mut self.slots, index).kind else {
+            unreachable!("the caller found a connection");
+        };
+        connection.grant_receive(connection.receive_growth().min(room));
+    }
+
     /// Handle a segment from `remote` to `local`, whose route back carries segments of at most `segment_limit` bytes.
     #[allow(clippy::too_many_arguments)]
     pub fn receive(
@@ -888,6 +908,9 @@ impl TcpSockets {
             };
             if open || !connection.accepts_new_syn(segment) {
                 connection.receive(segment, payload, now);
+                if connection.receive_growth() > 0 {
+                    self.grant_receive(index);
+                }
                 self.transmit(index, now, emit);
                 return;
             }
@@ -1114,6 +1137,21 @@ impl TcpSockets {
             .connections()
             .filter_map(|(_, connection)| connection.next_deadline())
             .min();
+    }
+
+    /// Budget `bytes` for receive buffers' growth, rather than `RECEIVE_MEMORY`.
+    #[cfg(test)]
+    pub(crate) fn budget_receive_memory(&mut self, bytes: usize) {
+        self.receive_memory = Some(bytes);
+    }
+
+    /// How far a connection's receive buffer has grown beyond `connection::BUFFER`.
+    #[cfg(test)]
+    pub(crate) fn receive_grown(&self, id: SocketId) -> usize {
+        find(&self.slots, id)
+            .and_then(|socket| socket.connection())
+            .map(|connection| connection.receive_grown())
+            .expect("a connection")
     }
 
     /// The earliest of the connections' deadlines, found by looking at each.

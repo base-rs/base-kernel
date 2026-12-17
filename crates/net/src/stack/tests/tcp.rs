@@ -4,7 +4,7 @@
 //! TCP through the stack: over loopback, where segments are delivered at once, and over the interface.
 
 use super::*;
-use crate::tcp::connection::{BUFFER, TIME_WAIT};
+use crate::tcp::connection::{BUFFER, BUFFER_LIMIT, TIME_WAIT};
 use crate::tcp::{Flags, Header, Sequence, Shutdown, SocketId as TcpId};
 use alloc::boxed::Box;
 use alloc::format;
@@ -131,7 +131,8 @@ fn sends_owned_output_without_its_writer() {
     let mut stack = Stack::new(None);
     let mut frames = Frames::default();
     let (_, client, server) = connected(&mut stack);
-    let total = 3 * BUFFER;
+    // More than the send buffer can grow to hold.
+    let total = BUFFER_LIMIT + BUFFER;
     let first: Vec<u8> = (0..total).map(|index| (index % 253) as u8).collect();
     stack
         .tcp_submit(client, Box::new(first.clone()), 0, &mut frames)
@@ -202,7 +203,12 @@ fn reports_a_failed_connection_to_flushing_writers_and_releases_closed_output() 
     let mut frames = Frames::default();
     let (_, client, server) = connected(&mut stack);
     stack
-        .tcp_submit(client, Box::new(vec![1; 2 * BUFFER]), 0, &mut frames)
+        .tcp_submit(
+            client,
+            Box::new(vec![1; BUFFER_LIMIT + BUFFER]),
+            0,
+            &mut frames,
+        )
         .map_err(|(error, _)| error)
         .unwrap();
     // The server leaves without reading: its unread data draws a reset.
@@ -1076,7 +1082,8 @@ fn sends_owned_output_before_closing() {
     let mut stack = Stack::new(None);
     let mut frames = Frames::default();
     let (_, client, server) = connected(&mut stack);
-    let total = 4 * BUFFER;
+    // More than the send buffer can grow to hold, so that some is still to copy when the handle closes.
+    let total = BUFFER_LIMIT + BUFFER;
     submit(&mut stack, client, total, 3);
     stack.tcp_close(client, 0, &mut frames).unwrap();
     let mut received = 0;
@@ -1644,4 +1651,33 @@ fn probes_an_idle_connection_when_keepalive_comes_due() {
     assert_eq!(probe.sequence, syn.sequence, "one before the next to send");
     assert_eq!(probe.flags, Flags::ACK);
     assert!(payload.is_empty());
+}
+
+#[test]
+fn grows_receive_buffers_for_fast_readers_within_a_budget() {
+    // Two connections over loopback, read as fast as they are written, a millisecond a round.
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let budget = 3 * BUFFER;
+    stack.tcp.budget_receive_memory(budget);
+    let (listening, local) = listener(&mut stack, loopback(0));
+    let mut pairs = Vec::new();
+    for _ in 0..2 {
+        let client = stack.tcp_open();
+        stack.tcp_connect(client, local, 0, &mut frames).unwrap();
+        pairs.push((client, stack.tcp_accept(listening).unwrap().0));
+    }
+    for round in 1..200 {
+        let now = round * 1_000_000;
+        for &(client, server) in &pairs {
+            let _ = stack.tcp_write(client, &[&[7; BUFFER]], now, &mut frames);
+            while read_at(&mut stack, server, BUFFER, now).is_ok_and(|data| !data.is_empty()) {}
+        }
+    }
+    // The first grew until the budget was spent; the second, asking after, was given nothing more.
+    let grown: Vec<usize> = pairs
+        .iter()
+        .map(|&(_, server)| stack.tcp.receive_grown(server))
+        .collect();
+    assert_eq!(grown, [budget, 0]);
 }

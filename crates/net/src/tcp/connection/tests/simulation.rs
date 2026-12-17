@@ -132,6 +132,8 @@ pub(super) struct Transfer {
     pub sender: Statistics,
     /// Segments the path dropped, forward and back.
     pub dropped: (u64, u64),
+    /// The sender's send buffer and the receiver's receive buffer, as autotuning left them.
+    pub buffers: (usize, usize),
 }
 
 impl Transfer {
@@ -157,6 +159,8 @@ pub(super) fn transfer_with(
 ) -> Transfer {
     let (mut sender, mut receiver) = pair_with(true, sack);
     sender.algorithm = algorithm;
+    // The pair shook hands at once, without the path's delay: the least round trip is the path's, measured from here.
+    sender.least_round_trip = None;
     sender.set_nodelay(true);
     let data: Vec<u8> = (0..bytes).map(|index| (index % 251) as u8).collect();
     let (mut forward, mut reverse) = (Direction::new(forward), Direction::new(reverse));
@@ -185,6 +189,7 @@ pub(super) fn transfer_with(
                 elapsed: now,
                 sender: sender.statistics(),
                 dropped: (forward.dropped, reverse.dropped),
+                buffers: (sender.send_capacity, receiver.receive_capacity),
             };
         }
         now = [
@@ -207,6 +212,8 @@ pub(super) fn transfer_with(
         );
         for (header, payload) in forward.arrived(now) {
             receiver.receive(&header, &payload, now);
+            // All the growth it asks for, which a socket table grants from its budget.
+            receiver.grant_receive(receiver.receive_growth());
         }
         received.extend(read_all(&mut receiver));
         for (header, payload) in reverse.arrived(now) {
@@ -291,11 +298,11 @@ fn recovers_from_losses_in_one_window() {
 
 #[test]
 fn overflows_a_shallow_queue_in_slow_start() {
-    // Slow start overshoots the queue and loses segments in one window, which SACK repairs in one recovery, keeping the link busy; CUBIC returns to the queue's limit soon after, and overflows it again.
+    // HyStart ends slow start near the bandwidth-delay product, but its bursts still overflow the queue a little, which SACK repairs in one recovery, keeping the link busy.
     let transfer = transfer(4 * MEGABYTE, shallow(), shallow(), 30 * SECOND);
     assert!(transfer.dropped.0 > 10, "{transfer:?}");
     assert_eq!(transfer.sender.timeouts, 0, "{transfer:?}");
-    assert_eq!(transfer.sender.fast_recoveries, 2, "{transfer:?}");
+    assert_eq!(transfer.sender.fast_recoveries, 1, "{transfer:?}");
     assert_eq!(
         transfer.sender.retransmitted_segments, transfer.dropped.0,
         "{transfer:?}"
@@ -342,6 +349,25 @@ fn grows_back_faster_than_reno_after_sparse_losses() {
 }
 
 #[test]
+fn grows_its_buffers_to_fill_a_long_path() {
+    // 100 Mbit/s over 100 ms: a bandwidth-delay product of 1.25 MB, which 256 KiB buffers would cap at a fifth of the rate.
+    let long = || Link {
+        queue: 4 * MEGABYTE,
+        ..Link::new(RATE, 10 * DELAY)
+    };
+    let transfer = transfer(32 * MEGABYTE, long(), long(), 30 * SECOND);
+    // HyStart ends slow start before the queue overflows, a little short of the product, from where CUBIC probes gently: more than half the rate over 32 MiB, with nothing lost.
+    assert_eq!(transfer.sender.retransmitted_segments, 0, "{transfer:?}");
+    assert!(transfer.goodput(32 * MEGABYTE) > RATE / 2, "{transfer:?}");
+    let (send, receive) = transfer.buffers;
+    assert!(send > MEGABYTE && send <= BUFFER_LIMIT, "{transfer:?}");
+    assert!(
+        receive > 2 * MEGABYTE && receive <= BUFFER_LIMIT,
+        "{transfer:?}"
+    );
+}
+
+#[test]
 fn completes_through_random_loss() {
     let lossy = deep().losing(10_000, 7);
     let transfer = transfer(
@@ -361,7 +387,11 @@ fn completes_through_random_loss() {
 #[ignore]
 fn report() {
     extern crate std;
-    let scenarios: [(&str, usize, Link, Link); 7] = [
+    let long = |rate, delay| Link {
+        queue: 8 * MEGABYTE,
+        ..Link::new(rate, delay)
+    };
+    let scenarios: [(&str, usize, Link, Link); 9] = [
         ("clean, deep queue", 4 * MEGABYTE, deep(), deep()),
         ("one loss", MEGABYTE, deep().dropping(&[100]), deep()),
         (
@@ -388,6 +418,18 @@ fn report() {
             32 * MEGABYTE,
             Link::new(RATE, 2 * DELAY).losing(500, 7),
             Link::new(RATE, 2 * DELAY),
+        ),
+        (
+            "100 Mbit/s, 100 ms",
+            32 * MEGABYTE,
+            long(RATE, 10 * DELAY),
+            long(RATE, 10 * DELAY),
+        ),
+        (
+            "1 Gbit/s, 20 ms",
+            64 * MEGABYTE,
+            long(10 * RATE, 2 * DELAY),
+            long(10 * RATE, 2 * DELAY),
         ),
     ];
     let configurations = [

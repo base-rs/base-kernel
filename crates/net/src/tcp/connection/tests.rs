@@ -102,7 +102,7 @@ fn shakes_hands_and_negotiates_options() {
     assert_eq!(header.flags, Flags::SYN);
     assert_eq!(header.sequence, CLIENT_ISS);
     assert_eq!(header.options.maximum_segment_size, Some(SEGMENT as u16));
-    assert_eq!(header.options.window_scale, Some(shift_for(BUFFER)));
+    assert_eq!(header.options.window_scale, Some(shift_for(BUFFER_LIMIT)));
     assert_eq!(header.window, u16::MAX, "a SYN's window is not scaled");
     assert_eq!(
         header.options.timestamp,
@@ -139,7 +139,7 @@ fn shakes_hands_and_negotiates_options() {
     assert_eq!(server.smoothed, Some(2_000), "and the SYN-ACK");
     assert_eq!(
         (client.send_shift, server.send_shift),
-        (shift_for(BUFFER), shift_for(BUFFER))
+        (shift_for(BUFFER_LIMIT), shift_for(BUFFER_LIMIT))
     );
     assert!(client.writable() && !client.readable());
 }
