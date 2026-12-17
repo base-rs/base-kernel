@@ -1297,6 +1297,44 @@ fn probes_an_idle_peer_and_gives_up_on_a_silent_one() {
 }
 
 #[test]
+fn hears_a_live_peer_through_timestamps_and_a_rebooted_one_reset() {
+    for reset in [false, true] {
+        let (mut client, mut server) = pair_with(true, true);
+        client.set_keepalive(true, 0);
+        let due = client.next_deadline().unwrap();
+        client.poll(due);
+        let probe = emitted(&mut client, due);
+        assert_eq!(probe.len(), 1);
+        if reset {
+            // The peer rebooted: it answers an acknowledgment of nothing it knows with a reset at that acknowledgment (RFC 9293, section 3.10.7.1).
+            let rst = Header {
+                source_port: probe[0].0.destination_port,
+                destination_port: probe[0].0.source_port,
+                sequence: probe[0].0.acknowledgment,
+                acknowledgment: Sequence(0),
+                flags: Flags::RST,
+                window: 0,
+                options: Options::default(),
+            };
+            client.receive(&rst, &[], due + 1_000_000);
+            assert_eq!(client.state(), State::Closed);
+            assert_eq!(client.error(), Some(Error::ConnectionReset));
+        } else {
+            // A live peer, with timestamps: its answer passes PAWS, and counts as hearing from it.
+            deliver(&mut server, &probe, due + 1_000_000);
+            let answer = emitted(&mut server, due + 1_000_000);
+            assert_eq!(answer.len(), 1);
+            deliver(&mut client, &answer, due + 2_000_000);
+            assert_eq!(client.keepalive_probes, 0);
+            assert_eq!(
+                client.next_deadline(),
+                Some(due + 2_000_000 + KEEPALIVE_TIME)
+            );
+        }
+    }
+}
+
+#[test]
 fn keeps_alive_only_an_idle_synchronized_connection() {
     let (mut client, mut server) = pair();
     client.set_nodelay(true);
@@ -1330,6 +1368,10 @@ fn keeps_alive_only_an_idle_synchronized_connection() {
     client.poll(50 + KEEPALIVE_TIME);
     client.transmit(50 + KEEPALIVE_TIME, &mut |_, _| false);
     assert_eq!(emitted(&mut client, 50 + KEEPALIVE_TIME).len(), 1);
+    // One due, then turned off before it went: it does not go.
+    client.poll(50 + KEEPALIVE_TIME + KEEPALIVE_INTERVAL);
+    client.set_keepalive(false, 60 + KEEPALIVE_TIME + KEEPALIVE_INTERVAL);
+    assert!(emitted(&mut client, 60 + KEEPALIVE_TIME + KEEPALIVE_INTERVAL).is_empty());
     // Before the handshake finishes, nothing.
     let mut opening = Connection::connect(CLIENT, SERVER, CLIENT_ISS, SEGMENT);
     opening.set_keepalive(true, 0);

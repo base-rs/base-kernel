@@ -1499,8 +1499,9 @@ impl Connection {
                 | State::Closing
                 | State::LastAck
         );
+        // A keep-alive probe, as Linux sends it: a segment one before SND.UNA, carrying nothing, which the peer answers with an acknowledgment; unless, since it came due, the connection stopped being idle, or keep-alive was turned off.
+        self.keepalive_due &= self.keepalive_deadline().is_some();
         if self.keepalive_due {
-            // A keep-alive probe, as Linux sends it: a segment one before SND.UNA, carrying nothing, which the peer answers with an acknowledgment.
             let header = self.header(self.unacknowledged + u32::MAX, Flags::ACK, now);
             if emit(&header, &[]) {
                 self.keepalive_due = false;
