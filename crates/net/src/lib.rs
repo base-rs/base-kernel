@@ -34,6 +34,9 @@ pub mod udp;
 mod udp_sockets;
 
 pub use error::Error;
+
+/// Whether this build carries IPv4: the default `ipv4` feature. The selector and the kernel consult it, so that they agree with the stack.
+pub const IPV4: bool = cfg!(feature = "ipv4");
 pub use stack::{
     DATAGRAM_LIMIT, FRAME_LIMIT, FrameSink, LOOPBACK_SEGMENT_LIMIT, MTU, SEGMENT_LIMIT,
     Segmentation, Stack, Steering,

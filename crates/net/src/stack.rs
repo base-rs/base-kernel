@@ -288,7 +288,7 @@ impl Stack {
         self.interface.as_ref()
     }
 
-    /// Turn IPv4, with ARP, off on the interface if `ipv4`, and IPv6 if `ipv6`: their frames are dropped, by the shard that receives them, and nothing is sent to their addresses over the interface. Loopback keeps both.
+    /// Turn IPv4, with ARP, off on the interface if `ipv4`, and IPv6 if `ipv6`: their frames are dropped, by the shard that receives them, and nothing is sent to their addresses over the interface. Loopback keeps both, of the families built in.
     pub fn turn_off(&mut self, ipv4: bool, ipv6: bool) {
         self.ipv4_off = ipv4;
         self.ipv6_off = ipv6;

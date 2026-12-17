@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and by hand, with and without IPv4 built in, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -258,6 +258,14 @@ for cpus in 2 4; do
 		failures=$((failures + 1))
 	fi
 done
+
+# The selector in an image built without IPv4.
+if BASE_KERNEL_CPUS=2 timeout 300 cargo test -q ${PROFILE:-} --target x86_64-unknown-hermit --no-default-features --test ipv6_only 2>&1 | grep -q "test result: ok. 1 passed"; then
+	echo "ok   without IPv4: its sockets and mapped addresses refused, IPv6 served"
+else
+	echo "FAIL without IPv4 (BASE_KERNEL_CPUS=2 cargo test ${PROFILE:-} --target x86_64-unknown-hermit --no-default-features --test ipv6_only)"
+	failures=$((failures + 1))
+fi
 
 dhcp_check
 stop_check

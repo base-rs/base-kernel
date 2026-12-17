@@ -22,6 +22,17 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Whether the image can reach `address`: any address; or, built without IPv4, IPv6's alone, so that IPv4's are left out, as `getaddrinfo` leaves out a family the host has no address of.
+#[cfg(feature = "ipv4")]
+fn reachable(_: SocketAddr) -> bool {
+    true
+}
+
+#[cfg(not(feature = "ipv4"))]
+fn reachable(address: SocketAddr) -> bool {
+    address.is_ipv6()
+}
+
 /// What the selector offers the resolver it calls: so far, whether the selector has closed, which a resolver that waits should heed. Resolvers that reach the network, such as a DNS client, are to find its operations here.
 pub struct ResolverContext<'a> {
     closed: &'a AtomicBool,
@@ -237,6 +248,7 @@ pub(crate) async fn address_resolve(
                 .domain
                 .is_none_or(|domain| SocketDomain::from(*address) == domain)
                 && !(hints.address_configured && address.is_ipv6())
+                && reachable(*address)
         })
         .flat_map(|address| {
             transports

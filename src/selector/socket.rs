@@ -245,7 +245,7 @@ pub(crate) fn inward(ipv6: bool, address: SocketAddress) -> io::Result<SocketAdd
         (SocketAddress::V4(address), false) => Ok(address.into()),
         (SocketAddress::V6(address), true) => match address.ip().to_ipv4_mapped() {
             // IPv4's peers, which an image without IPv4 cannot reach.
-            Some(_) if cfg!(not(feature = "ipv4")) => Err(left_out()),
+            Some(_) if !base_kernel_net::IPV4 => Err(left_out()),
             Some(ip) => Ok(SocketAddr::new(ip.into(), address.port())),
             None => Ok(SocketAddr::new((*address.ip()).into(), address.port())),
         },
@@ -407,7 +407,7 @@ impl<R: NameResolver> SocketOpen for KernelSelector<R> {
         cancellation.check()?;
         self.core.check_open()?;
         let ipv6 = match domain {
-            SocketDomain::Ipv4 if cfg!(not(feature = "ipv4")) => {
+            SocketDomain::Ipv4 if !base_kernel_net::IPV4 => {
                 return Err(left_out().into());
             }
             SocketDomain::Ipv4 => false,
