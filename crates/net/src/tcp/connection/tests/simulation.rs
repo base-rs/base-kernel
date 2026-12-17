@@ -213,11 +213,12 @@ pub(super) fn transfer_with(
         for (header, payload) in forward.arrived(now) {
             receiver.receive(&header, &payload, now);
             // All the growth it asks for, which a socket table grants from its budget.
-            receiver.grant_receive(receiver.receive_growth());
+            receiver.grant(receiver.growth());
         }
         received.extend(read_all(&mut receiver));
         for (header, payload) in reverse.arrived(now) {
             sender.receive(&header, &payload, now);
+            sender.grant(sender.growth());
         }
         sender.poll(now);
         receiver.poll(now);

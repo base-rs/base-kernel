@@ -1654,30 +1654,40 @@ fn probes_an_idle_connection_when_keepalive_comes_due() {
 }
 
 #[test]
-fn grows_receive_buffers_for_fast_readers_within_a_budget() {
-    // Two connections over loopback, read as fast as they are written, a millisecond a round.
-    let mut stack = Stack::new(None);
-    let mut frames = Frames::default();
-    let budget = 3 * BUFFER;
-    stack.tcp.budget_receive_memory(budget);
-    let (listening, local) = listener(&mut stack, loopback(0));
-    let mut pairs = Vec::new();
-    for _ in 0..2 {
-        let client = stack.tcp_open();
-        stack.tcp_connect(client, local, 0, &mut frames).unwrap();
-        pairs.push((client, stack.tcp_accept(listening).unwrap().0));
-    }
-    for round in 1..200 {
-        let now = round * 1_000_000;
-        for &(client, server) in &pairs {
-            let _ = stack.tcp_write(client, &[&[7; BUFFER]], now, &mut frames);
-            while read_at(&mut stack, server, BUFFER, now).is_ok_and(|data| !data.is_empty()) {}
+fn grows_buffers_for_fast_connections_within_a_budget() {
+    // Two connections over loopback, read as fast as they are written, a millisecond a round: within the default budget, and within one of three buffers' worth.
+    for budget in [None, Some(3 * BUFFER)] {
+        let mut stack = Stack::new(None);
+        let mut frames = Frames::default();
+        if let Some(budget) = budget {
+            stack.tcp.budget_buffer_memory(budget);
+        }
+        let (listening, local) = listener(&mut stack, loopback(0));
+        let mut pairs = Vec::new();
+        for _ in 0..2 {
+            let client = stack.tcp_open();
+            stack.tcp_connect(client, local, 0, &mut frames).unwrap();
+            pairs.push((client, stack.tcp_accept(listening).unwrap().0));
+        }
+        for round in 1..200 {
+            let now = round * 1_000_000;
+            for &(client, server) in &pairs {
+                let _ = stack.tcp_write(client, &[&[7; BUFFER]], now, &mut frames);
+                while read_at(&mut stack, server, BUFFER, now).is_ok_and(|data| !data.is_empty()) {}
+            }
+        }
+        let grown: Vec<usize> = pairs
+            .iter()
+            .flat_map(|&(client, server)| [stack.tcp.grown(client), stack.tcp.grown(server)])
+            .collect();
+        match budget {
+            // Every client's send buffer and every server's receive buffer grew.
+            None => assert!(grown.iter().all(|&grown| grown > 0), "{grown:?}"),
+            // The first pair grew until the budget was spent; the second, asking after, was given nothing.
+            Some(budget) => {
+                assert_eq!(grown[0] + grown[1], budget, "{grown:?}");
+                assert_eq!(&grown[2..], [0, 0]);
+            }
         }
     }
-    // The first grew until the budget was spent; the second, asking after, was given nothing more.
-    let grown: Vec<usize> = pairs
-        .iter()
-        .map(|&(_, server)| stack.tcp.receive_grown(server))
-        .collect();
-    assert_eq!(grown, [budget, 0]);
 }
