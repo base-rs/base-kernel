@@ -1143,12 +1143,20 @@ impl TcpSockets {
 
     /// Budget `bytes` for buffers' growth, rather than `BUFFER_MEMORY`.
     #[cfg(test)]
+    #[cfg_attr(
+        not(feature = "ipv4"),
+        expect(dead_code, reason = "used by IPv4's stack tests")
+    )]
     pub(crate) fn budget_buffer_memory(&mut self, bytes: usize) {
         self.buffer_memory = Some(bytes);
     }
 
     /// What the table counts as granted, and what its connections have grown by, which should be the same.
     #[cfg(test)]
+    #[cfg_attr(
+        not(feature = "ipv4"),
+        expect(dead_code, reason = "used by IPv4's stack tests")
+    )]
     pub(crate) fn granted(&self) -> (usize, usize) {
         let grown = self
             .connections()
@@ -1159,6 +1167,10 @@ impl TcpSockets {
 
     /// How far a connection's buffers have grown beyond `connection::BUFFER`.
     #[cfg(test)]
+    #[cfg_attr(
+        not(feature = "ipv4"),
+        expect(dead_code, reason = "used by IPv4's stack tests")
+    )]
     pub(crate) fn grown(&self, id: SocketId) -> usize {
         find(&self.slots, id)
             .and_then(|socket| socket.connection())
@@ -1168,6 +1180,10 @@ impl TcpSockets {
 
     /// The earliest of the connections' deadlines, found by looking at each.
     #[cfg(test)]
+    #[cfg_attr(
+        not(feature = "ipv4"),
+        expect(dead_code, reason = "used by IPv4's stack tests")
+    )]
     pub(crate) fn exact_deadline(&self) -> Option<u64> {
         self.connections()
             .filter_map(|(_, connection)| connection.next_deadline())

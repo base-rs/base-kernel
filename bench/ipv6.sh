@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Configure IPv6 against Linux, without privileges: unshare -rn bench/ipv6.sh [--release] [fixed]
+# Configure IPv6 against Linux, without privileges: unshare -rn bench/ipv6.sh [--release] [fixed|ipv6-only]
 #
-# Inside a user and network namespace, boot the `network` example on a tap device of its own, on four CPUs, so that neighbor discovery crosses shards. By default, advertise a prefix to it as a router would (bench/advertise.py), and wait for it to take an address in the prefix; with `fixed`, boot it with IPv4 off and an IPv6 address and router given by hand instead (`ip=off ipv6=2001:db8:1::5/64 gateway6=2001:db8:1::1`), and check that IPv4 goes unanswered. Then ping it at its address and its link-local address, and echo UDP and TCP through its dual-stack sockets over IPv6, and, unless it is off, over IPv4.
+# Inside a user and network namespace, boot the `network` example on a tap device of its own, on four CPUs, so that neighbor discovery crosses shards. By default, advertise a prefix to it as a router would (bench/advertise.py), and wait for it to take an address in the prefix; with `fixed`, boot it with IPv4 off and an IPv6 address and router given by hand instead (`ip=off ipv6=2001:db8:1::5/64 gateway6=2001:db8:1::1`), and check that IPv4 goes unanswered; with `ipv6-only`, the same with an image built without IPv4 (`--no-default-features`), and no `ip=`. Then ping it at its address and its link-local address, and echo UDP and TCP through its dual-stack sockets over IPv6, and, unless it is off, over IPv4.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile=""
 mode=autoconfigured
+features=""
 for argument in "$@"; do
 	case "$argument" in
 	--release) profile=--release ;;
 	fixed) mode=fixed ;;
-	*) echo "usage: bench/ipv6.sh [--release] [fixed]" >&2; exit 2 ;;
+	ipv6-only) mode=fixed features=--no-default-features ;;
+	*) echo "usage: bench/ipv6.sh [--release] [fixed|ipv6-only]" >&2; exit 2 ;;
 	esac
 done
 tap=bkipv6
@@ -24,7 +26,9 @@ ip link set "$tap" up
 # The guest's link-local address comes from QEMU's default link address, 52:54:00:12:34:56; its other address from the advertised prefix and the same, or is given.
 link_local=fe80::5054:ff:fe12:3456
 if [ "$mode" = fixed ]; then
-	parameters="ip=off ipv6=2001:db8:1::5/64 gateway6=2001:db8:1::1"
+	parameters="ipv6=2001:db8:1::5/64 gateway6=2001:db8:1::1"
+	# An image with IPv4 is told to turn it off; one without has it off already.
+	[ -n "$features" ] || parameters="ip=off $parameters"
 	global=2001:db8:1::5
 	expected="IPv6 $link_local, $global via 2001:db8:1::1"
 else
@@ -35,7 +39,7 @@ fi
 log=$(mktemp)
 # A session of its own, so that QEMU stops with the rest when the checks are done.
 BASE_KERNEL_CPUS=4 BASE_KERNEL_TAP="$tap" BASE_KERNEL_PARAMETERS="$parameters" \
-	setsid cargo boot -q $profile --example network -- 300 >"$log" 2>&1 &
+	setsid cargo boot -q $profile $features --example network -- 300 >"$log" 2>&1 &
 vm=$!
 stop() {
 	kill -TERM -- -"$vm" 2>/dev/null || true

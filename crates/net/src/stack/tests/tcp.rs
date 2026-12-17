@@ -509,8 +509,6 @@ fn wakes_every_waiter_when_asked_and_forgets_abandoned_ones() {
 
 // Over the interface.
 
-pub(super) const PEER_PORT: u16 = 50_000;
-
 /// A frame carrying a TCP segment from the peer to this host.
 pub(super) fn tcp_frame(header: &Header, payload: &[u8]) -> Vec<u8> {
     tcp_frame_from(PEER_ADDRESS, header, payload)
@@ -552,17 +550,6 @@ pub(super) fn sent_tcp(frame: &[u8]) -> (Header, Vec<u8>) {
     )
     .unwrap();
     (segment, payload.to_vec())
-}
-
-pub(super) fn syn(port: u16) -> Header {
-    Header {
-        source_port: PEER_PORT,
-        destination_port: port,
-        sequence: Sequence(1_000),
-        flags: Flags::SYN,
-        window: 65_535,
-        ..Header::default()
-    }
 }
 
 /// A stack that knows the peer's link address.

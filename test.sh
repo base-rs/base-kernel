@@ -206,7 +206,7 @@ lossy_check() {
 	fi
 }
 
-# ipv6_check: configure IPv6 from a router advertisement, and then by hand with IPv4 off, on a tap device in a user and network namespace (bench/ipv6.sh), where the host allows it: ping both addresses, and echo UDP and TCP over IPv6.
+# ipv6_check: configure IPv6 from a router advertisement, then by hand with IPv4 off, then by hand in an image built without IPv4, on a tap device in a user and network namespace (bench/ipv6.sh), where the host allows it: ping both addresses, and echo UDP and TCP over IPv6.
 ipv6_check() {
 	local probe='ip tuntap add dev probe mode tap multi_queue && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ] && [ -w /dev/vhost-net ]'
 	if ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
@@ -214,7 +214,7 @@ ipv6_check() {
 		return
 	fi
 	local output mode
-	for mode in "" fixed; do
+	for mode in "" fixed ipv6-only; do
 		if output=$(timeout 300 unshare -rn ./bench/ipv6.sh ${PROFILE:-} $mode 2>&1); then
 			echo "ok   IPv6 ${mode:-autoconfigured}: $(grep -o 'IPv6 [^v]*' <<<"$output" | tail -1)"
 		else

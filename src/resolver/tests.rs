@@ -146,15 +146,25 @@ fn makes_an_entry_for_each_transport_of_each_address() {
     }
 }
 
+/// Where the absent name and `localhost` lead without a family in the hints, and the absent name when passive: IPv4's loopback and wildcard, or IPv6's in an image without IPv4.
+#[cfg(feature = "ipv4")]
+const HERE: &str = "127.0.0.1:80";
+#[cfg(feature = "ipv4")]
+const EVERYWHERE: &str = "0.0.0.0:80";
+#[cfg(not(feature = "ipv4"))]
+const HERE: &str = "[::1]:80";
+#[cfg(not(feature = "ipv4"))]
+const EVERYWHERE: &str = "[::]:80";
+
 #[test]
 fn resolves_the_absent_name_and_localhost_to_this_host() {
     let first = |name, hints| entries(resolve(&Literals, name, PORT, hints))[0].0.clone();
-    assert_eq!(first(None, hints()), "127.0.0.1:80");
+    assert_eq!(first(None, hints()), HERE);
     let passive = AddressHints {
         passive: true,
         ..hints()
     };
-    assert_eq!(first(None, passive), "0.0.0.0:80");
+    assert_eq!(first(None, passive), EVERYWHERE);
     let ipv6 = AddressHints {
         domain: Some(SocketDomain::Ipv6),
         ..hints()
@@ -171,7 +181,7 @@ fn resolves_the_absent_name_and_localhost_to_this_host() {
         "[::]:80"
     );
     for name in ["localhost", "LocalHost.", "api.localhost", "a.b.localhost."] {
-        assert_eq!(first(Some(name), hints()), "127.0.0.1:80", "{name}");
+        assert_eq!(first(Some(name), hints()), HERE, "{name}");
     }
     assert_eq!(first(Some("localhost"), ipv6), "[::1]:80");
     for name in ["notlocalhost", "localhost.example", "local"] {

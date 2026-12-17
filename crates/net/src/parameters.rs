@@ -3,7 +3,7 @@
 
 //! How the interface is to be configured, from the kernel's boot parameters, for each family:
 //!
-//! - `ip=dhcp` (the default), `ip=off`, or `ip=ADDRESS/LENGTH`, such as `ip=10.77.0.2/24`, with `gateway=ADDRESS` naming a router for a static address.
+//! - `ip=dhcp` (the default), `ip=off`, or `ip=ADDRESS/LENGTH`, such as `ip=10.77.0.2/24`, with `gateway=ADDRESS` naming a router for a static address. Without the `ipv4` feature, IPv4 is off, and any other `ip=` draws a warning.
 //! - `ipv6=slaac` (the default), `ipv6=off`, or `ipv6=ADDRESS/LENGTH`, such as `ipv6=2001:db8::5/64`, with `gateway6=ADDRESS` naming a router for a static address. A static address is used beside the link-local address, which neighbor discovery with routers needs, and routers' advertisements are then ignored, as configured by hand.
 //!
 //! So one image serves every setup: a cloud that leases IPv4 addresses, a virtual machine monitor that assigns them, or a network of one family alone. Where a parameter is given more than once, the last is used, as Linux uses it, so that a later one overrides. A value that cannot be parsed is a mistake to be fixed, not guessed at: the interface is then left unconfigured. A router that cannot be parsed is left out, with a warning; one beyond the address's network, or, for IPv6, neither link-local nor in the address's prefix, is used, reached on the link, with a warning, since it is often a typing mistake.
@@ -45,10 +45,17 @@ pub struct Parameters {
     pub ipv6: Ipv6,
 }
 
+/// IPv4's configuration unless the parameters say otherwise: by DHCP, or off without IPv4 built in.
+#[cfg(feature = "ipv4")]
+const DEFAULT_IPV4: Ipv4 = Ipv4::Dhcp;
+#[cfg(not(feature = "ipv4"))]
+const DEFAULT_IPV4: Ipv4 = Ipv4::Off;
+
 impl Default for Parameters {
+    /// DHCP and SLAAC; without IPv4 built in, IPv4 off.
     fn default() -> Self {
         Self {
-            ipv4: Ipv4::Dhcp,
+            ipv4: DEFAULT_IPV4,
             ipv6: Ipv6::Slaac,
         }
     }
@@ -76,8 +83,19 @@ impl Parameters {
         };
         let mut warnings = Vec::new();
         let ipv4 = match value("ip") {
+            // Without IPv4 built in, it is off, whatever is asked.
+            #[cfg(not(feature = "ipv4"))]
+            Some(text) if text != "off" => {
+                warnings.push(format!("IPv4 is not built in; ignoring ip={text}"));
+                Ipv4::Off
+            }
+            #[cfg(not(feature = "ipv4"))]
+            _ => Ipv4::Off,
+            #[cfg(feature = "ipv4")]
             None | Some("dhcp") => Ipv4::Dhcp,
+            #[cfg(feature = "ipv4")]
             Some("off") => Ipv4::Off,
+            #[cfg(feature = "ipv4")]
             Some(text) => {
                 let address = Cidr::parse(text).ok_or_else(|| format!("cannot parse ip={text}"))?;
                 let gateway = value("gateway").and_then(|text| {
@@ -146,6 +164,7 @@ mod tests {
     }
 
     /// `ip=10.77.0.2/24` and `ipv6=2001:db8:1::5/LENGTH`, without routers.
+    #[cfg(feature = "ipv4")]
     fn without_routers(length: u8) -> Parameters {
         let address: Ipv6Addr = "2001:db8:1::5".parse().unwrap();
         Parameters {
@@ -161,6 +180,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ipv4")]
     #[test]
     fn defaults_to_dhcp_and_slaac() {
         assert_eq!(parse(&[]), Ok((Parameters::default(), vec![])));
@@ -170,6 +190,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ipv4")]
     #[test]
     fn takes_static_addresses_and_routers() {
         let (parameters, warnings) = parse(&[
@@ -204,6 +225,7 @@ mod tests {
         assert_eq!(parameters, Parameters::default());
     }
 
+    #[cfg(feature = "ipv4")]
     #[test]
     fn takes_the_last_of_repeated_parameters() {
         let (parameters, _) = parse(&[
@@ -216,6 +238,7 @@ mod tests {
         assert_eq!(parameters, without_routers(128));
     }
 
+    #[cfg(feature = "ipv4")]
     #[test]
     fn warns_of_routers_beyond_the_address() {
         let (parameters, warnings) = parse(&[
@@ -259,6 +282,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ipv4")]
     #[test]
     fn refuses_what_it_cannot_parse() {
         assert_eq!(
@@ -311,6 +335,31 @@ mod tests {
                 String::from("cannot parse gateway=x; continuing without one"),
                 String::from("cannot parse gateway6=y; continuing without one"),
             ]
+        );
+    }
+
+    #[cfg(not(feature = "ipv4"))]
+    #[test]
+    fn leaves_ipv4_off_without_it() {
+        assert_eq!(
+            parse(&[]),
+            Ok((
+                Parameters {
+                    ipv4: Ipv4::Off,
+                    ipv6: Ipv6::Slaac
+                },
+                vec![]
+            ))
+        );
+        assert_eq!(parse(&["ip=off"]).unwrap().1, Vec::<String>::new());
+        let (parameters, warnings) = parse(&["ip=10.77.0.2/24", "ipv6=2001:db8:1::5/64"]).unwrap();
+        assert_eq!(parameters.ipv4, Ipv4::Off);
+        assert!(matches!(parameters.ipv6, Ipv6::Static { .. }));
+        assert_eq!(
+            warnings,
+            vec![String::from(
+                "IPv4 is not built in; ignoring ip=10.77.0.2/24"
+            )]
         );
     }
 }

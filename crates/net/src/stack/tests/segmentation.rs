@@ -3,7 +3,7 @@
 
 //! TCP segmentation offload: bursts handed to a device that cuts them into segments.
 
-use super::tcp::{PEER_PORT, listener, neighborly_stack, sent_tcp, syn, tcp_frame};
+use super::tcp::{listener, neighborly_stack, sent_tcp, tcp_frame};
 use super::*;
 use super::{arp_frame, sent_arp};
 use crate::tcp::{Flags, Header, Sequence};

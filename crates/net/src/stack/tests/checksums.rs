@@ -3,7 +3,7 @@
 
 //! Checksums left to a device that computes them, and trusted from one that verified them.
 
-use super::tcp::{listener, neighborly_stack, sent_tcp, syn, tcp_frame};
+use super::tcp::{listener, neighborly_stack, sent_tcp, tcp_frame};
 use super::*;
 use crate::checksum;
 use crate::tcp::Flags;

@@ -224,6 +224,14 @@ pub(crate) fn io_error(error: base_kernel_net::Error) -> io::Error {
     io::Error::new(kind, error)
 }
 
+/// The error for IPv4 in an image built without it.
+fn left_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "IPv4 is left out of this image (the `ipv4` feature)",
+    )
+}
+
 pub(crate) fn unsupported(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
@@ -235,10 +243,12 @@ pub(crate) fn unsupported(what: &str) -> io::Error {
 pub(crate) fn inward(ipv6: bool, address: SocketAddress) -> io::Result<SocketAddr> {
     match (address, ipv6) {
         (SocketAddress::V4(address), false) => Ok(address.into()),
-        (SocketAddress::V6(address), true) => Ok(match address.ip().to_ipv4_mapped() {
-            Some(ip) => SocketAddr::new(ip.into(), address.port()),
-            None => SocketAddr::new((*address.ip()).into(), address.port()),
-        }),
+        (SocketAddress::V6(address), true) => match address.ip().to_ipv4_mapped() {
+            // IPv4's peers, which an image without IPv4 cannot reach.
+            Some(_) if cfg!(not(feature = "ipv4")) => Err(left_out()),
+            Some(ip) => Ok(SocketAddr::new(ip.into(), address.port())),
+            None => Ok(SocketAddr::new((*address.ip()).into(), address.port())),
+        },
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the address is not of the socket's family",
@@ -397,6 +407,9 @@ impl<R: NameResolver> SocketOpen for KernelSelector<R> {
         cancellation.check()?;
         self.core.check_open()?;
         let ipv6 = match domain {
+            SocketDomain::Ipv4 if cfg!(not(feature = "ipv4")) => {
+                return Err(left_out().into());
+            }
             SocketDomain::Ipv4 => false,
             SocketDomain::Ipv6 => true,
         };

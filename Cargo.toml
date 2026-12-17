@@ -19,14 +19,19 @@ manifest = "bake/Cargo.toml"
 [workspace.metadata.bake.release]
 reviewers = ["base-rs/maintainers"]
 
+[features]
+default = ["ipv4"]
+# IPv4, with ARP, ICMP and DHCP; without it, an image handles IPv6 alone, refusing IPv4's addresses (see `base-kernel-net`).
+ipv4 = ["base-kernel-net/ipv4", "base-kernel-system/ipv4"]
+
 [dependencies]
 # The portable-native branch of base-scheduler, until the selector split, which builds Native without its readiness selector, is released.
 base-scheduler = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
 base-scheduler-native = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native", default-features = false }
 
 [target.'cfg(target_os = "hermit")'.dependencies]
-base-kernel-net = { path = "crates/net", version = "0.1.0" }
-base-kernel-system = { path = "crates/system", version = "0.1.0" }
+base-kernel-net = { path = "crates/net", version = "0.1.0", default-features = false }
+base-kernel-system = { path = "crates/system", version = "0.1.0", default-features = false }
 
 # The Linux guest of the benchmark comparison (`examples/bench.rs`, `bench/`).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -36,6 +41,15 @@ libc = "0.2"
 [dev-dependencies]
 base-scheduler-conformance = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
 futures-lite = "2.6.1"
+
+# What exercises IPv4 itself needs its feature.
+[[example]]
+name = "udp_send"
+required-features = ["ipv4"]
+
+[[test]]
+name = "conformance"
+required-features = ["ipv4"]
 
 # Images optimize across the kernel, the standard library and the application.
 [profile.release]

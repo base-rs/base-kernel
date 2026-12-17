@@ -9,4 +9,9 @@ description = "base-kernel's network protocols: no_std, independent of the kerne
 readme = "readme.md"
 include = ["src/**", "Cargo.toml", "readme.md", "license.md"]
 
+[features]
+default = ["ipv4"]
+# IPv4, with ARP, ICMP and DHCP; without it, the stack handles IPv6 alone, dropping IPv4's frames and refusing its addresses.
+ipv4 = []
+
 [dependencies]
