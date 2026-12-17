@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! One host's IPv4 stack: an optional Ethernet interface, loopback, the neighbor table, and the UDP and TCP sockets.
+//! One host's IPv4 and IPv6 stack: an optional Ethernet interface, loopback, the neighbor tables, and the UDP and TCP sockets.
 //!
 //! The stack does no I/O of its own. Received frames are given to `receive`; frames to transmit are written through a `FrameSink`; time is passed in as monotonic nanoseconds, with `next_deadline` saying when `poll` next has work. Readers' wakers are collected for the caller to wake once it has released the stack, with TCP's, and the owned output TCP has finished with, taken by `take_effects`.
 //!
@@ -18,11 +18,11 @@ use crate::ipv4::{self, Address, Cidr};
 use crate::neighbors::{Neighbors, Resolution};
 use crate::tcp::{self, Owner, TcpSockets};
 use crate::udp_sockets::{Datagram, SocketId, UdpSockets};
-use crate::{Interface, arp, icmp, udp};
+use crate::{Interface, arp, icmp, slaac, udp};
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use core::task::Waker;
 
 /// The largest IPv4 packet an interface sends without fragmenting.
@@ -104,6 +104,12 @@ pub struct Stack {
     /// The DHCP client that configures the interface, if it is configured so, and the change it last made, for `take_lease_change`.
     dhcp: Option<dhcp::Client>,
     lease_change: Option<Option<dhcp::Lease>>,
+    /// The interface's IPv6 configuration, and its neighbors found by neighbor discovery.
+    ipv6: slaac::Configuration,
+    neighbors6: Neighbors<Held, Ipv6Addr>,
+    /// The client autoconfiguring IPv6 on the interface, in the shard that does, and the change it last made, for `take_ipv6_change`.
+    slaac: Option<slaac::Client>,
+    ipv6_change: Option<slaac::Configuration>,
     /// Datagrams and packets dropped: no receiving socket or a full queue, no transmit buffer, an unresolved or evicted neighbor, or an impossible source address.
     pub dropped: u64,
     /// This stack's place among the host's shards: its index, and how many there are (none counts as one).
@@ -116,7 +122,7 @@ pub struct Stack {
 pub enum Steering {
     /// This one: TCP for its connections and listeners, ICMP, and anything it will drop.
     Here,
-    /// ARP: this one, and then every other shard learns from it (`Stack::learn`), so that each knows its neighbors.
+    /// ARP, and IPv6 neighbor discovery: this one, and then every other shard learns from it (`Stack::learn`), so that each knows its neighbors, and the shard autoconfiguring IPv6 hears its routers.
     Everywhere,
     /// The shard with this index: UDP goes to the first.
     Shard(usize),
@@ -285,6 +291,36 @@ impl<S: FrameSink> Router<'_, S> {
     }
 }
 
+/// Send the packets `held` for a neighbor now found at `mac`, as frames of `kind`, returning how many were dropped for want of a buffer.
+fn release(
+    held: Vec<Held>,
+    interface: &Interface,
+    mac: MacAddress,
+    kind: u16,
+    sink: &mut impl FrameSink,
+) -> u64 {
+    let mut dropped = 0;
+    for held in held {
+        let write = |frame: &mut [u8]| {
+            ethernet::Header {
+                destination: mac,
+                source: interface.mac,
+                kind,
+            }
+            .write(frame);
+            let length = ethernet::HEADER_LENGTH + held.packet.len();
+            frame[ethernet::HEADER_LENGTH..length].copy_from_slice(&held.packet);
+            Some(length)
+        };
+        let sent = match held.segmentation {
+            Some(segmentation) => sink.send_segmented(segmentation, write),
+            None => sink.send(write),
+        };
+        dropped += u64::from(!sent);
+    }
+    dropped
+}
+
 /// Whether `ip` is this host's: loopback, or the interface's address.
 fn is_local(interface: Option<Interface>, ip: Ipv4Addr) -> bool {
     ip.is_loopback() || interface.is_some_and(|interface| address(ip) == interface.address.address)
@@ -336,6 +372,7 @@ impl Stack {
         let packet = &frame[ethernet::HEADER_LENGTH..];
         match header.kind {
             ethernet::TYPE_ARP => Steering::Everywhere,
+            ethernet::TYPE_IPV6 if ipv6::is_discovery(packet) => Steering::Everywhere,
             ethernet::TYPE_IPV4 => {
                 let Some(header) = ipv4::Header::parse(packet) else {
                     return Steering::Here;
@@ -964,10 +1001,19 @@ impl Stack {
         else {
             return;
         };
+        let payload = &frame[ethernet::HEADER_LENGTH..];
+        if header.kind == ethernet::TYPE_IPV6 {
+            // Multicast too: the groups are told apart by their IPv6 addresses.
+            if header.destination == interface.mac
+                || crate::ipv6::is_multicast_mac(header.destination)
+            {
+                self.receive_ipv6(&interface, header.source, payload, true, now, sink, wakers);
+            }
+            return;
+        }
         if header.destination != interface.mac && header.destination != MacAddress::BROADCAST {
             return;
         }
-        let payload = &frame[ethernet::HEADER_LENGTH..];
         match header.kind {
             ethernet::TYPE_ARP => self.receive_arp(&interface, payload, now, sink, true),
             ethernet::TYPE_IPV4 => {
@@ -978,12 +1024,28 @@ impl Stack {
         }
     }
 
-    /// Learn from an ARP frame that another shard received and handled (`Steering::Everywhere`): refresh or add its sender as `receive` would, and send what waited for it, but answer nothing. Other frames are ignored.
+    /// Learn from an ARP or neighbor discovery frame that another shard received and handled (`Steering::Everywhere`): refresh or add its sender as `receive` would, send what waited for it, and take what routers advertise, but answer nothing. Other frames are ignored.
     pub fn learn(&mut self, frame: &[u8], now: u64, sink: &mut impl FrameSink) {
         let (Some(interface), Some(header)) = (self.interface, ethernet::Header::parse(frame))
         else {
             return;
         };
+        if header.kind == ethernet::TYPE_IPV6
+            && (header.destination == interface.mac
+                || crate::ipv6::is_multicast_mac(header.destination))
+        {
+            let packet = &frame[ethernet::HEADER_LENGTH..];
+            self.receive_ipv6(
+                &interface,
+                header.source,
+                packet,
+                false,
+                now,
+                sink,
+                &mut Vec::new(),
+            );
+            return;
+        }
         if header.kind == ethernet::TYPE_ARP
             && (header.destination == interface.mac || header.destination == MacAddress::BROADCAST)
         {
@@ -1022,26 +1084,13 @@ impl Stack {
                 self.neighbors
                     .learn(packet.sender_address, packet.sender_mac, now);
             self.dropped += evicted as u64;
-            for held in held {
-                let write = |frame: &mut [u8]| {
-                    ethernet::Header {
-                        destination: packet.sender_mac,
-                        source: interface.mac,
-                        kind: ethernet::TYPE_IPV4,
-                    }
-                    .write(frame);
-                    let length = ethernet::HEADER_LENGTH + held.packet.len();
-                    frame[ethernet::HEADER_LENGTH..length].copy_from_slice(&held.packet);
-                    Some(length)
-                };
-                let sent = match held.segmentation {
-                    Some(segmentation) => sink.send_segmented(segmentation, write),
-                    None => sink.send(write),
-                };
-                if !sent {
-                    self.dropped += 1;
-                }
-            }
+            self.dropped += release(
+                held,
+                interface,
+                packet.sender_mac,
+                ethernet::TYPE_IPV4,
+                sink,
+            );
         }
         if answer && for_us && plausible_mac && packet.is_request() {
             sink.send(|frame| {
@@ -1168,7 +1217,7 @@ impl Stack {
         }
     }
 
-    /// Do the timed work due at `now`: TCP's timers; DHCP's retransmissions and lease; and ask again for neighbors that have not answered, and forget those that never did or have not been heard from.
+    /// Do the timed work due at `now`: TCP's timers; DHCP's retransmissions and lease; IPv6 autoconfiguration's probes, solicitations and lifetimes; and ask again for neighbors that have not answered, and forget those that never did or have not been heard from.
     pub fn poll(&mut self, now: u64, sink: &mut impl FrameSink) {
         self.tcp(now, sink, |tcp, emit| tcp.poll(now, emit));
         let event = self.dhcp.as_mut().and_then(|client| client.poll(now));
@@ -1182,6 +1231,7 @@ impl Stack {
         for target in expiry.retry {
             Self::request(&interface, target, sink);
         }
+        self.poll_ipv6(&interface, now, sink);
     }
 
     /// The neighbor table, to inspect.
@@ -1193,6 +1243,11 @@ impl Stack {
     pub fn next_deadline(&self) -> Option<u64> {
         [
             self.neighbors.next_deadline(),
+            self.neighbors6.next_deadline(),
+            self.slaac
+                .as_ref()
+                .map(slaac::Client::next_deadline)
+                .filter(|&deadline| deadline < u64::MAX),
             self.tcp.next_deadline(),
             self.dhcp
                 .as_ref()
@@ -1204,6 +1259,8 @@ impl Stack {
         .min()
     }
 }
+
+mod ipv6;
 
 #[cfg(test)]
 mod tests;

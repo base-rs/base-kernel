@@ -1,15 +1,15 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The network: a shard for each of the virtio-net device's queue pairs (one per CPU, as far as the device allows), or one per CPU, for loopback, without a device. Each shard is an IPv4 stack (`base_kernel_net::Stack`) and its queue pair behind its own lock.
+//! The network: a shard for each of the virtio-net device's queue pairs (one per CPU, as far as the device allows), or one per CPU, for loopback, without a device. Each shard is an IPv4 and IPv6 stack (`base_kernel_net::Stack`) and its queue pair behind its own lock.
 //!
 //! Any thread takes a shard's lock to use the sockets in it. Each shard has an owner, one of the selector's workers, which polls the queue pair for received frames and runs the stack's timers, woken by the queue pair's interrupt, or by an operation on another thread that gives the stack an earlier timer. Senders reclaim transmitted buffers themselves, so sending needs nothing from the owner.
 //!
-//! The device chooses which queue receives a frame. Each shard's stack steers the frames it receives (`Stack::steer`): those for its own connections, listeners and pings it handles; the owner then hands the rest, copied, to the shards they belong to, taking one shard's lock at a time: UDP to shard 0, which holds every UDP socket; ARP to every shard, which each learn their neighbors from; and TCP for a connection the shard lacks to the shard that has it, looking first in the shard of its local port, or else back to the shard that received it, which answers it as a segment for no connection. A tap device delivers a flow's frames to the queue that last transmitted on it, which is its shard's, so forwarding is rare.
+//! The device chooses which queue receives a frame. Each shard's stack steers the frames it receives (`Stack::steer`): those for its own connections, listeners and pings it handles; the owner then hands the rest, copied, to the shards they belong to, taking one shard's lock at a time: UDP to shard 0, which holds every UDP socket; ARP and IPv6 neighbor discovery to every shard, which each learn their neighbors from; and TCP for a connection the shard lacks to the shard that has it, looking first in the shard of its local port, or else back to the shard that received it, which answers it as a segment for no connection. A tap device delivers a flow's frames to the queue that last transmitted on it, which is its shard's, so forwarding is rare.
 //!
 //! Operations run through `with`, which wakes the tasks they made ready, and drops the owned output TCP has finished with, after releasing the lock.
 //!
-//! Configured by DHCP, the interface's address comes from shard 0's stack, which runs the client because it holds every UDP socket; `with` hands each change of lease to the other shards once shard 0 is released.
+//! Configured by DHCP, the interface's address comes from shard 0's stack, which runs the client because it holds every UDP socket; `with` hands each change of lease to the other shards once shard 0 is released. Shard 0 also autoconfigures IPv6 on the interface, whose changes `with` hands on in the same way.
 
 use crate::drivers::net::virtio::{QueuePair, Transmitter};
 use crate::interrupt::{self, Registration};
@@ -18,6 +18,7 @@ use crate::{arch, cpu, kprintln, thread, time};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base_kernel_net::dhcp::Lease;
+use base_kernel_net::slaac::Configuration;
 use base_kernel_net::tcp::Owner;
 use base_kernel_net::{FrameSink, Interface, Stack, Steering};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +39,15 @@ pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
 /// The lease DHCP holds for the interface, if it configures it, as the other shards have it: with the number of the change that brought it, which shard 0 numbers in order as it makes them, so that a change handed on late cannot undo a later one.
 static LEASE: Mutex<(u64, Option<Lease>)> = Mutex::new((0, None));
 static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// The interface's IPv6 configuration, as autoconfiguration in shard 0 last made it and the other shards have it, numbered as `LEASE` is.
+static IPV6: Mutex<(u64, Option<Configuration>)> = Mutex::new((0, None));
+static IPV6_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// The interface's IPv6 configuration: its addresses, routers and DNS servers. Not to be called while holding a shard's lock, as for `lease`.
+pub fn ipv6() -> Configuration {
+    IPV6.lock().1.clone().unwrap_or_default()
+}
 
 /// The lease the interface's address comes from, if DHCP configures it and holds one: with its router and DNS servers. Not to be called while holding a shard's lock, since applying a change holds this lease's lock while it takes the shards'.
 pub fn lease() -> Option<Lease> {
@@ -149,6 +159,11 @@ pub(crate) fn init(device: Option<(Vec<QueuePair>, Interface, bool)>) {
                     .stack
                     .start_dhcp(seed, time::monotonic_nanoseconds());
             }
+            let seed = arch::rdrand().unwrap_or(0);
+            shards[UDP]
+                .get_mut()
+                .stack
+                .start_slaac(seed, time::monotonic_nanoseconds());
             shards
         }
         _ => loopback(),
@@ -198,14 +213,74 @@ pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
         let change = shard.stack.take_lease_change();
         // Numbered while the shard that made them is locked, so in order.
         let change = change.map(|lease| (CHANGES.fetch_add(1, Ordering::Relaxed) + 1, lease));
-        (result, change)
+        let ipv6 = shard.stack.take_ipv6_change().map(|configuration| {
+            (
+                IPV6_CHANGES.fetch_add(1, Ordering::Relaxed) + 1,
+                configuration,
+            )
+        });
+        (result, (change, ipv6))
     };
     wake(&mut wakers);
     drop(released);
+    let (change, ipv6) = change;
     if let Some((number, lease)) = change {
         configure(index, number, lease);
     }
+    if let Some((number, configuration)) = ipv6 {
+        configure_ipv6(index, number, configuration);
+    }
     result
+}
+
+/// Give every shard but `from`, which autoconfigures IPv6, `configuration`, unless a later change came first, as `configure` does for leases.
+fn configure_ipv6(from: usize, number: u64, configuration: Configuration) {
+    let mut current = IPV6.lock();
+    if number <= current.0 {
+        return;
+    }
+    // Only changes of address, router or DNS server are worth a line, not of lifetimes.
+    let shown = |configuration: &Configuration| {
+        let addresses: Vec<_> = configuration
+            .addresses
+            .iter()
+            .map(|assigned| assigned.address)
+            .collect();
+        (
+            addresses,
+            configuration.routers.clone(),
+            configuration.dns.clone(),
+        )
+    };
+    if current.1.as_ref().map(shown) != Some(shown(&configuration)) {
+        use core::fmt::Write;
+        let mut text = alloc::string::String::from("base-kernel: network IPv6");
+        for (index, assigned) in configuration.addresses.iter().enumerate() {
+            let _ = write!(
+                text,
+                "{} {}",
+                if index == 0 { "" } else { "," },
+                assigned.address
+            );
+        }
+        if configuration.addresses.is_empty() {
+            text.push_str(" without an address");
+        }
+        if let Some(router) = configuration.routers.first() {
+            let _ = write!(text, " via {router}");
+        }
+        for (index, server) in configuration.dns.iter().enumerate() {
+            let _ = write!(text, "{} {server}", if index == 0 { ", DNS" } else { "," });
+        }
+        if configuration.managed {
+            text.push_str(" (the router offers addresses by DHCPv6, not yet supported)");
+        }
+        kprintln!("{text}");
+    }
+    for index in (0..count()).filter(|&index| index != from) {
+        lock(index).stack.configure_ipv6(configuration.clone());
+    }
+    *current = (number, Some(configuration));
 }
 
 /// Give every shard but `from`, whose DHCP client obtained or lost it, `lease`'s configuration, unless a later change came first. Holds `LEASE` while it locks the shards one at a time, which no holder of a shard's lock takes.

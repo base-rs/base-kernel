@@ -5,7 +5,7 @@
 //!
 //! Independent of the kernel and its devices, so that they build, test and fuzz on the host: a [`Stack`] takes received frames and the time, writes the frames to send through a [`FrameSink`], and says when its timers next need it. The kernel's network module (`base_kernel_system::network`) connects it to devices and sockets.
 //!
-//! So far: Ethernet, ARP with a neighbor table, IPv4 without fragmentation, ICMP echo, UDP sockets, TCP, and a DHCP client, over an Ethernet interface and loopback.
+//! So far: Ethernet, ARP with a neighbor table, IPv4 without fragmentation, ICMP echo, UDP sockets, TCP, and a DHCP client, over an Ethernet interface and loopback; and on the interface, IPv6 with neighbor discovery, stateless address autoconfiguration, and ICMPv6 echo.
 
 #![no_std]
 
@@ -17,9 +17,12 @@ pub mod dhcp;
 mod error;
 pub mod ethernet;
 pub mod icmp;
+pub mod icmpv6;
 pub mod ipv4;
+pub mod ipv6;
 pub mod neighbors;
 pub mod siphash;
+pub mod slaac;
 mod stack;
 pub mod tcp;
 pub mod udp;
