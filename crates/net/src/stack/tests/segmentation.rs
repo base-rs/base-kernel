@@ -72,7 +72,17 @@ fn connected(stack: &mut Stack, device: &mut Segmenting) -> crate::tcp::SocketId
     };
     stack.receive(&tcp_frame(&syn_ack, &[]), 0, device, &mut Vec::new());
     assert_eq!(stack.tcp_connected(client), Ok(true));
-    stack.tcp_set_nodelay(client, true, 0, device).unwrap();
+    stack
+        .tcp_set_settings(
+            client,
+            crate::tcp::Settings {
+                nodelay: true,
+                ..Default::default()
+            },
+            0,
+            device,
+        )
+        .unwrap();
     client
 }
 
@@ -116,7 +126,15 @@ fn hands_bursts_to_a_device_that_segments() {
     let (accepted, peer) = stack.tcp_accept(server).unwrap();
     assert_eq!(peer, socket_address(PEER_ADDRESS, PEER_PORT));
     stack
-        .tcp_set_nodelay(accepted, true, 1, &mut device)
+        .tcp_set_settings(
+            accepted,
+            crate::tcp::Settings {
+                nodelay: true,
+                ..Default::default()
+            },
+            1,
+            &mut device,
+        )
         .unwrap();
     stack
         .tcp_write(accepted, &[&[8; 2000]], 1, &mut device)

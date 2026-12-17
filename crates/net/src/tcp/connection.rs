@@ -3,7 +3,7 @@
 
 //! One connection's state machine (RFC 9293, section 3.10), with copying send and receive buffers.
 //!
-//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is CUBIC (RFC 9438), or Reno's (RFC 5681), with an initial window of ten segments (RFC 6928), growing only while it limits what is sent (RFC 7661); loss recovery is NewReno's (RFC 6582), or, when both sides offer selective acknowledgments (RFC 2018), follows the SACK scoreboard (RFC 6675); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). Resets and SYNs in a synchronized state are checked as RFC 5961 describes.
+//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is CUBIC (RFC 9438), or Reno's (RFC 5681), with an initial window of ten segments (RFC 6928), growing only while it limits what is sent (RFC 7661); loss recovery is NewReno's (RFC 6582), or, when both sides offer selective acknowledgments (RFC 2018), follows the SACK scoreboard (RFC 6675); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). Resets and SYNs in a synchronized state are checked as RFC 5961 describes. With keep-alive on, an idle connection probes its peer, and gives up on one that does not answer (RFC 1122, section 4.2.3.6).
 
 use super::cubic::Cubic;
 use super::header::SACK_BLOCKS;
@@ -62,6 +62,12 @@ pub const INVALID_ACK_INTERVAL: u64 = 500_000_000;
 pub const QUICK_ACKS: u32 = 16;
 /// How many window probes a closed socket's connection sends a peer that keeps its window closed, before it gives up, as Linux's `tcp_orphan_retries`.
 pub const ORPHAN_PROBES: u32 = 8;
+/// How long a connection with keep-alive on stays idle, hearing nothing from its peer, before it probes, as Linux's `tcp_keepalive_time`: two hours, the least default RFC 1122 allows (section 4.2.3.6).
+pub const KEEPALIVE_TIME: u64 = 7_200_000_000_000;
+/// How long between keep-alive probes, as Linux's `tcp_keepalive_intvl`.
+pub const KEEPALIVE_INTERVAL: u64 = 75_000_000_000;
+/// How many keep-alive probes go unanswered before the connection gives up, as Linux's `tcp_keepalive_probes`.
+pub const KEEPALIVE_PROBES: u32 = 9;
 /// The initial congestion window, in segments (RFC 6928).
 const INITIAL_SEGMENTS: usize = 10;
 /// The most out-of-order segments held for reassembly.
@@ -217,6 +223,14 @@ pub struct Connection {
     close_deadline: Option<u64>,
     orphaned: bool,
     nodelay: bool,
+
+    // Keep-alive.
+    keepalive: bool,
+    /// When the connection last heard from its peer, or keep-alive was turned on, from which it counts the time idle.
+    idle_since: u64,
+    /// Probes sent since it last heard from its peer, and whether one is yet to go.
+    keepalive_probes: u32,
+    keepalive_due: bool,
 }
 
 /// The two slices of `buffer` that hold `length` bytes from `start`.
@@ -306,6 +320,10 @@ impl Connection {
             close_deadline: None,
             orphaned: false,
             nodelay: false,
+            keepalive: false,
+            idle_since: 0,
+            keepalive_probes: 0,
+            keepalive_due: false,
         }
     }
 
@@ -402,6 +420,33 @@ impl Connection {
 
     pub fn nodelay(&self) -> bool {
         self.nodelay
+    }
+
+    /// Turn keep-alive on or off at `now`: on, the connection probes its peer once idle for `KEEPALIVE_TIME` from now or from when it last heard from it, whichever is later.
+    pub fn set_keepalive(&mut self, keepalive: bool, now: u64) {
+        if keepalive && !self.keepalive {
+            self.idle_since = self.idle_since.max(now);
+            self.keepalive_probes = 0;
+        }
+        self.keepalive = keepalive;
+    }
+
+    pub fn keepalive(&self) -> bool {
+        self.keepalive
+    }
+
+    /// When keep-alive next probes, or gives up: while it is on, the connection synchronized and idle, with nothing in flight or waiting to be sent, whose loss the retransmission timer would notice instead; `KEEPALIVE_TIME` after it last heard from its peer, and `KEEPALIVE_INTERVAL` after each probe.
+    fn keepalive_deadline(&self) -> Option<u64> {
+        (self.keepalive
+            && matches!(
+                self.state,
+                State::Established | State::CloseWait | State::FinWait2
+            )
+            && self.high == self.unacknowledged
+            && self.send_buffer.is_empty())
+        .then(|| {
+            self.idle_since + KEEPALIVE_TIME + u64::from(self.keepalive_probes) * KEEPALIVE_INTERVAL
+        })
     }
 
     /// Whether the handshake has finished: `Ok(false)` while it continues, the error if it failed.
@@ -765,6 +810,7 @@ impl Connection {
             return;
         }
         self.synchronize(segment, now);
+        self.idle_since = now;
         self.ack_pending = true;
         if flags.contains(Flags::ACK) {
             let echo = segment
@@ -901,6 +947,9 @@ impl Connection {
             self.acknowledge_invalid(now);
             return false;
         }
+        // The peer is alive: keep-alive counts its idle time from here.
+        self.idle_since = now;
+        self.keepalive_probes = 0;
         let window = usize::from(segment.window) << self.send_shift;
         let segment_size = self.segment_size;
         let advanced = acknowledgment > self.unacknowledged;
@@ -1450,6 +1499,13 @@ impl Connection {
                 | State::Closing
                 | State::LastAck
         );
+        if self.keepalive_due {
+            // A keep-alive probe, as Linux sends it: a segment one before SND.UNA, carrying nothing, which the peer answers with an acknowledgment.
+            let header = self.header(self.unacknowledged + u32::MAX, Flags::ACK, now);
+            if emit(&header, &[]) {
+                self.keepalive_due = false;
+            }
+        }
         if sending && self.probe {
             self.probe = false;
             // A window probe takes no sequence space: a segment one before SND.UNA, which the peer answers with its window, as Linux sends.
@@ -1642,6 +1698,7 @@ impl Connection {
             self.ack_deadline,
             self.retransmit_deadline,
             self.close_deadline,
+            self.keepalive_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1662,7 +1719,7 @@ impl Connection {
         }
     }
 
-    /// Run the timers due at `now`: delayed acknowledgments, retransmission and window probes, and the end of TIME-WAIT or of an abandoned FIN-WAIT-2.
+    /// Run the timers due at `now`: delayed acknowledgments, retransmission and window probes, keep-alive, and the end of TIME-WAIT or of an abandoned FIN-WAIT-2.
     pub fn poll(&mut self, now: u64) {
         if self.ack_deadline.is_some_and(|deadline| now >= deadline) {
             self.ack_deadline = None;
@@ -1671,6 +1728,19 @@ impl Connection {
         if self.close_deadline.is_some_and(|deadline| now >= deadline) {
             self.close_now();
             return;
+        }
+        // Keep-alive: probe the idle peer, or, after `KEEPALIVE_PROBES` unanswered, give up on it, as on a retransmission timeout.
+        if self
+            .keepalive_deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            if self.keepalive_probes >= KEEPALIVE_PROBES {
+                self.error = Some(Error::TimedOut);
+                self.abort();
+                return;
+            }
+            self.keepalive_probes += 1;
+            self.keepalive_due = true;
         }
         if !self
             .retransmit_deadline

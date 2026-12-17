@@ -88,13 +88,22 @@ enum Origin {
     Ready(u32),
 }
 
+/// A socket's options, which its connection takes, and a listener's connections from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// Nagle's algorithm off (`TCP_NODELAY`).
+    pub nodelay: bool,
+    /// Keep-alive probes on (`SO_KEEPALIVE`).
+    pub keepalive: bool,
+}
+
 struct Socket {
     kind: Kind,
     /// The address the socket was bound to, by `bind`, `listen` or `connect`.
     bound: Option<SocketAddrV4>,
     /// Whether a handle still owns the socket; a connection without one finishes on its own.
     open: bool,
-    nodelay: bool,
+    settings: Settings,
     readers: Vec<Waker>,
     writers: Vec<Waker>,
     /// Owned output, and how much of the first has been copied already.
@@ -122,7 +131,7 @@ impl Socket {
             kind,
             bound: None,
             open: true,
-            nodelay: false,
+            settings: Settings::default(),
             readers: Vec::new(),
             writers: Vec::new(),
             submissions: VecDeque::new(),
@@ -492,7 +501,8 @@ impl TcpSockets {
         if self.burst > segment_limit {
             connection.set_burst(self.burst);
         }
-        connection.set_nodelay(socket.nodelay);
+        connection.set_nodelay(socket.settings.nodelay);
+        connection.set_keepalive(socket.settings.keepalive, now);
         socket.kind = Kind::Connection {
             connection: Box::new(connection),
             origin: Origin::Owned,
@@ -651,25 +661,27 @@ impl TcpSockets {
         Ok(())
     }
 
-    pub fn set_nodelay(
+    /// Set a socket's options at `now`, and its connection's, if it has one.
+    pub fn set_settings(
         &mut self,
         id: SocketId,
-        nodelay: bool,
+        settings: Settings,
         now: u64,
         emit: &mut (impl Emit + ?Sized),
     ) -> Result<(), Error> {
         let socket = find_mut(&mut self.slots, id)?;
-        socket.nodelay = nodelay;
+        socket.settings = settings;
         if let Kind::Connection { connection, .. } = &mut socket.kind {
-            connection.set_nodelay(nodelay);
-            // Data that Nagle's algorithm held may go now.
+            connection.set_nodelay(settings.nodelay);
+            connection.set_keepalive(settings.keepalive, now);
+            // Data that Nagle's algorithm held may go now, and keep-alive's deadline is taken.
             self.transmit(id.index, now, emit);
         }
         Ok(())
     }
 
-    pub fn nodelay(&self, id: SocketId) -> Result<bool, Error> {
-        Ok(find(&self.slots, id)?.nodelay)
+    pub fn settings(&self, id: SocketId) -> Result<Settings, Error> {
+        Ok(find(&self.slots, id)?.settings)
     }
 
     // Waiting.
@@ -932,7 +944,7 @@ impl TcpSockets {
         emit: &mut (impl Emit + ?Sized),
     ) {
         let socket = at(&mut self.slots, listener);
-        let nodelay = socket.nodelay;
+        let settings = socket.settings;
         let Kind::Listening {
             backlog,
             ready,
@@ -952,7 +964,8 @@ impl TcpSockets {
         if self.burst > segment_limit {
             connection.set_burst(self.burst);
         }
-        connection.set_nodelay(nodelay);
+        connection.set_nodelay(settings.nodelay);
+        connection.set_keepalive(settings.keepalive, now);
         let index = self.free.pop().unwrap_or_else(|| {
             self.slots.push(Slot::default());
             (self.slots.len() - 1) as u32
@@ -963,7 +976,7 @@ impl TcpSockets {
         });
         // Nobody owns it until it is accepted.
         socket.open = false;
-        socket.nodelay = nodelay;
+        socket.settings = settings;
         self.slots[index as usize].socket = Some(socket);
         self.link((local, remote), index);
         self.transmit(index, now, emit);

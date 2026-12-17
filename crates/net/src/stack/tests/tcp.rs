@@ -388,7 +388,10 @@ fn rejects_operations_that_do_not_fit_the_socket() {
         stack.tcp_close(socket, 0, &mut frames),
         Err(Error::InvalidSocket)
     );
-    assert_eq!(stack.tcp_nodelay(socket), Err(Error::InvalidSocket));
+    assert_eq!(
+        stack.tcp_settings(socket).map(|settings| settings.nodelay),
+        Err(Error::InvalidSocket)
+    );
     // A socket bound to loopback reaches nothing beyond this host; without an interface, nothing does.
     let local_only = stack.tcp_open();
     stack.tcp_bind(local_only, loopback(0)).unwrap();
@@ -436,23 +439,48 @@ fn turns_off_nagles_algorithm_before_and_after_connecting() {
     let mut stack = Stack::new(None);
     let mut frames = Frames::default();
     let (listening, local) = listener(&mut stack, loopback(0));
+    let both = crate::tcp::Settings {
+        nodelay: true,
+        keepalive: true,
+    };
     stack
-        .tcp_set_nodelay(listening, true, 0, &mut frames)
+        .tcp_set_settings(listening, both, 0, &mut frames)
         .unwrap();
-    assert_eq!(stack.tcp_nodelay(listening), Ok(true));
+    assert_eq!(stack.tcp_settings(listening), Ok(both));
     let client = stack.tcp_open();
-    stack.tcp_set_nodelay(client, true, 0, &mut frames).unwrap();
+    stack
+        .tcp_set_settings(
+            client,
+            crate::tcp::Settings {
+                nodelay: true,
+                ..Default::default()
+            },
+            0,
+            &mut frames,
+        )
+        .unwrap();
     stack.tcp_connect(client, local, 0, &mut frames).unwrap();
     let (server, _) = stack.tcp_accept(listening).unwrap();
     assert_eq!(
-        stack.tcp_nodelay(server),
-        Ok(true),
+        stack.tcp_settings(server),
+        Ok(both),
         "inherited from the listener"
     );
     stack
-        .tcp_set_nodelay(client, false, 0, &mut frames)
+        .tcp_set_settings(
+            client,
+            crate::tcp::Settings {
+                nodelay: false,
+                ..Default::default()
+            },
+            0,
+            &mut frames,
+        )
         .unwrap();
-    assert_eq!(stack.tcp_nodelay(client), Ok(false));
+    assert_eq!(
+        stack.tcp_settings(client).map(|settings| settings.nodelay),
+        Ok(false)
+    );
 }
 
 #[test]
@@ -775,7 +803,18 @@ fn rejects_closed_and_unconnected_sockets() {
         stack.tcp_shutdown(gone, Shutdown::Write, 0, &mut frames),
         invalid
     );
-    assert_eq!(stack.tcp_set_nodelay(gone, true, 0, &mut frames), invalid);
+    assert_eq!(
+        stack.tcp_set_settings(
+            gone,
+            crate::tcp::Settings {
+                nodelay: true,
+                ..Default::default()
+            },
+            0,
+            &mut frames
+        ),
+        invalid
+    );
     assert_eq!(stack.tcp_wait_writable(gone, &waiting), invalid);
     assert_eq!(stack.tcp_waiters(gone).map(|_| ()), invalid);
     // An unconnected socket has no connection to use.
@@ -1120,7 +1159,15 @@ fn progresses_through_reads_alone() {
                 let mut frames = Frames::default();
                 let (_, client, server) = connected(&mut stack);
                 stack
-                    .tcp_set_nodelay(client, nodelay, 0, &mut frames)
+                    .tcp_set_settings(
+                        client,
+                        crate::tcp::Settings {
+                            nodelay: nodelay,
+                            ..Default::default()
+                        },
+                        0,
+                        &mut frames,
+                    )
                     .unwrap();
                 let (total, data) = (200_000, vec![6; write]);
                 let (mut sent, mut received) = (0, 0);
@@ -1267,7 +1314,17 @@ fn fuzz_late_timers(seed: u64, both: bool) -> Option<alloc::string::String> {
     let mut frames = Frames::default();
     let (_, client, server) = connected(&mut stack);
     if random.below(2) == 0 {
-        stack.tcp_set_nodelay(client, true, 0, &mut frames).unwrap();
+        stack
+            .tcp_set_settings(
+                client,
+                crate::tcp::Settings {
+                    nodelay: true,
+                    ..Default::default()
+                },
+                0,
+                &mut frames,
+            )
+            .unwrap();
     }
     let total = 200_000 + random.below(1_500_000) as usize;
     let ends = [(client, server), (server, client)];
@@ -1543,4 +1600,48 @@ fn offsets_each_connections_timestamps_by_a_keyed_hash() {
             .wrapping_sub(ticks + 2),
         stamp.wrapping_sub(ticks)
     );
+}
+
+#[test]
+fn probes_an_idle_connection_when_keepalive_comes_due() {
+    use crate::tcp::connection::KEEPALIVE_TIME;
+    let mut stack = neighborly_stack();
+    let mut frames = Frames::default();
+    let client = stack.tcp_open();
+    stack
+        .tcp_connect(client, socket_address(PEER_ADDRESS, 80), 0, &mut frames)
+        .unwrap();
+    let (syn, _) = sent_tcp(frames.sent.last().unwrap());
+    let reply = Header {
+        source_port: 80,
+        destination_port: syn.source_port,
+        sequence: Sequence(5_000),
+        acknowledgment: syn.sequence + 1,
+        flags: Flags::SYN | Flags::ACK,
+        window: 65_535,
+        ..Header::default()
+    };
+    stack.receive(&tcp_frame(&reply, &[]), 1_000, &mut frames, &mut Vec::new());
+    assert_eq!(stack.tcp_connected(client), Ok(true));
+    stack
+        .tcp_set_settings(
+            client,
+            crate::tcp::Settings {
+                keepalive: true,
+                ..Default::default()
+            },
+            2_000,
+            &mut frames,
+        )
+        .unwrap();
+    // The SYN's retransmission timer, which the sockets' earliest deadline may still report, finds nothing due; then, idle from when it was turned on, the deadline is the probe's.
+    stack.poll(1_000_000_000, &mut frames);
+    // Idle from when it was turned on: the sockets' deadline is the probe's.
+    assert_eq!(stack.tcp.next_deadline(), Some(2_000 + KEEPALIVE_TIME));
+    let before = frames.sent.len();
+    stack.poll(2_000 + KEEPALIVE_TIME, &mut frames);
+    let (probe, payload) = sent_tcp(&frames.sent[before]);
+    assert_eq!(probe.sequence, syn.sequence, "one before the next to send");
+    assert_eq!(probe.flags, Flags::ACK);
+    assert!(payload.is_empty());
 }

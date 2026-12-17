@@ -589,4 +589,117 @@ mod selector {
             scheduler.shutdown().await;
         });
     }
+
+    /// TCP options read back as set; move with a socket that binding sends to another shard; reach a listener's copies in every shard, whether set before `listen` or after; and are taken by the connections they accept.
+    #[test]
+    fn options_follow_sockets_to_their_shards_and_connections() {
+        use base_scheduler::{
+            OperationError, SocketAccept, SocketConnect, SocketGetOption, SocketKeepalive,
+            SocketListen, SocketLocalAddress, SocketSetOption, TcpNoDelay,
+        };
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        let scheduler = scheduler();
+        let never = Cancellation::never();
+        let cancelled = Cancellation::new();
+        cancelled.cancel();
+        let shards = base_kernel_system::network::count();
+        let port = |start: u16, shard: usize| {
+            let port = (start..)
+                .find(|port| usize::from(*port) % shards == shard)
+                .unwrap();
+            SocketAddress::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        };
+        scheduler.block_on(async {
+            let open =
+                || scheduler.socket_open(SocketDomain::Ipv4, SocketType::Stream, None, &never);
+            let get = async |socket: &KernelSocket| {
+                (
+                    scheduler
+                        .socket_get_option(socket, SocketKeepalive, &never)
+                        .await
+                        .unwrap(),
+                    scheduler
+                        .socket_get_option(socket, TcpNoDelay, &never)
+                        .await
+                        .unwrap(),
+                )
+            };
+            let listener = open().await.unwrap();
+            assert_eq!(get(&listener).await, (false, false));
+            scheduler
+                .socket_set_option(&listener, SocketKeepalive, true, &never)
+                .await
+                .unwrap();
+            assert_eq!(get(&listener).await, (true, false));
+            scheduler
+                .socket_bind(&listener, "127.0.0.1:0".parse().unwrap(), &never)
+                .await
+                .unwrap();
+            scheduler
+                .socket_listen(&listener, 16, &never)
+                .await
+                .unwrap();
+            scheduler
+                .socket_set_option(&listener, TcpNoDelay, true, &never)
+                .await
+                .unwrap();
+            let address = scheduler.socket_local_address(&listener).unwrap();
+            for shard in 0..shards {
+                // Set before binding, in whichever shard the socket opened in, then bound in `shard`'s.
+                let client = open().await.unwrap();
+                scheduler
+                    .socket_set_option(&client, SocketKeepalive, true, &never)
+                    .await
+                    .unwrap();
+                scheduler
+                    .socket_bind(&client, port(42_000, shard), &never)
+                    .await
+                    .unwrap();
+                assert_eq!(client.tcp().unwrap().0, shard);
+                assert_eq!(get(&client).await, (true, false));
+                scheduler
+                    .socket_connect(&client, address, &never)
+                    .await
+                    .unwrap();
+                let (server, _) = scheduler.socket_accept(&listener, &never).await.unwrap();
+                assert_eq!(
+                    server.tcp().unwrap().0,
+                    shard,
+                    "accepted in the client's shard"
+                );
+                assert_eq!(get(&server).await, (true, true), "taken from the listener");
+                scheduler
+                    .socket_set_option(&server, SocketKeepalive, false, &never)
+                    .await
+                    .unwrap();
+                assert_eq!(get(&server).await, (false, true));
+                scheduler.socket_close(server).await.unwrap();
+                scheduler.socket_close(client).await.unwrap();
+            }
+            // Cancelled before they start, they do nothing; and a datagram socket has no TCP options.
+            assert!(matches!(
+                scheduler
+                    .socket_set_option(&listener, SocketKeepalive, false, &cancelled)
+                    .await,
+                Err(OperationError::Cancelled(_))
+            ));
+            assert!(matches!(
+                scheduler
+                    .socket_get_option(&listener, SocketKeepalive, &cancelled)
+                    .await,
+                Err(OperationError::Cancelled(_))
+            ));
+            assert_eq!(get(&listener).await, (true, true));
+            let datagram = bound_socket(&scheduler).await;
+            assert!(
+                scheduler
+                    .socket_get_option(&datagram, SocketKeepalive, &never)
+                    .await
+                    .is_err()
+            );
+            scheduler.socket_close(datagram).await.unwrap();
+            scheduler.socket_close(listener).await.unwrap();
+            scheduler.shutdown().await;
+        });
+    }
 }
