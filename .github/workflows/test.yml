@@ -53,10 +53,10 @@ jobs:
             "https://github.com/hermit-os/rust-std-hermit/releases/download/$version/rust-std-$version-x86_64-unknown-hermit.tar.gz" | tar -xz -C "$RUNNER_TEMP"
           # The script takes no arguments: it installs the toolchain with rustup and the library into its sysroot.
           "$RUNNER_TEMP/rust-std-$version-x86_64-unknown-hermit/install.sh"
-      - name: Install QEMU and give the runner KVM, vhost-net and a tap device
+      - name: Install QEMU and OVMF, and give the runner KVM, vhost-net and a tap device
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends qemu-system-x86
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
@@ -69,6 +69,7 @@ jobs:
           sudo sysctl -w net.core.rmem_max=4194304
       - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked -- -D warnings
       - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features -- -D warnings
+      - run: cargo clippy --target x86_64-unknown-uefi --package base-kernel-boot --locked -- -D warnings
       - name: Boot the examples and check their results
         run: ./test.sh --release
 
