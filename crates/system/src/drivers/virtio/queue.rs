@@ -114,7 +114,7 @@ impl Queue {
             for &(index, length) in readable {
                 let descriptor = self.descriptors.add(usize::from(index));
                 (*descriptor).flags = DESCRIPTOR_NEXT;
-                (*descriptor).next = next.next().unwrap_or(written);
+                (*descriptor).next = next.next().expect("`written` follows the last");
                 write_volatile(&raw mut (*descriptor).length, length);
             }
             (*self.descriptors.add(usize::from(written))).flags = DESCRIPTOR_WRITE;

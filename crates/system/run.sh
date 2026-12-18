@@ -22,12 +22,13 @@ if [ "${BASE_KERNEL_VMM:-qemu}" = cloud-hypervisor ]; then
 		--cpus "boot=$cpus" --memory "size=${BASE_KERNEL_MEMORY:-512M}" \
 		--serial tty --console off \
 		"${network[@]}" | tee "$output"
-	status=$(sed -n 's/^base-kernel: exit status \([0-9]*\).*/\1/p' "$output" | tail -1)
+	status=$(tr -d '\r' <"$output" | sed -n 's/^base-kernel: exit status \(-\{0,1\}[0-9][0-9]*\)$/\1/p' | tail -1)
 	if [ -z "$status" ]; then
 		echo "base-kernel: Cloud Hypervisor exited without the program exiting" >&2
 		exit 125
 	fi
-	exit "$status"
+	# Of eight bits, as a process's status on Linux: -1 is 255.
+	exit $((status & 255))
 fi
 network=()
 if [ -n "${BASE_KERNEL_TAP:-}" ]; then
