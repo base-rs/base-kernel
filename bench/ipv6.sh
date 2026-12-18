@@ -17,7 +17,10 @@ for argument in "$@"; do
 done
 tap=bkipv6
 ip link set lo up
-ip tuntap add dev "$tap" mode tap multi_queue
+# Firecracker's device has one queue pair, and opens a tap device of one queue.
+queues=multi_queue
+[ "${BASE_KERNEL_VMM:-}" != firecracker ] || queues=""
+ip tuntap add dev "$tap" mode tap $queues
 # This end's link-local address is usable at once, so that the advertisement can go as soon as the guest is up.
 sysctl -qw "net.ipv6.conf.$tap.accept_dad=0"
 ip addr add 10.80.0.1/24 dev "$tap"

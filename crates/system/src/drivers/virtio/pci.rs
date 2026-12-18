@@ -65,6 +65,18 @@ unsafe fn write<T>(address: u64, value: T) {
     unsafe { write_volatile(address as *mut T, value) }
 }
 
+/// Write a 64-bit field as two 32-bit halves, low then high, as virtio 1.x has drivers do (section 4.1.3.1): Firecracker refuses 8-byte accesses.
+///
+/// # Safety
+/// As for `write`.
+unsafe fn write64(address: u64, value: u64) {
+    // SAFETY: Upheld by the caller.
+    unsafe {
+        write(address, value as u32);
+        write(address + 4, (value >> 32) as u32);
+    }
+}
+
 impl Transport {
     /// Locate a modern virtio device's registers and map them. Returns `None` if a required capability is missing.
     pub fn new(function: Function) -> Option<Self> {
@@ -157,6 +169,8 @@ impl Transport {
     /// Negotiate `wanted` features: returns those the device also offers, without any feature in `dependencies` whose required features it does not offer all of (checked against those offered, so not through chains of dependencies), or `None` if the device rejects them.
     pub fn negotiate(&self, wanted: u64, dependencies: &[(u64, u64)]) -> Option<u64> {
         self.reset();
+        // A bit at a time, in the specification's order (virtio 1.0, section 3.1.1), as Firecracker insists.
+        self.set_status(STATUS_ACKNOWLEDGE);
         self.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
         let offered = self.device_features() & wanted;
         let features = dependencies
@@ -201,9 +215,9 @@ impl Transport {
         unsafe {
             write(self.common + QUEUE_SELECT, index);
             write(self.common + QUEUE_SIZE, size);
-            write(self.common + QUEUE_DESC, descriptors);
-            write(self.common + QUEUE_DRIVER, driver);
-            write(self.common + QUEUE_DEVICE, device);
+            write64(self.common + QUEUE_DESC, descriptors);
+            write64(self.common + QUEUE_DRIVER, driver);
+            write64(self.common + QUEUE_DEVICE, device);
             write(self.common + QUEUE_MSIX_VECTOR, vector);
             // The device reads back `NO_VECTOR` for a vector it could not assign (virtio 1.x, section 4.1.4.3).
             let assigned: u16 = read(self.common + QUEUE_MSIX_VECTOR);

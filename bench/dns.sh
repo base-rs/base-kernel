@@ -17,7 +17,10 @@ for argument in "$@"; do
 done
 tap=bkdns
 ip link set lo up
-ip tuntap add dev "$tap" mode tap multi_queue
+# Firecracker's device has one queue pair, and opens a tap device of one queue.
+queues=multi_queue
+[ "${BASE_KERNEL_VMM:-}" != firecracker ] || queues=""
+ip tuntap add dev "$tap" mode tap $queues
 # This end's addresses are usable at once, so that the server answers as soon as the guest asks.
 sysctl -qw "net.ipv6.conf.$tap.accept_dad=0"
 ip addr add 10.81.0.1/24 dev "$tap"
