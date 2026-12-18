@@ -55,7 +55,7 @@ grep -q "answering" "$log" || { cat "$log" "$dhcp"; exit 1; }
 expected="network $guest/32 via $router, DNS 169.254.169.254, MTU 1460, leased from 169.254.169.254"
 grep -q "$expected" "$log" || { echo "not leased as expected: $expected"; cat "$log" "$dhcp"; exit 1; }
 ping -c 3 -i 0.2 -W 2 "$guest"
-# Packets of the full MTU, 1460 bytes, which may not be fragmented: answered only by a stack that sends no more.
+# Packets of the full MTU, 1460 bytes, which may not be fragmented. A reply is as large as its request, so this shows that the network carries the MTU, not that the guest keeps to it: TCP's echo below, whose segments the guest sizes itself, shows that.
 ping -c 3 -i 0.2 -W 2 -M do -s 1432 "$guest"
 # Datagrams up to the MTU too, which Linux would otherwise fragment, as the kernel does not reassemble.
 python3 -I bench/udp_echo.py "$guest" 200 7 1460

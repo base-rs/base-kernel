@@ -69,7 +69,7 @@ pub struct Lease {
     pub address: Cidr,
     pub router: Option<Address>,
     pub dns: Vec<Address>,
-    /// The interface's MTU (option 26), as clouds give theirs, such as GCP's 1460: between IPv4's least, 68, and the stack's, 1500, which a larger one is held to.
+    /// The interface's MTU (option 26), as clouds give theirs, such as GCP's 1460: from 576 (`MINIMUM_MTU`) to the stack's, 1500, which a larger one is held to.
     pub mtu: Option<u16>,
     /// The server that granted it, and for how long, in seconds (`u32::MAX` for ever).
     pub server: Address,
@@ -205,8 +205,8 @@ impl Reply {
     }
 }
 
-/// IPv4's least MTU (RFC 791), below which an option is not to be believed.
-const MINIMUM_MTU: u16 = 68;
+/// The least MTU an option may set: IPv4's least datagram every host takes (RFC 791), as dhcpcd holds it; IPv4's least MTU, 68, would leave TCP's acknowledgments with options no room.
+const MINIMUM_MTU: u16 = 576;
 
 /// A subnet mask's prefix length, if its ones are contiguous.
 fn prefix(mask: Address) -> Option<u8> {

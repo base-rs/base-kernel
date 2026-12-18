@@ -36,7 +36,8 @@ def reply(request, kind, address, router):
     message[4:8] = request[4:8]
     # Broadcast, as asked, and the client's hardware address.
     message[10:12] = request[10:12]
-    message[16:20] = address.packed
+    # A refusal grants no address (RFC 2131, section 4.3.2).
+    message[16:20] = address.packed if kind != NAK else bytes(4)
     message[28:44] = request[28:44]
     message[236:240] = b"\x63\x82\x53\x63"
     def option(code, value):

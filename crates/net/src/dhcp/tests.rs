@@ -501,11 +501,12 @@ fn asks_for_and_takes_the_mtu() {
     let discover = client.transmission(0).unwrap();
     let parameters = option(&discover.payload, OPTION_PARAMETERS).unwrap();
     assert!(parameters.contains(&OPTION_MTU));
-    // As GCP gives it; more than the stack's, held to it; less than IPv4's least, or malformed, not believed.
+    // As GCP gives it; more than the stack's, held to it; less than 576, or malformed, not believed.
     for (value, mtu) in [
         (&1460u16.to_be_bytes()[..], Some(1460)),
         (&9000u16.to_be_bytes(), Some(1500)),
-        (&67u16.to_be_bytes(), None),
+        (&575u16.to_be_bytes(), None),
+        (&576u16.to_be_bytes(), Some(576)),
         (&[5], None),
     ] {
         let message = reply(&client, ACK, &[(OPTION_MTU, value)]);

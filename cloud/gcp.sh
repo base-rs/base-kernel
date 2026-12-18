@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run]
 #
-# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-base-kernel`, made if missing), make an image of it for UEFI, and boot an instance of it, e2-small by default, with virtio-net, its serial port's output kept, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`. With `--dry-run`, print the `gcloud` commands, making nothing.
+# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-base-kernel`, made if missing), make an image of it for UEFI, and boot an instance of it, e2-small by default, with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`. With `--dry-run`, print the `gcloud` commands, making nothing.
 #
 # So that nothing runs up a bill: the instance deletes itself after 30 minutes, whatever becomes of this script (`--max-run-duration`); everything made is named `base-kernel-test-…`, and the images and instances labelled `base-kernel-test=true`, so that `--sweep` finds and deletes what a failed run left; and machine types other than e2's small ones need `--any-machine`.
 set -euo pipefail
@@ -51,14 +51,15 @@ label=base-kernel-test=true
 
 # What a run left behind: instances and images by their label, firewall rules, which have none, and objects by their names.
 if [ -n "$sweep" ]; then
-	gcloud compute instances list --filter="labels.base-kernel-test=true" --format="value(name,zone.basename())" |
+	# Each kind in turn, though listing another fails.
+	{ gcloud compute instances list --filter="labels.base-kernel-test=true" --format="value(name,zone.basename())" || true; } |
 		while read -r instance where; do
 			cloud gcloud compute instances delete "$instance" --zone="$where" --quiet
 		done
-	for image in $(gcloud compute images list --no-standard-images --filter="labels.base-kernel-test=true" --format="value(name)"); do
+	for image in $(gcloud compute images list --no-standard-images --filter="labels.base-kernel-test=true" --format="value(name)" || true); do
 		cloud gcloud compute images delete "$image" --quiet
 	done
-	for rule in $(gcloud compute firewall-rules list --filter="name~^base-kernel-test-" --format="value(name)"); do
+	for rule in $(gcloud compute firewall-rules list --filter="name~^base-kernel-test-" --format="value(name)" || true); do
 		cloud gcloud compute firewall-rules delete "$rule" --quiet
 	done
 	for object in $(gcloud storage ls "$bucket/base-kernel-test-*" 2>/dev/null); do
@@ -104,7 +105,7 @@ cloud gcloud compute images create "$name" --source-uri="$bucket/$name.tar.gz" -
 cloud gcloud compute firewall-rules create "$name" --network=default --direction=INGRESS \
 	--allow=icmp,tcp:7,udp:7 --source-ranges="$here/32" --target-tags="$name"
 cloud gcloud compute instances create "$name" --zone="$zone" --machine-type="$machine" --image="$name" \
-	--network-interface=nic-type=VIRTIO_NET --tags="$name" --metadata=serial-port-enable=TRUE \
+	--network-interface=nic-type=VIRTIO_NET --tags="$name" \
 	--no-shielded-secure-boot --labels="$label" \
 	--max-run-duration=30m --instance-termination-action=DELETE
 [ -z "$dry" ] || exit 0
