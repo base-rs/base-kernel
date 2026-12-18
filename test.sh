@@ -149,7 +149,9 @@ stop_check() {
 		problems+=("an unhandled power button: status $status, expected 0")
 	BASE_KERNEL_DEBUG_EXIT=0 timeout 60 cargo boot -q ${PROFILE:-} -p base-kernel-system --example hello >"$log" 2>&1 </dev/null
 	status=$?
-	[ "$status" -eq 0 ] || problems+=("powering off at exit: QEMU's status $status, expected 0")
+	# By soft-off, not the reset that follows it if soft-off fails, after which QEMU, with `-no-reboot`, exits 0 too.
+	{ [ "$status" -eq 0 ] && ! grep -q "soft-off did not stop the machine" "$log"; } ||
+		problems+=("powering off at exit: QEMU's status $status, expected 0, by soft-off")
 	exec 3>&-
 	if [ ${#problems[@]} -eq 0 ]; then
 		echo "ok   stopping: the power button and Ctrl-C, handled and not, and powering off at exit"
@@ -266,7 +268,10 @@ monitor_check() {
 			failures=$((failures + 1))
 		fi
 	done
-	local probe='ip tuntap add dev probe mode tap && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ]'
+	# The tap devices the harnesses make: of one queue for Firecracker, multiqueue otherwise.
+	local queues=multi_queue
+	[ "$vmm" != firecracker ] || queues=""
+	local probe="ip tuntap add dev probe mode tap $queues && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ]"
 	if ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
 		echo "skip $name's network: no user namespaces, tap devices, IPv6 or KVM"
 	else
@@ -274,7 +279,7 @@ monitor_check() {
 			if output=$(timeout 300 unshare -rn ./bench/$check ${PROFILE:-} 2>&1); then
 				echo "ok   $name: $check: $(tail -1 <<<"$output" | cut -c1-80)"
 			else
-				echo "FAIL $name: $check (BASE_KERNEL_VMM=$vmm unshare -rn bench/$check ${PROFILE:-})"
+				echo "FAIL $name: $check (BASE_KERNEL_VMM=$vmm $variable=$binary unshare -rn bench/$check ${PROFILE:-})"
 				tail -20 <<<"$output" | sed 's/^/     /'
 				failures=$((failures + 1))
 			fi

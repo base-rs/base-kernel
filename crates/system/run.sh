@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot a base-kernel image in QEMU, Cloud Hypervisor or Firecracker: run.sh IMAGE [ARGUMENTS...]
-# Kernel parameters go in BASE_KERNEL_PARAMETERS (for example `env=GREETING=hello ip=10.77.0.2/24`). BASE_KERNEL_TAP names a multiqueue tap device to attach as a virtio-net device, with vhost-net and BASE_KERNEL_QUEUES queue pairs (by default one per CPU, and at least two, which a multiqueue tap device requires). Without it, BASE_KERNEL_USER_NETWORK, if set, attaches a virtio-net device to QEMU's user-mode network, which needs no privileges and assigns addresses by DHCP, with its value's options (such as `hostfwd=tcp:127.0.0.1:17007-:7`). BASE_KERNEL_MONITOR names a Unix socket for QEMU's monitor, through which `system_powerdown` presses the power button. Exits with the program's status, which QEMU's debug exit device reports; with BASE_KERNEL_DEBUG_EXIT=0, without the device, the program's exit powers the machine off through ACPI, and the script exits with QEMU's status, 0 for a clean power-off.
+# Kernel parameters go in BASE_KERNEL_PARAMETERS (for example `env=GREETING=hello ip=10.77.0.2/24`). BASE_KERNEL_TAP names a multiqueue tap device to attach as a virtio-net device, with vhost-net under QEMU, and BASE_KERNEL_QUEUES queue pairs (by default one per CPU, and at least two, which a multiqueue tap device requires); under Firecracker, a tap device of one queue, for its device's one queue pair. Without it, BASE_KERNEL_USER_NETWORK, if set, attaches a virtio-net device to QEMU's user-mode network, which needs no privileges and assigns addresses by DHCP, with its value's options (such as `hostfwd=tcp:127.0.0.1:17007-:7`). BASE_KERNEL_MONITOR names a Unix socket for QEMU's monitor, through which `system_powerdown` presses the power button. Exits with the program's status, which QEMU's debug exit device reports; with BASE_KERNEL_DEBUG_EXIT=0, without the device, the program's exit powers the machine off through ACPI, and the script exits with QEMU's status, 0 for a clean power-off.
 set -uo pipefail
 image="$1"
 shift
@@ -42,28 +42,38 @@ if [ "$vmm" = firecracker ]; then
 	output=$(mktemp)
 	config=$(mktemp)
 	trap 'rm -f "$output" "$config"' EXIT
+	# Whole megabytes or gigabytes, as QEMU's `-m` takes them, checked before any arithmetic, so that a bad value fails here rather than falling through to QEMU.
 	memory="${BASE_KERNEL_MEMORY:-512M}"
 	case "$memory" in
+	*[!0-9MG]* | [MG]* | *[MG]?* | "") memory=bad ;;
 	*G) memory=$((${memory%G} * 1024)) ;;
 	*M) memory=${memory%M} ;;
 	esac
-	# Firecracker panics on a command line that begins with a space; and the line goes in JSON.
-	cmdline="${BASE_KERNEL_PARAMETERS:-} -- $*"
+	if [ "$memory" = bad ]; then
+		echo "base-kernel: BASE_KERNEL_MEMORY=${BASE_KERNEL_MEMORY:-} is not whole megabytes or gigabytes (512M, 2G) for Firecracker" >&2
+		exit 125
+	fi
+	# A JSON string's contents: control characters, such as tabs, as spaces, at which the kernel splits words anyway, and quotes and backslashes escaped.
+	json() {
+		printf '%s' "$1" | tr '\000-\037' ' ' | sed 's/[\\"]/\\&/g'
+	}
+	# Firecracker panics on a command line that begins with a space.
+	cmdline=$(json "${BASE_KERNEL_PARAMETERS:-} -- $*")
 	cmdline="${cmdline#"${cmdline%%[! ]*}"}"
-	cmdline=$(sed 's/[\\"]/\\&/g' <<<"$cmdline")
 	interfaces="[]"
 	if [ -n "${BASE_KERNEL_TAP:-}" ]; then
-		interfaces='[{"iface_id": "eth0", "host_dev_name": "'"$BASE_KERNEL_TAP"'", "guest_mac": "52:54:00:12:34:56"}]'
+		interfaces='[{"iface_id": "eth0", "host_dev_name": "'"$(json "$BASE_KERNEL_TAP")"'", "guest_mac": "52:54:00:12:34:56"}]'
 	fi
 	cat >"$config" <<-EOF
 		{
-		  "boot-source": {"kernel_image_path": "$(realpath "$image")", "boot_args": "$cmdline"},
+		  "boot-source": {"kernel_image_path": "$(json "$(realpath "$image")")", "boot_args": "$cmdline"},
 		  "machine-config": {"vcpu_count": $cpus, "mem_size_mib": $memory},
 		  "drives": [],
 		  "network-interfaces": $interfaces
 		}
 	EOF
-	"${BASE_KERNEL_FIRECRACKER:-firecracker}" --no-api --enable-pci --config-file "$config" --level Warn | tee "$output"
+	# Errors alone: its warnings include one for every exit, at the debug exit device's port, which it does not have.
+	"${BASE_KERNEL_FIRECRACKER:-firecracker}" --no-api --enable-pci --config-file "$config" --level Error | tee "$output"
 	report_status "$output" Firecracker
 fi
 network=()
