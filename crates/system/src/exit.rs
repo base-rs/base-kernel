@@ -16,8 +16,20 @@ const I8042_RESET: u8 = 0xFE;
 const SOFT_OFF_WAIT: u64 = 100_000_000;
 const SOFT_OFF_SPINS: u32 = 100_000_000;
 
-/// Whether a thread has begun to exit, and its status been reported.
+/// Whether a thread has begun to exit; and whether its status has been reported.
 static EXITING: AtomicBool = AtomicBool::new(false);
+static REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Wait until `done`, or `SOFT_OFF_WAIT` has passed, bounded in spins too, since an exit before the clock is calibrated finds no time passing, and then waits the spins out, a few seconds.
+fn wait_until(done: impl Fn() -> bool) {
+    let deadline = time::monotonic_nanoseconds().saturating_add(SOFT_OFF_WAIT);
+    for _ in 0..SOFT_OFF_SPINS {
+        if done() || time::monotonic_nanoseconds() >= deadline {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
 
 /// The status reported for a CPU exception.
 pub const FAULT_STATUS: i32 = 70;
@@ -26,20 +38,17 @@ pub const FAULT_STATUS: i32 = 70;
 pub const ABORT_STATUS: i32 = 71;
 
 pub fn exit(status: i32) -> ! {
-    // The first exit's status stands: another thread may exit, panic or fault while this one waits for soft-off. Later ones only stop the machine, so that a fault within this exit still does.
-    if !EXITING.swap(true, Ordering::AcqRel) {
+    // The first exit's status stands: another thread may exit, panic or fault while this one reports, or waits for soft-off. Later ones wait for the report, so as not to stop the machine before it, and then stop the machine, a while later at most, so that a fault within the first exit still does.
+    if EXITING.swap(true, Ordering::AcqRel) {
+        wait_until(|| REPORTED.load(Ordering::Acquire));
+    } else {
         console::print_regardless(format_args!("base-kernel: exit status {status}\n"));
         outl(DEBUG_EXIT_PORT, (status as u32).wrapping_add(1));
+        REPORTED.store(true, Ordering::Release);
     }
     power::off();
-    // Entering soft-off need not take effect at once: give it a while, bounded in spins too, since an exit before the clock is calibrated finds no time passing, and then waits the spins out, a few seconds.
-    let deadline = time::monotonic_nanoseconds().saturating_add(SOFT_OFF_WAIT);
-    for _ in 0..SOFT_OFF_SPINS {
-        if time::monotonic_nanoseconds() >= deadline {
-            break;
-        }
-        core::hint::spin_loop();
-    }
+    // Entering soft-off need not take effect at once: give it a while.
+    wait_until(|| false);
     // Said, so that a restart in a serial log is explained, and so that `test.sh` can tell soft-off from the reset that follows it.
     console::print_regardless(format_args!(
         "base-kernel: soft-off did not stop the machine; resetting it\n"
