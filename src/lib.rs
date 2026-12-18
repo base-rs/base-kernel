@@ -6,7 +6,7 @@
 //! [`Scheduler`] composes Native's work-stealing executor and timers with [`KernelSelector`], one driver per worker, on our own kernel (`crates/system`), which linking this crate links. Images build for `x86_64-unknown-hermit`, whose standard library calls the kernel's `sys_*` functions.
 
 pub use base_scheduler_native::NativeExecutorOptions;
-pub use resolver::{Literals, NameResolver, ResolverContext};
+pub use resolver::{Dns, Exchange, Literals, NameResolver, ResolverContext, ResolverNetwork};
 
 mod resolver;
 

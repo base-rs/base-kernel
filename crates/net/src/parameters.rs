@@ -6,6 +6,8 @@
 //! - `ip=dhcp` (the default), `ip=off`, or `ip=ADDRESS/LENGTH`, such as `ip=10.77.0.2/24`, with `gateway=ADDRESS` naming a router for a static address. Without the `ipv4` feature, IPv4 is off, and any other `ip=` draws a warning.
 //! - `ipv6=slaac` (the default), `ipv6=off`, or `ipv6=ADDRESS/LENGTH`, such as `ipv6=2001:db8::5/64`, with `gateway6=ADDRESS` naming a router for a static address. A static address is used beside the link-local address, which neighbor discovery with routers needs, and routers' advertisements are then ignored, as configured by hand.
 //!
+//! - `dns=ADDRESS[,ADDRESS...]` names the DNS servers to ask, of either family, before any that DHCP or routers name: for an interface configured by hand, which learns of none.
+//!
 //! So one image serves every setup: a cloud that leases IPv4 addresses, a virtual machine monitor that assigns them, or a network of one family alone. Where a parameter is given more than once, the last is used, as Linux uses it, so that a later one overrides. A value that cannot be parsed is a mistake to be fixed, not guessed at: the interface is then left unconfigured. A router that cannot be parsed is left out, with a warning; one beyond the address's network, or, for IPv6, neither link-local nor in the address's prefix, is used, reached on the link, with a warning, since it is often a typing mistake.
 
 use crate::ipv4::{Address, Cidr};
@@ -13,7 +15,7 @@ use crate::ipv6::Prefix;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::net::Ipv6Addr;
+use core::net::{IpAddr, Ipv6Addr};
 
 /// How the interface takes its IPv4 address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,10 +41,12 @@ pub enum Ipv6 {
 }
 
 /// The interface's configuration for both families.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parameters {
     pub ipv4: Ipv4,
     pub ipv6: Ipv6,
+    /// DNS servers given by hand.
+    pub dns: Vec<IpAddr>,
 }
 
 /// IPv4's configuration unless the parameters say otherwise: by DHCP, or off without IPv4 built in.
@@ -57,6 +61,7 @@ impl Default for Parameters {
         Self {
             ipv4: DEFAULT_IPV4,
             ipv6: Ipv6::Slaac,
+            dns: Vec::new(),
         }
     }
 }
@@ -150,7 +155,19 @@ impl Parameters {
                 }
             }
         };
-        Ok((Self { ipv4, ipv6 }, warnings))
+        let mut dns = Vec::new();
+        // Empty entries, as of `dns=`, name none.
+        for text in value("dns")
+            .into_iter()
+            .flat_map(|text| text.split(','))
+            .filter(|text| !text.is_empty())
+        {
+            match text.parse() {
+                Ok(server) => dns.push(server),
+                Err(_) => warnings.push(format!("cannot parse DNS server {text}; leaving it out")),
+            }
+        }
+        Ok((Self { ipv4, ipv6, dns }, warnings))
     }
 }
 
@@ -177,6 +194,7 @@ mod tests {
                 prefix: Prefix::new(address, length),
                 gateway: None,
             },
+            dns: Vec::new(),
         }
     }
 
@@ -271,13 +289,35 @@ mod tests {
     }
 
     #[test]
+    fn takes_dns_servers() {
+        let (parameters, warnings) =
+            parse(&["dns=192.0.2.53,2001:db8::53", "dns=2001:db8::54,nonsense"]).unwrap();
+        assert_eq!(
+            parameters.dns,
+            vec!["2001:db8::54".parse::<IpAddr>().unwrap(),],
+            "the last, as for every parameter"
+        );
+        assert_eq!(
+            warnings,
+            vec![String::from(
+                "cannot parse DNS server nonsense; leaving it out"
+            )]
+        );
+        let (parameters, _) = parse(&["dns=192.0.2.53,2001:db8::53"]).unwrap();
+        assert_eq!(parameters.dns.len(), 2);
+        // Empty: none, without a warning.
+        assert_eq!(parse(&["dns=192.0.2.53", "dns="]), parse(&[]));
+    }
+
+    #[test]
     fn turns_families_off() {
         let (parameters, _) = parse(&["ip=off", "ipv6=off"]).unwrap();
         assert_eq!(
             parameters,
             Parameters {
                 ipv4: Ipv4::Off,
-                ipv6: Ipv6::Off
+                ipv6: Ipv6::Off,
+                dns: Vec::new(),
             }
         );
     }
@@ -346,7 +386,8 @@ mod tests {
             Ok((
                 Parameters {
                     ipv4: Ipv4::Off,
-                    ipv6: Ipv6::Slaac
+                    ipv6: Ipv6::Slaac,
+                    dns: Vec::new(),
                 },
                 vec![]
             ))

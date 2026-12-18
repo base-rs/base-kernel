@@ -28,9 +28,10 @@ ipv4 = ["base-kernel-net/ipv4", "base-kernel-system/ipv4"]
 # The portable-native branch of base-scheduler, until the selector split, which builds Native without its readiness selector, is released.
 base-scheduler = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
 base-scheduler-native = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native", default-features = false }
+# Also on the host, where the resolver's tests read and write DNS messages with it.
+base-kernel-net = { path = "crates/net", version = "0.1.0", default-features = false }
 
 [target.'cfg(target_os = "hermit")'.dependencies]
-base-kernel-net = { path = "crates/net", version = "0.1.0", default-features = false }
 base-kernel-system = { path = "crates/system", version = "0.1.0", default-features = false }
 
 # The Linux guest of the benchmark comparison (`examples/bench.rs`, `bench/`).
