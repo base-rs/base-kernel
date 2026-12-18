@@ -8,5 +8,6 @@ repository = "https://github.com/base-rs/base-kernel"
 description = "Build a disk image that boots a base-kernel image through UEFI: a GPT disk whose EFI system partition holds base-kernel's loader, the kernel and its command line."
 publish = false
 
-[dependencies]
+# The volumes written are read back with fatfs in the tests.
+[dev-dependencies]
 fatfs = "0.3.6"

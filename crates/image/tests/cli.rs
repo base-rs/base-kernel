@@ -27,8 +27,9 @@ fn builds_an_image() {
     std::fs::write(path("kernel"), b"kernel").unwrap();
     let (loader, kernel, disk) = (path("loader"), path("kernel"), path("disk.raw"));
     let arguments = ["--loader", &loader, "--kernel", &kernel, "--output", &disk];
+    // As small as holds them, by default.
     assert_eq!(run(&arguments), (true, String::new()));
-    assert_eq!(std::fs::metadata(&disk).unwrap().len(), 64 << 20);
+    assert_eq!(std::fs::metadata(&disk).unwrap().len() % (1 << 20), 0);
     let more = [&arguments[..], &["--command-line", "-- 1", "--size", "48"]].concat();
     assert_eq!(run(&more), (true, String::new()));
     assert_eq!(std::fs::metadata(&disk).unwrap().len(), 48 << 20);

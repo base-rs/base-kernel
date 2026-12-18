@@ -71,4 +71,22 @@ fn keeps_the_lowest_when_full() {
         ]
     );
     assert_eq!(convert([(0, 1, 7)].into_iter(), &mut []), 0);
+    // What merges takes no room: the reserved region stays, though a third entry came.
+    let entries = [(0x5000, 1, 5), (0, 1, 7), (0x1000, 1, 7)];
+    let count = convert(entries.into_iter(), &mut regions);
+    assert_eq!(
+        &regions[..count],
+        &[region(0, 0x2000, RAM), region(0x5000, 0x1000, RESERVED)]
+    );
+    // Merged into a region after it, too, and through a third once sorted.
+    let mut regions = [Region::default(); 4];
+    let entries = [
+        (0x2000, 1, 7),
+        (0x1000, 1, 7),
+        (0, 1, 7),
+        (0x4000, 1, 7),
+        (0x3000, 1, 7),
+    ];
+    let count = convert(entries.into_iter(), &mut regions);
+    assert_eq!(&regions[..count], &[region(0, 0x5000, RAM)]);
 }

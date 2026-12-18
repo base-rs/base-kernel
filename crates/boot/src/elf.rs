@@ -116,5 +116,29 @@ pub fn parse(bytes: &[u8]) -> Result<Image, &'static str> {
     Ok(Image { segments, entry })
 }
 
+impl Image {
+    /// The pages the segments take, in order and merged where they touch or share a page, as page-aligned ranges of addresses: so that each page is allocated once, though two segments share it.
+    pub fn pages(&self, page: u64) -> Vec<Range<u64>> {
+        let mut ranges: Vec<Range<u64>> = self
+            .segments
+            .iter()
+            .filter(|segment| segment.memory_size > 0)
+            .map(|segment| {
+                let start = segment.address / page * page;
+                start..(segment.address + segment.memory_size).next_multiple_of(page)
+            })
+            .collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut merged: Vec<Range<u64>> = Vec::new();
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        merged
+    }
+}
+
 #[cfg(test)]
 mod tests;

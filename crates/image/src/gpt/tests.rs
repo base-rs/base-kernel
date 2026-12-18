@@ -46,12 +46,20 @@ fn needs_room() {
     assert_eq!(Layout::new(0), None);
     assert_eq!(Layout::new(SIZE + 1), None, "a whole number of sectors");
     assert_eq!(
-        Layout::new(41 << 20),
+        Layout::new(2 << 20),
         None,
-        "room for the partition after the first MiB"
+        "room for a mebibyte of partition"
     );
-    assert!(Layout::new(42 << 20).is_some());
-    assert!(Layout::new(SIZE).is_some());
+    assert!(Layout::new(3 << 20).is_some());
+    // The disk for a partition: a mebibyte before, and one after.
+    assert_eq!(Layout::disk_for(1), 3 << 20);
+    assert_eq!(Layout::disk_for(40 << 20), 42 << 20);
+    assert_eq!(
+        Layout::new(Layout::disk_for(40 << 20))
+            .unwrap()
+            .partition_size(),
+        40 << 20
+    );
 }
 
 #[test]
@@ -59,7 +67,8 @@ fn writes_both_headers_and_their_entries() {
     let layout = Layout::new(SIZE).unwrap();
     let last = SIZE / SECTOR - 1;
     assert_eq!(layout.partition_offset(), 1 << 20);
-    assert_eq!(layout.partition_size(), (last - 33 + 1 - 2048) * SECTOR);
+    // To the last whole mebibyte before the backup table.
+    assert_eq!(layout.partition_size(), 62 << 20);
     let structures = layout.structures();
     let offsets: Vec<u64> = structures.iter().map(|(offset, _)| *offset).collect();
     assert_eq!(
@@ -75,7 +84,7 @@ fn writes_both_headers_and_their_entries() {
     assert_eq!(entries, &structures[3].1);
     assert_eq!(&entries[..16], &EFI_SYSTEM);
     assert_eq!(u64_at(entries, 32), 2048);
-    assert_eq!(u64_at(entries, 40), last - 33);
+    assert_eq!(u64_at(entries, 40), (63 << 20) / SECTOR - 1);
     assert_eq!(&entries[56..60], &[b'E', 0, b'F', 0]);
     assert!(entries[128..].iter().all(|&byte| byte == 0));
     for (header, at, other, table) in [

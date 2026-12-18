@@ -26,6 +26,10 @@ mod uefi_main {
     /// Room for the start information, the memory map, and the command line.
     const START_INFO_PAGES: usize = 16;
     const REGIONS: usize = 512;
+    /// CR4's five-level paging.
+    const CR4_LA57: u64 = 1 << 12;
+    /// The kernel's AP trampoline (`arch::x86_64::smp`).
+    const TRAMPOLINE: u64 = 0x8000;
     const KERNEL: &CStr16 = cstr16!("\\base-kernel\\kernel");
     const COMMAND_LINE: &CStr16 = cstr16!("\\base-kernel\\command-line");
 
@@ -63,17 +67,44 @@ mod uefi_main {
             Ok(image) => image,
             Err(message) => return fail(message),
         };
-        for segment in &image.segments {
-            let start = segment.address & !(PAGE_SIZE as u64 - 1);
-            let end = (segment.address + segment.memory_size).next_multiple_of(PAGE_SIZE as u64);
-            let pages = ((end - start) / PAGE_SIZE as u64) as usize;
-            if allocate(Some(start), pages, MemoryType::LOADER_DATA).is_none() {
+        // Paging as the kernel's entry expects it: four levels, which a CPU in long mode cannot leave for, as it cannot leave five.
+        // SAFETY: Reading CR4 has no side effects.
+        let cr4: u64 = unsafe {
+            let cr4;
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            cr4
+        };
+        if cr4 & CR4_LA57 != 0 {
+            return fail(
+                "the firmware enabled five-level paging, which the kernel does not support",
+            );
+        }
+        // The page the kernel starts the other CPUs from must be memory the firmware no longer needs once boot services exit.
+        let trampoline_free = boot::memory_map(MemoryType::LOADER_DATA).is_ok_and(|memory| {
+            memory.entries().any(|descriptor| {
+                let end = descriptor.phys_start + descriptor.page_count * PAGE_SIZE as u64;
+                (descriptor.phys_start..end).contains(&TRAMPOLINE)
+                    && memory_map::kind(descriptor.ty.0) == memory_map::RAM
+            })
+        });
+        if !trampoline_free {
+            return fail(
+                "the page at 0x8000, from which the kernel starts the other CPUs, is the firmware's",
+            );
+        }
+        // Each page once, though segments share them; as code, which firmware that keeps data from executing lets run, since the kernel's entry runs under its page tables.
+        for pages in image.pages(PAGE_SIZE as u64) {
+            let count = ((pages.end - pages.start) / PAGE_SIZE as u64) as usize;
+            if allocate(Some(pages.start), count, MemoryType::LOADER_CODE).is_none() {
                 println!(
-                    "base-kernel-boot: the memory at {start:#x}, {pages} pages, for the kernel is not free"
+                    "base-kernel-boot: the memory at {:#x}, {count} pages, for the kernel is not free",
+                    pages.start
                 );
                 return Status::LOAD_ERROR;
             }
-            // SAFETY: The pages were just allocated, at the segment's address, and the file range was checked.
+        }
+        for segment in &image.segments {
+            // SAFETY: The segment's pages were allocated above, and its file range checked.
             unsafe {
                 let destination = segment.address as *mut u8;
                 let bytes = &kernel[segment.file.clone()];

@@ -1,9 +1,12 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! A GUID partition table (UEFI 2.10, section 5) with one partition, the EFI system partition, from 1 MiB to the end of the disk's usable space: the protective MBR, the primary header and entries at the start, and their backups at the end. The GUIDs are fixed, so that an image is the same for the same contents.
+//! A GUID partition table (UEFI 2.10, section 5) with one partition, the EFI system partition, from 1 MiB to the last whole mebibyte of the disk's usable space: the protective MBR, the primary header and entries at the start, and their backups at the end. The GUIDs are fixed, so that an image is the same for the same contents.
 
-use crate::{MINIMUM_PARTITION, SECTOR};
+use crate::SECTOR;
+
+/// The first usable sector, after the protective MBR, the header and the entries.
+const FIRST_USABLE: u64 = 2 + ENTRY_SECTORS;
 
 const ENTRIES: u64 = 128;
 const ENTRY_SIZE: u64 = 128;
@@ -64,19 +67,28 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The layout of a disk of `size` bytes, a whole number of sectors with room for a partition FAT32 can format (`MINIMUM_PARTITION`); `None` otherwise.
+    /// The layout of a disk of `size` bytes, a whole number of sectors with room for a partition of a mebibyte or more; `None` otherwise.
     pub fn new(size: u64) -> Option<Self> {
         let layout = Self {
             last: (size / SECTOR).checked_sub(1)?,
         };
-        (size.is_multiple_of(SECTOR)
-            && layout.last >= FIRST + ENTRY_SECTORS + MINIMUM_PARTITION / SECTOR)
-            .then_some(layout)
+        (size.is_multiple_of(SECTOR) && layout.last >= 2 * FIRST + ENTRY_SECTORS).then_some(layout)
     }
 
-    /// The partition's last sector: the last usable, before the backup entries.
-    fn partition_last(&self) -> u64 {
+    /// The size of the smallest disk, a whole number of mebibytes, whose partition holds `partition` bytes: the first mebibyte, the partition, and one after it, for the backup table.
+    pub fn disk_for(partition: u64) -> u64 {
+        let mebibyte = FIRST * SECTOR;
+        mebibyte + partition.next_multiple_of(mebibyte) + mebibyte
+    }
+
+    /// The last usable sector, before the backup entries.
+    fn last_usable(&self) -> u64 {
         self.last - ENTRY_SECTORS - 1
+    }
+
+    /// The partition's last sector: the last before a whole mebibyte, among the usable ones.
+    fn partition_last(&self) -> u64 {
+        (self.last_usable() + 1) / FIRST * FIRST - 1
     }
 
     pub fn partition_offset(&self) -> u64 {
@@ -108,8 +120,8 @@ impl Layout {
         header[12..16].copy_from_slice(&HEADER_SIZE.to_le_bytes());
         header[24..32].copy_from_slice(&at.to_le_bytes());
         header[32..40].copy_from_slice(&other.to_le_bytes());
-        header[40..48].copy_from_slice(&(2 + ENTRY_SECTORS).to_le_bytes());
-        header[48..56].copy_from_slice(&self.partition_last().to_le_bytes());
+        header[40..48].copy_from_slice(&FIRST_USABLE.to_le_bytes());
+        header[48..56].copy_from_slice(&self.last_usable().to_le_bytes());
         header[56..72].copy_from_slice(&DISK);
         header[72..80].copy_from_slice(&entries.to_le_bytes());
         header[80..84].copy_from_slice(&(ENTRIES as u32).to_le_bytes());

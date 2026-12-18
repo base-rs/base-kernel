@@ -296,15 +296,43 @@ monitor_check() {
 # uefi_check: the platform checks booting as the clouds do, through UEFI firmware (OVMF) from a disk image with base-kernel's loader, where OVMF is found.
 uefi_check() {
 	# Where run.sh looks.
-	local code found=""
-	for code in "${BASE_KERNEL_OVMF_CODE:-}" /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE.fd; do
-		[ -n "$code" ] && [ -r "$code" ] && found=yes
+	local pair found=""
+	for pair in "${BASE_KERNEL_OVMF_CODE:-}:${BASE_KERNEL_OVMF_VARS:-}" /usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd \
+		/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd \
+		/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd; do
+		[ -r "${pair%%:*}" ] && [ -r "${pair#*:}" ] && found=yes
 	done
 	if [ -z "$found" ]; then
 		echo "skip UEFI: no OVMF firmware (BASE_KERNEL_OVMF_CODE, BASE_KERNEL_OVMF_VARS)"
 		return
 	fi
 	platform_check UEFI multi_queue BASE_KERNEL_BOOT=uefi
+}
+
+# image_check: make a disk image of `hello` (crates/image), and check its partition with `fsck.fat`, where it is found, as firmware and other tools would read it.
+image_check() {
+	if ! command -v fsck.fat >/dev/null; then
+		echo "skip disk image: no fsck.fat"
+		return
+	fi
+	local directory output target profile=debug
+	directory=$(mktemp -d)
+	[ -z "${PROFILE:-}" ] || profile=release
+	target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+	if output=$(cargo build -q ${PROFILE:-} --target x86_64-unknown-hermit -p base-kernel-system --example hello 2>&1 &&
+		cargo build -q -p base-kernel-boot --target x86_64-unknown-uefi 2>&1 &&
+		cargo run -q -p base-kernel-image -- --loader "$target/x86_64-unknown-uefi/debug/base-kernel-boot.efi" \
+			--kernel "$target/x86_64-unknown-hermit/$profile/examples/hello" \
+			--command-line "-- check" --output "$directory/disk.raw" 2>&1 &&
+		dd if="$directory/disk.raw" of="$directory/partition.raw" bs=1M skip=1 count=$(($(stat -c %s "$directory/disk.raw") / 1048576 - 2)) status=none &&
+		fsck.fat -n "$directory/partition.raw" 2>&1); then
+		echo "ok   disk image: $(tail -1 <<<"$output" | sed 's|.*partition.raw: ||')"
+	else
+		echo "FAIL disk image"
+		tail -20 <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	rm -rf "$directory"
 }
 
 PROFILE="${1:-}"
@@ -356,6 +384,7 @@ ipv6_check
 dns_check
 monitor_check "Cloud Hypervisor" cloud-hypervisor BASE_KERNEL_CLOUD_HYPERVISOR
 monitor_check Firecracker firecracker BASE_KERNEL_FIRECRACKER
+image_check
 uefi_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do

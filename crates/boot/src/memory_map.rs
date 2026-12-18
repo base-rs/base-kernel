@@ -34,7 +34,7 @@ pub fn kind(uefi: u32) -> u32 {
     }
 }
 
-/// Write UEFI's `entries`, each its start, its pages and its type, into `regions`, in order of address, adjacent regions of a kind merged; returns how many were written. Without allocating, since boot services have exited. Entries beyond `regions` are left out, the highest first.
+/// Write UEFI's `entries`, each its start, its pages and its type, into `regions`, in order of address, adjacent regions of a kind merged; returns how many were written. Without allocating, since boot services have exited. Regions are merged as they come, and once sorted, since merging may join three; those beyond `regions` are left out, the highest first.
 pub fn convert(entries: impl Iterator<Item = (u64, u64, u32)>, regions: &mut [Region]) -> usize {
     let mut count = 0;
     for (address, pages, uefi) in entries {
@@ -45,6 +45,16 @@ pub fn convert(entries: impl Iterator<Item = (u64, u64, u32)>, regions: &mut [Re
             reserved: 0,
         };
         if region.size == 0 {
+            continue;
+        }
+        // Into an adjacent region of its kind, if there is one, so that what merges takes no room.
+        if let Some(adjacent) = regions[..count].iter_mut().find(|other| {
+            other.kind == region.kind
+                && (other.address + other.size == region.address
+                    || region.address + region.size == other.address)
+        }) {
+            adjacent.address = adjacent.address.min(region.address);
+            adjacent.size += region.size;
             continue;
         }
         if count < regions.len() {

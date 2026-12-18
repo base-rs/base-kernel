@@ -17,6 +17,10 @@ report_status() {
 	exit $((status & 255))
 }
 vmm="${BASE_KERNEL_VMM:-qemu}"
+if [ "$vmm" != qemu ] && [ "${BASE_KERNEL_BOOT:-pvh}" != pvh ]; then
+	echo "base-kernel: $vmm boots images by PVH alone; BASE_KERNEL_BOOT=${BASE_KERNEL_BOOT} is for QEMU" >&2
+	exit 125
+fi
 if [ "$vmm" != qemu ] && [ -z "${BASE_KERNEL_TAP:-}" ] && [ -n "${BASE_KERNEL_USER_NETWORK+set}" ]; then
 	echo "base-kernel: $vmm has no user-mode network; use BASE_KERNEL_TAP" >&2
 	exit 125
@@ -122,7 +126,8 @@ if [ "${BASE_KERNEL_BOOT:-pvh}" = uefi ]; then
 		exit 125
 	fi
 	root="$(cd "$(dirname "$0")/../.." && pwd)"
-	target="${CARGO_TARGET_DIR:-$root/target}"
+	# Wherever Cargo builds, as its configuration may say.
+	target=$("${CARGO:-cargo}" metadata --format-version 1 --no-deps --manifest-path "$root/Cargo.toml" | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 	disk=$(mktemp)
 	nvram=$(mktemp)
 	trap 'rm -f "$disk" "$nvram"' EXIT

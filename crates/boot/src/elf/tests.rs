@@ -142,3 +142,32 @@ fn refuses_what_is_not_a_kernel() {
         assert_eq!(parse(&cut), malformed, "{end:#x}");
     }
 }
+
+#[test]
+fn merges_pages() {
+    let segment = |address, memory_size| Segment {
+        address,
+        file: 0..0,
+        memory_size,
+    };
+    let image = Image {
+        segments: vec![
+            segment(0x20_3000, 0x800),
+            // Sharing its page with the one before.
+            segment(0x20_3900, 0x1000),
+            segment(0x20_0000, 0x2000),
+            // Empty: no pages.
+            segment(0x40_0000, 0),
+            segment(0x30_0010, 0x10),
+        ],
+        entry: 0,
+    };
+    assert_eq!(
+        image.pages(0x1000),
+        [
+            0x20_0000..0x20_2000,
+            0x20_3000..0x20_5000,
+            0x30_0000..0x30_1000
+        ]
+    );
+}

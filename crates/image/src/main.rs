@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! `base-kernel-image --loader LOADER --kernel KERNEL [--command-line LINE] [--size MIB] --output DISK`: write a disk image that boots KERNEL through UEFI with LOADER (`crates/boot`), of MIB mebibytes (64 by default), as `base_kernel_image` describes.
+//! `base-kernel-image --loader LOADER --kernel KERNEL [--command-line LINE] [--size MIB] --output DISK`: write a disk image that boots KERNEL through UEFI with LOADER (`crates/boot`), of MIB mebibytes, or the fewest that hold them, as `base_kernel_image` describes.
 
 use std::process::ExitCode;
 
@@ -18,7 +18,7 @@ fn main() -> ExitCode {
 fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), String> {
     let (mut loader, mut kernel, mut output) = (None, None, None);
     let mut command_line = String::new();
-    let mut size = 64;
+    let mut size = None;
     const OPTIONS: [&str; 5] = [
         "--loader",
         "--kernel",
@@ -39,7 +39,13 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), String> {
             "--kernel" => kernel = Some(value),
             "--output" => output = Some(value),
             "--command-line" => command_line = value,
-            _ => size = value.parse().map_err(|_| "--size is in whole mebibytes")?,
+            _ => {
+                size = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "--size is in whole mebibytes")?,
+                )
+            }
         }
     }
     let (Some(loader), Some(kernel), Some(output)) = (loader, kernel, output) else {
@@ -52,7 +58,9 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), String> {
         kernel: &read(&kernel)?,
         command_line: &command_line,
     };
-    let bytes = u64::checked_mul(size, 1 << 20).ok_or("--size is too large")?;
+    let bytes = size
+        .map(|size| size.checked_mul(1 << 20).ok_or("--size is too large"))
+        .transpose()?;
     base_kernel_image::write(output.as_ref(), &contents, bytes)
         .map_err(|error| format!("cannot write {output}: {error}"))
 }
