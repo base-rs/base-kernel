@@ -144,9 +144,9 @@ impl Core {
         Ok(self.default_pool.get_or_init(|| pool).clone())
     }
 
-    /// Wake a driver, so that it parks again, for a timer earlier than it parked for.
-    pub(crate) fn wake_a_driver(&self) {
-        if let Some(driver) = self.drivers.first() {
+    /// Wake every driver, so that each parks again, for a timer earlier than it parked for: whichever is free first fires it.
+    pub(crate) fn wake_drivers(&self) {
+        for driver in &self.drivers {
             driver.wake_by_ref();
         }
     }

@@ -18,7 +18,8 @@ type Script = Box<dyn Fn(SocketAddr, &[Vec<u8>]) -> OperationResult<Vec<Vec<u8>>
 pub(super) struct Asked {
     pub(super) server: SocketAddr,
     pub(super) queries: Vec<Vec<u8>>,
-    pub(super) wanted: usize,
+    /// Whether what the servers sent back answered every query, as the resolver judged it.
+    pub(super) answered: bool,
     pub(super) timeout: Duration,
 }
 
@@ -90,16 +91,17 @@ impl ResolverNetwork for StandIn {
         &'a self,
         server: SocketAddr,
         queries: &'a [Vec<u8>],
-        wanted: usize,
+        answered: &'a (dyn Fn(&[Vec<u8>]) -> bool + Sync),
         timeout: Duration,
         _: &'a Cancellation,
     ) -> Exchange<'a> {
+        let replies = (self.script)(server, queries);
         self.asked.lock().unwrap().push(Asked {
             server,
             queries: queries.to_vec(),
-            wanted,
+            answered: replies.as_deref().is_ok_and(answered),
             timeout,
         });
-        Box::pin(std::future::ready((self.script)(server, queries)))
+        Box::pin(std::future::ready(replies))
     }
 }

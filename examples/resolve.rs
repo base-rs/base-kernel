@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Look names up by DNS: each name given as an argument, once the interface has a global IPv6 address, through a scheduler resolving with `(Literals, Dns)`, printing its addresses, `resolve: NAME: ADDRESS ...`, or the kind of failure, `resolve: NAME: NameNotFound`; then `resolve: done`. A name that fails for now, as before a router has named a DNS server, is tried again each second, for up to a minute. `bench/dns.sh` boots it against a DNS server of its own.
+//! Look names up by DNS: each name given as an argument, once the interface has a global IPv6 address, through a scheduler resolving with `(Literals, Dns)`, printing its addresses, `resolve: NAME: ADDRESS ...`, or the kind of failure, `resolve: NAME: NameNotFound`, or `resolve: NAME: cancelled` for `~NAME`, which is cancelled half a second into its lookup; then `resolve: done`. A name that fails for now, as before a router has named a DNS server, is tried again each second, for up to a minute. `bench/dns.sh` boots it against a DNS server of its own.
 
 #[cfg(target_os = "hermit")]
 fn main() -> std::io::Result<()> {
@@ -34,10 +34,23 @@ fn main() -> std::io::Result<()> {
                 .await
                 .ok();
         }
-        for name in std::env::args().skip(1) {
+        for argument in std::env::args().skip(1) {
+            // `~NAME`: cancelled half a second in, by another thread.
+            let (name, cancellation) = match argument.strip_prefix('~') {
+                Some(name) => {
+                    let cancellation = Cancellation::new();
+                    let token = cancellation.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(500));
+                        token.cancel();
+                    });
+                    (name.to_owned(), cancellation)
+                }
+                None => (argument, Cancellation::never()),
+            };
             for attempt in 1..=60 {
                 let resolved = scheduler
-                    .address_resolve(Some(&name), AddressService::Port(0), hints, &never)
+                    .address_resolve(Some(&name), AddressService::Port(0), hints, &cancellation)
                     .await;
                 let kind = match resolved {
                     Ok(entries) => {

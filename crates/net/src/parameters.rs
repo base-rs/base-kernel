@@ -156,7 +156,12 @@ impl Parameters {
             }
         };
         let mut dns = Vec::new();
-        for text in value("dns").into_iter().flat_map(|text| text.split(',')) {
+        // Empty entries, as of `dns=`, name none.
+        for text in value("dns")
+            .into_iter()
+            .flat_map(|text| text.split(','))
+            .filter(|text| !text.is_empty())
+        {
             match text.parse() {
                 Ok(server) => dns.push(server),
                 Err(_) => warnings.push(format!("cannot parse DNS server {text}; leaving it out")),
@@ -300,6 +305,8 @@ mod tests {
         );
         let (parameters, _) = parse(&["dns=192.0.2.53,2001:db8::53"]).unwrap();
         assert_eq!(parameters.dns.len(), 2);
+        // Empty: none, without a warning.
+        assert_eq!(parse(&["dns=192.0.2.53", "dns="]), parse(&[]));
     }
 
     #[test]

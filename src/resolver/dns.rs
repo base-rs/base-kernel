@@ -3,13 +3,13 @@
 
 //! `Dns`: names looked up with the DNS servers the interface is configured with (`ResolverNetwork::name_servers`), as a stub resolver does (RFC 1035), asking them to recurse.
 //!
-//! A name's IPv6 and IPv4 addresses are asked for together, an AAAA and an A query sent to a server at once: only the family the hints ask for, if they do; with `address_configured`, only the families the host has an address of; and in an image without IPv4, IPv6's alone. The servers are asked in turn, twice through, each given `TIMEOUT` to answer what is still unanswered: a server that fails, refuses, or answers with more than fits a datagram is passed over for the next. Each query has a random ID, and is sent from a socket of its own on a random port, and only an answer from the server it was sent to, with its ID and question, is taken (RFC 5452).
+//! A name's IPv6 and IPv4 addresses are asked for together, an AAAA and an A query sent to a server at once: only the family the hints ask for, if they do; with `address_configured`, only the families the host has an address of; and in an image without IPv4, IPv6's alone. The servers are asked in turn, twice through, each given `TIMEOUT` to answer what is still unanswered, so that a server that answers one family and drops the other's queries, as some broken middleboxes do, costs every round before the addresses it gave are returned, as with `getaddrinfo`: a server that fails, refuses, or answers with more than fits a datagram is passed over for the next. Each query has a random ID, and is sent from a socket of its own on a random port, and only an answer from the server it was sent to, with its ID and question, is taken (RFC 5452).
 //!
 //! Answers are remembered for their time to live, at most a day; negative answers for the time their zone gives (RFC 2308), at most an hour, and not at all if it gives none; in a cache of at most `CACHE_LIMIT` names and kinds, which forgets those that expire soonest first.
 //!
 //! The addresses are ordered as RFC 6724's default policy orders them for a host with one interface: IPv6's first if the host has a global IPv6 address, IPv4's first otherwise; within a family, as the server gave them.
 //!
-//! Not yet: search domains, since a name is taken as fully qualified; TCP, for answers too large for a datagram; and validating DNSSEC, which is left to the recursive server.
+//! Not yet: search domains, since a name is taken as fully qualified; TCP, for answers too large for a datagram; retrying without EDNS0, or passing on at once, when a server answers without its question, as some do to EDNS0 they do not understand (FORMERR), which is waited out as no answer; and validating DNSSEC, which is left to the recursive server. IPv6's addresses come first with a global IPv6 address even without an IPv6 router, which RFC 6724 would count unusable.
 
 use super::{ResolverContext, is_localhost, literal};
 use crate::NameResolver;
@@ -87,8 +87,11 @@ impl Dns {
             .map(|(_, answer)| answer.clone())
     }
 
-    /// Remember `answer` for `ttl` seconds from `now`; for none, it expires at once.
+    /// Remember `answer` for `ttl` seconds from `now`; for none, not at all.
     fn remember(&self, key: Key, answer: Answer, ttl: u32, now: u64) {
+        if ttl == 0 {
+            return;
+        }
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
             cache.retain(|_, (expires, _)| *expires > now);
@@ -164,7 +167,7 @@ impl NameResolver for Dns {
                 None,
             ));
         }
-        let (ipv4, ipv6) = network.configured();
+        let (ipv4, ipv6) = context.configured();
         let mut kinds = if ipv6 {
             vec![TYPE_AAAA, TYPE_A]
         } else {
@@ -203,8 +206,16 @@ impl NameResolver for Dns {
                 })
                 .collect();
             let server = SocketAddr::new(*server, dns::PORT);
+            // Answered when each query has its answer, of whatever outcome: not merely as many datagrams, which a duplicate or a spoofed reply would make.
+            let answered = |datagrams: &[Vec<u8>]| {
+                pending.iter().all(|&(index, id)| {
+                    datagrams
+                        .iter()
+                        .any(|datagram| dns::parse(datagram, id, name, kinds[index]).is_some())
+                })
+            };
             match network
-                .exchange(server, &queries, queries.len(), TIMEOUT, cancellation)
+                .exchange(server, &queries, &answered, TIMEOUT, cancellation)
                 .await
             {
                 Ok(datagrams) => {

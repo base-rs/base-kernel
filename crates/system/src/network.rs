@@ -68,7 +68,7 @@ pub fn has_ipv4_address() -> bool {
 /// The DNS servers given by hand (`dns=`), which come before those DHCP and routers name.
 static GIVEN_DNS: Once<Vec<IpAddr>> = Once::new();
 
-/// The DNS servers to ask, in order: those given by hand, then those of DHCP's lease, then those routers advertise; each once. Not to be called while holding a shard's lock, as for `lease`.
+/// The DNS servers to ask, in order: those given by hand, then those of DHCP's lease, then those routers advertise; each once, and IPv6's alone without IPv4. Not to be called while holding a shard's lock, as for `lease`.
 pub fn name_servers() -> Vec<IpAddr> {
     let mut servers: Vec<IpAddr> = GIVEN_DNS.get().cloned().unwrap_or_default();
     #[cfg(feature = "ipv4")]
@@ -79,6 +79,9 @@ pub fn name_servers() -> Vec<IpAddr> {
             .map(|server| IpAddr::V4(server.0.into())),
     );
     servers.extend(ipv6().dns.into_iter().map(IpAddr::V6));
+    // Without IPv4, its servers given by hand cannot be reached.
+    #[cfg(not(feature = "ipv4"))]
+    servers.retain(IpAddr::is_ipv6);
     let mut seen = Vec::new();
     servers.retain(|server| {
         let first = !seen.contains(server);

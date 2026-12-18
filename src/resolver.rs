@@ -52,12 +52,12 @@ pub trait ResolverNetwork: Send + Sync {
     /// Whether the host has an IPv4 address, and a global IPv6 address, with which to reach beyond itself.
     fn configured(&self) -> (bool, bool);
 
-    /// Send each of `queries` to `server`, from a UDP socket of its own, on an ephemeral port, then gather the datagrams that `server` sends back, until `wanted` have come or `timeout` has passed. Datagrams from elsewhere are ignored.
+    /// Send each of `queries` to `server`, from a UDP socket of its own, on a random ephemeral port, then gather the datagrams that `server` sends back, until `answered` says that those gathered answer every query, or `timeout` has passed. Datagrams from elsewhere are ignored.
     fn exchange<'a>(
         &'a self,
         server: SocketAddr,
         queries: &'a [Vec<u8>],
-        wanted: usize,
+        answered: &'a (dyn Fn(&[Vec<u8>]) -> bool + Sync),
         timeout: Duration,
         cancellation: &'a Cancellation,
     ) -> Exchange<'a>;
@@ -104,13 +104,10 @@ impl<'a> ResolverContext<'a> {
         self.network
     }
 
-    /// Whether the host has an address of `address`'s family with which to reach it, IPv4's or a global IPv6 one, or `address` needs none, being loopback or unspecified. Detached, IPv4 is taken to be configured, and IPv6 not.
-    fn configured(&self, address: SocketAddr) -> bool {
-        let (ipv4, ipv6) = self
-            .network
-            .map_or((true, false), |network| network.configured());
-        let ip = address.ip();
-        ip.is_loopback() || ip.is_unspecified() || if address.is_ipv4() { ipv4 } else { ipv6 }
+    /// Whether the host has an IPv4 address, and a global IPv6 one, with which to reach beyond itself. Detached, IPv4 is taken to be configured, and IPv6 not.
+    pub fn configured(&self) -> (bool, bool) {
+        self.network
+            .map_or((true, false), |network| network.configured())
     }
 
     /// Whether the selector has closed, so that a lookup should end.
@@ -254,6 +251,12 @@ fn transports(hints: &AddressHints) -> io::Result<Vec<(SocketType, SocketProtoco
     Ok(allowed)
 }
 
+/// Whether `address` may be reached from a host with an IPv4 address, and a global IPv6 one, as `configured` says: one of a family it has, or loopback or unspecified, which need none.
+fn usable(address: SocketAddr, (ipv4, ipv6): (bool, bool)) -> bool {
+    let ip = address.ip();
+    ip.is_loopback() || ip.is_unspecified() || if address.is_ipv4() { ipv4 } else { ipv6 }
+}
+
 /// Resolve `name` and `service` with `resolver`, as `AddressResolution::address_resolve` does: see the module's documentation.
 pub(crate) async fn address_resolve(
     resolver: &impl NameResolver,
@@ -297,6 +300,7 @@ pub(crate) async fn address_resolve(
         cancellation.check()?;
     }
     let addresses = resolved.map_err(io::Error::from)?.ok_or_else(not_found)?;
+    let configured = hints.address_configured.then(|| context.configured());
     let entries: Vec<_> = addresses
         .into_iter()
         .map(|mut address| {
@@ -308,7 +312,7 @@ pub(crate) async fn address_resolve(
             hints
                 .domain
                 .is_none_or(|domain| SocketDomain::from(*address) == domain)
-                && !(hints.address_configured && !context.configured(*address))
+                && configured.is_none_or(|configured| usable(*address, configured))
                 && reachable(*address)
         })
         .flat_map(|address| {

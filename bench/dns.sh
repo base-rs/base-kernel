@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Look names up by DNS against a server on Linux, without privileges: unshare -rn bench/dns.sh [--release] [advertised|ipv6-only]
 #
-# Inside a user and network namespace, run a DNS server for a small zone (bench/dns_server.py) on a tap device, and boot the `resolve` example on it, which looks up names through `(Literals, Dns)`. By default, the image is given both families' addresses and the server by hand (`dns=10.81.0.1`); with `advertised`, IPv4 is off and the server is the one a router advertises (bench/advertise.py, `2001:db8:2::53`); with `ipv6-only`, the image is built without IPv4 and given the server's IPv6 address. Then check what each name resolved to: both families, IPv6's first, since the image has a global IPv6 address, or IPv6's alone without IPv4; through an alias; a name with IPv4's address alone; a name that does not exist; and that the name looked up twice was asked of the server once.
+# Inside a user and network namespace, run a DNS server for a small zone (bench/dns_server.py) on a tap device, and boot the `resolve` example on it, which looks up names through `(Literals, Dns)`. By default, the image is given both families' addresses and the servers by hand (`dns=10.81.0.9,10.81.0.1`); with `advertised`, IPv4 is off and the server that answers is the one a router advertises (bench/advertise.py, `2001:db8:2::53`); with `ipv6-only`, the image is built without IPv4 and given the servers' IPv6 addresses. In each, the first server is an address on the link that no host has, so that every lookup waits out its timeout before asking the next. Then check what each name resolved to: both families, IPv6's first, since the image has a global IPv6 address, or IPv6's alone without IPv4; through an alias; a name with IPv4's address alone; a name that does not exist; that the name looked up twice was asked of the server once; and that a lookup cancelled while it waits on the silent server ends as cancelled.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile=""
@@ -25,9 +25,9 @@ ip addr add 2001:db8:2::1/64 dev "$tap"
 ip addr add 2001:db8:2::53/64 dev "$tap"
 ip link set "$tap" up
 case "$mode" in
-given) parameters="ip=10.81.0.2/24 ipv6=2001:db8:2::5/64 gateway6=2001:db8:2::1 dns=10.81.0.1" ;;
-advertised) parameters="ip=off" ;;
-ipv6-only) parameters="ipv6=2001:db8:2::5/64 gateway6=2001:db8:2::1 dns=2001:db8:2::1" ;;
+given) parameters="ip=10.81.0.2/24 ipv6=2001:db8:2::5/64 gateway6=2001:db8:2::1 dns=10.81.0.9,10.81.0.1" ;;
+advertised) parameters="ip=off dns=2001:db8:2::9" ;;
+ipv6-only) parameters="ipv6=2001:db8:2::5/64 gateway6=2001:db8:2::1 dns=2001:db8:2::9,2001:db8:2::1" ;;
 esac
 log=$(mktemp)
 queries=$(mktemp)
@@ -36,7 +36,7 @@ server=$!
 # A session of its own, so that QEMU stops with the rest when the checks are done.
 BASE_KERNEL_CPUS=2 BASE_KERNEL_TAP="$tap" BASE_KERNEL_PARAMETERS="$parameters" \
 	setsid cargo boot -q $profile $features --example resolve -- \
-	service.test alias.test v4only.test missing.test service.test >"$log" 2>&1 &
+	service.test alias.test v4only.test missing.test service.test '~cancelled.test' >"$log" 2>&1 &
 vm=$!
 stop() {
 	kill -TERM -- -"$vm" 2>/dev/null || true
@@ -65,9 +65,12 @@ expected="resolve: service.test: $both
 resolve: alias.test: $both
 resolve: v4only.test: $ipv4_alone
 resolve: missing.test: NameNotFound
-resolve: service.test: $both"
+resolve: service.test: $both
+resolve: cancelled.test: cancelled"
 found=$(grep "^resolve: .*: " "$log")
 [ "$found" = "$expected" ] || { echo "resolved otherwise than expected:"; diff <(echo "$expected") <(echo "$found") || true; cat "$log" "$queries"; exit 1; }
+# The silent server delays every lookup, and the cancelled one ends before the server that answers is asked.
+! grep -q "cancelled.test" "$queries" || { echo "the cancelled lookup was answered:"; cat "$queries"; exit 1; }
 # Asked once for each name and kind, the second lookup answered from the cache; never for IPv4's addresses without IPv4.
 service=$(grep -c "^query service.test" "$queries")
 if [ "$mode" = ipv6-only ]; then

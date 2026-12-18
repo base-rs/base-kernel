@@ -151,8 +151,8 @@ fn asks_for_both_families_in_the_order_preferred() {
     assert_eq!(asked.len(), 1, "both queries in one exchange");
     let queries = &asked[0].queries;
     assert_eq!(
-        (asked[0].server, asked[0].wanted, asked[0].timeout),
-        (at(SERVER), 2, TIMEOUT)
+        (asked[0].server, asked[0].answered, asked[0].timeout),
+        (at(SERVER), true, TIMEOUT)
     );
     assert_eq!(
         queries.iter().map(|query| kind(query)).collect::<Vec<_>>(),
@@ -318,13 +318,14 @@ fn takes_one_familys_addresses_without_the_others() {
         AddressHints::default(),
     ));
     assert_eq!(found, [IpAddr::from(V4)]);
-    // AAAA never answered, A answered: A's, after asking every server, twice, for AAAA.
+    // AAAA never answered, A answered, twice, which does not answer both: A's, after asking every server, twice, for AAAA.
     let network = StandIn::new(&[SERVER, SECOND], |_, queries: &[Vec<u8>]| {
-        Ok(queries
+        let answers: Vec<_> = queries
             .iter()
             .filter(|query| kind(query) == TYPE_A)
             .map(|query| reply(query, 0, &[(TYPE_A, 300, &V4)], None))
-            .collect())
+            .collect();
+        Ok([answers.clone(), answers].concat())
     });
     let found = addresses(lookup(
         &Dns::default(),
@@ -333,6 +334,10 @@ fn takes_one_familys_addresses_without_the_others() {
         AddressHints::default(),
     ));
     assert_eq!(found, [IpAddr::from(V4)]);
+    assert!(
+        !network.asked.lock().unwrap()[0].answered,
+        "one query's answer, twice, does not answer the other"
+    );
     assert_eq!(
         kinds_asked(&network),
         [
@@ -390,7 +395,13 @@ fn passes_over_servers_that_do_not_answer() {
         });
         let found = addresses(lookup(&Dns::default(), &network, "x.example", six));
         assert_eq!(found, [IpAddr::from(V6)], "{index}");
-        assert_eq!(network.take_asked().len(), 2, "{index}");
+        // A failure, a refusal or a truncated answer ends the first exchange at once; another query's answer, or none, does not.
+        let answered: Vec<bool> = network
+            .take_asked()
+            .iter()
+            .map(|asked| asked.answered)
+            .collect();
+        assert_eq!(answered, [index < 3, true], "{index}");
     }
     // An answer that comes twice is taken once.
     let network = StandIn::new(&[SERVER], |server, queries: &[Vec<u8>]| {
