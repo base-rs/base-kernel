@@ -1,6 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
+use super::stand_in::{StandIn, silent};
 use super::*;
 use base_scheduler::OperationError;
 use futures_lite::future::block_on;
@@ -66,7 +67,7 @@ fn resolve(
 ) -> OperationResult<Vec<AddressInfo>> {
     block_on(address_resolve(
         resolver,
-        &ResolverContext::new(&AtomicBool::new(false)),
+        &ResolverContext::detached(),
         name,
         service,
         hints,
@@ -238,6 +239,53 @@ fn filters_addresses_by_family() {
 // Of IPv4's addresses, which an image without IPv4 leaves out (see `leaves_out_ipv4_without_it`).
 #[cfg(feature = "ipv4")]
 #[test]
+fn keeps_the_families_configured_when_asked() {
+    let configured = AddressHints {
+        address_configured: true,
+        ..hints()
+    };
+    let passive = AddressHints {
+        passive: true,
+        ..configured
+    };
+    let resolve_over = |network: &StandIn, name, hints| {
+        entries(block_on(address_resolve(
+            &Literals,
+            &ResolverContext::over(network),
+            name,
+            PORT,
+            hints,
+            &Cancellation::never(),
+        )))
+        .len()
+    };
+    // IPv6 alone: IPv4's address is left out, but not loopback, nor the unspecified address to bind to.
+    let mut network = StandIn::new(&[], silent);
+    network.configured = (false, true);
+    assert_eq!(resolve_over(&network, Some("2001:db8::1"), configured), 2);
+    assert_eq!(resolve_over(&network, Some("localhost"), configured), 2);
+    assert_eq!(resolve_over(&network, None, passive), 2);
+    assert_eq!(resolve_over(&network, Some("::1"), configured), 2);
+    assert_eq!(
+        failure_kind(block_on(address_resolve(
+            &Literals,
+            &ResolverContext::over(&network),
+            Some("10.1.2.3"),
+            PORT,
+            configured,
+            &Cancellation::never(),
+        ))),
+        Ok(AddressResolveErrorKind::NameNotFound)
+    );
+    // Both: both kept.
+    network.configured = (true, true);
+    assert_eq!(resolve_over(&network, Some("10.1.2.3"), configured), 2);
+    assert_eq!(resolve_over(&network, Some("2001:db8::1"), configured), 2);
+}
+
+// Of IPv4's addresses, which an image without IPv4 leaves out (see `leaves_out_ipv4_without_it`).
+#[cfg(feature = "ipv4")]
+#[test]
 fn validates_before_resolving() {
     // The table sees each lookup first, and declines literals, which `Literals` takes.
     let chain = (Table::default(), Literals);
@@ -257,7 +305,7 @@ fn validates_before_resolving() {
     cancelled.cancel();
     let result = block_on(address_resolve(
         &chain,
-        &ResolverContext::new(&AtomicBool::new(false)),
+        &ResolverContext::detached(),
         Some("example.test"),
         PORT,
         hints(),
@@ -342,7 +390,8 @@ fn keeps_ipv6_scopes_and_flow_information() {
 #[test]
 fn tells_resolvers_whether_the_selector_has_closed() {
     let closed = AtomicBool::new(false);
-    let context = ResolverContext::new(&closed);
+    let network = StandIn::new(&[], silent);
+    let context = ResolverContext::new(&closed, &network);
     assert!(!context.is_closed());
     closed.store(true, Ordering::Release);
     assert!(context.is_closed());

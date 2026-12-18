@@ -144,9 +144,11 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
         Ipv6::Off => alloc::string::String::from("off"),
     };
     kprintln!("base-kernel: network {mac}: IPv4 {ipv4}, IPv6 {ipv6}, {queues} queue pairs");
+    #[cfg(feature = "ipv4")]
+    let dhcp = configuration.ipv4 == Ipv4::Dhcp;
     network::init(Some((pairs, mac, configuration)));
     #[cfg(feature = "ipv4")]
-    if configuration.ipv4 == Ipv4::Dhcp {
+    if dhcp {
         // No owner polls the shards before the program starts: poll them all, since the device chooses which queue receives the server's broadcasts.
         let deadline = time::monotonic_nanoseconds() + DHCP_WAIT;
         let mut wakers = alloc::vec::Vec::new();

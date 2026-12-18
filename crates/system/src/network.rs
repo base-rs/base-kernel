@@ -25,6 +25,7 @@ use base_kernel_net::parameters::{Ipv4, Ipv6, Parameters};
 use base_kernel_net::slaac::Configuration;
 use base_kernel_net::tcp::Owner;
 use base_kernel_net::{FrameSink, Interface, Stack, Steering};
+use core::net::IpAddr;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Waker;
 use spin::{Mutex, MutexGuard, Once};
@@ -53,6 +54,38 @@ static IPV6_CHANGES: AtomicU64 = AtomicU64::new(0);
 /// The interface's IPv6 configuration: its addresses, routers and DNS servers. Not to be called while holding a shard's lock, as for `lease`.
 pub fn ipv6() -> Configuration {
     IPV6.lock().1.clone().unwrap_or_default()
+}
+
+/// Whether the interface has an IPv4 address: given, or leased.
+pub fn has_ipv4_address() -> bool {
+    count() > 0
+        && lock(UDP)
+            .stack()
+            .interface()
+            .is_some_and(Interface::is_configured)
+}
+
+/// The DNS servers given by hand (`dns=`), which come before those DHCP and routers name.
+static GIVEN_DNS: Once<Vec<IpAddr>> = Once::new();
+
+/// The DNS servers to ask, in order: those given by hand, then those of DHCP's lease, then those routers advertise; each once. Not to be called while holding a shard's lock, as for `lease`.
+pub fn name_servers() -> Vec<IpAddr> {
+    let mut servers: Vec<IpAddr> = GIVEN_DNS.get().cloned().unwrap_or_default();
+    #[cfg(feature = "ipv4")]
+    servers.extend(
+        lease()
+            .into_iter()
+            .flat_map(|lease| lease.dns)
+            .map(|server| IpAddr::V4(server.0.into())),
+    );
+    servers.extend(ipv6().dns.into_iter().map(IpAddr::V6));
+    let mut seen = Vec::new();
+    servers.retain(|server| {
+        let first = !seen.contains(server);
+        seen.push(*server);
+        first
+    });
+    servers
 }
 
 /// The lease the interface's address comes from, if DHCP configures it and holds one: with its router and DNS servers. Not to be called while holding a shard's lock, since applying a change holds this lease's lock while it takes the shards'.
@@ -152,6 +185,7 @@ static SHARDS: Once<Vec<Mutex<Shard>>> = Once::new();
 pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
     SHARDS.call_once(|| match device {
         Some((pairs, mac, parameters)) if !pairs.is_empty() => {
+            GIVEN_DNS.call_once(|| parameters.dns.clone());
             let count = pairs.len();
             let (address, gateway) = match parameters.ipv4 {
                 Ipv4::Static { address, gateway } => (address, gateway),

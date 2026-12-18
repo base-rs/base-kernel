@@ -225,6 +225,25 @@ ipv6_check() {
 	done
 }
 
+# dns_check: look names up by DNS from a server on Linux, given by hand, advertised by a router, and given to an image built without IPv4, on a tap device in a user and network namespace (bench/dns.sh), where the host allows it.
+dns_check() {
+	local probe='ip tuntap add dev probe mode tap multi_queue && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ] && [ -w /dev/vhost-net ]'
+	if ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
+		echo "skip DNS: no user namespaces, multiqueue tap devices, IPv6, KVM or vhost-net"
+		return
+	fi
+	local output mode
+	for mode in "" advertised ipv6-only; do
+		if output=$(timeout 300 unshare -rn ./bench/dns.sh ${PROFILE:-} $mode 2>&1); then
+			echo "ok   $(tail -1 <<<"$output")"
+		else
+			echo "FAIL DNS ${mode:-given} (unshare -rn bench/dns.sh ${PROFILE:-} $mode)"
+			tail -20 <<<"$output" | sed 's/^/     /'
+			failures=$((failures + 1))
+		fi
+	done
+}
+
 PROFILE="${1:-}"
 TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
 ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
@@ -271,6 +290,7 @@ dhcp_check
 stop_check
 lossy_check
 ipv6_check
+dns_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"

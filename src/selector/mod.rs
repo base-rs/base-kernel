@@ -12,6 +12,7 @@
 //! Sockets (`socket`) and their packet and stream handles (`packet`, `stream`) operate on the kernel's network directly, from any worker: an operation runs as far as it can under its socket's shard's lock, and otherwise waits for its socket's waker. TCP over loopback is delivered within the operation that sends it. Owned stream output belongs to its socket once submitted, which releases it when it is copied for sending, abandoned by its writer, or closed with the socket; other operations retain no storage beyond their own futures, so closing the selector retires everything at once.
 
 mod packet;
+mod resolving;
 mod signals;
 mod socket;
 mod stream;
@@ -41,6 +42,8 @@ struct DriverShared {
     /// The worker's kernel thread, once it has entered the driver.
     thread: OnceLock<Arc<Thread>>,
     closed: Arc<AtomicBool>,
+    /// The selector's timers, which every driver's turn fires.
+    timers: Arc<resolving::Timers>,
 }
 
 impl Wake for DriverShared {
@@ -72,6 +75,7 @@ pub(crate) struct Core {
     closed: Arc<AtomicBool>,
     drivers: Vec<Arc<DriverShared>>,
     default_pool: OnceLock<HeapBufferPool>,
+    timers: Arc<resolving::Timers>,
 }
 
 impl KernelSelector {
@@ -85,12 +89,14 @@ impl<R: NameResolver> KernelSelector<R> {
     /// A selector as `with_workers` makes, resolving names with `resolver`.
     pub fn with_resolver(workers: usize, resolver: R) -> (Self, Vec<KernelDriver>) {
         let closed = Arc::new(AtomicBool::new(false));
+        let timers = Arc::new(resolving::Timers::default());
         let drivers: Vec<Arc<DriverShared>> = (0..workers)
             .map(|_| {
                 Arc::new(DriverShared {
                     woken: AtomicBool::new(false),
                     thread: OnceLock::new(),
                     closed: closed.clone(),
+                    timers: timers.clone(),
                 })
             })
             .collect();
@@ -108,6 +114,7 @@ impl<R: NameResolver> KernelSelector<R> {
                     closed,
                     drivers,
                     default_pool: OnceLock::new(),
+                    timers,
                 },
                 resolver,
             },
@@ -135,6 +142,13 @@ impl Core {
         }
         let pool = HeapBufferPool::new(DEFAULT_POOL_BUFFERS, DEFAULT_POOL_BUFFER_SIZE)?;
         Ok(self.default_pool.get_or_init(|| pool).clone())
+    }
+
+    /// Wake a driver, so that it parks again, for a timer earlier than it parked for.
+    pub(crate) fn wake_a_driver(&self) {
+        if let Some(driver) = self.drivers.first() {
+            driver.wake_by_ref();
+        }
     }
 
     fn close(&self) {
@@ -165,18 +179,17 @@ impl<R: NameResolver> Selector for KernelSelector<R> {
 impl<R: NameResolver> base_scheduler::AddressResolution for KernelSelector<R> {
     type Addresses = Vec<base_scheduler::AddressInfo>;
 
-    fn address_resolve(
+    async fn address_resolve(
         &self,
         name: Option<&str>,
         service: base_scheduler::AddressService<'_>,
         hints: base_scheduler::AddressHints,
         cancellation: &base_scheduler::Cancellation,
-    ) -> impl Future<Output = base_scheduler::OperationResult<Self::Addresses>> + Send {
-        let context = resolver::ResolverContext::new(&self.core.closed);
-        async move {
-            resolver::address_resolve(&self.resolver, &context, name, service, hints, cancellation)
-                .await
-        }
+    ) -> base_scheduler::OperationResult<Self::Addresses> {
+        let network = resolving::KernelNetwork { core: &self.core };
+        let context = resolver::ResolverContext::new(&self.core.closed, &network);
+        resolver::address_resolve(&self.resolver, &context, name, service, hints, cancellation)
+            .await
     }
 }
 
@@ -266,14 +279,20 @@ impl SelectorWorker for KernelWorker {
     fn turn(&mut self, timeout: Option<Duration>) -> io::Result<bool> {
         let worked = self.poll_network();
         let shared = self.shared.clone();
+        let now = base_kernel_system::time::monotonic_nanoseconds();
+        // The selector's timers that are due: their tasks are work, which the turn returns to.
+        let (fired, timer) = shared.timers.fire(now);
         let woken = shared.woken.swap(false, Ordering::SeqCst);
-        if worked || woken || timeout == Some(Duration::ZERO) {
+        if worked || fired || woken || timeout == Some(Duration::ZERO) {
             return Ok(shared.closed.load(Ordering::Acquire));
         }
-        let now = base_kernel_system::time::monotonic_nanoseconds();
         let mut deadline = timeout.map(|timeout| {
             now.saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
         });
+        deadline = match (deadline, timer) {
+            (Some(timeout), Some(timer)) => Some(timeout.min(timer)),
+            (timeout, timer) => timeout.or(timer),
+        };
         for &shard in &self.shards {
             let mut network = network::lock(shard);
             // Frames that arrived after the poll: poll again rather than park.

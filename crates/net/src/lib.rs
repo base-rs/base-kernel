@@ -17,6 +17,7 @@ pub mod arp;
 pub mod checksum;
 #[cfg(feature = "ipv4")]
 pub mod dhcp;
+pub mod dns;
 mod error;
 pub mod ethernet;
 #[cfg(feature = "ipv4")]
