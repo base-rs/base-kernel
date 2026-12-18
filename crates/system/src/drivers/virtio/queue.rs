@@ -102,14 +102,22 @@ impl Queue {
         )
     }
 
-    /// Chain buffer `second`, for the device to write, after buffer `first`, for it to read: posting `first` then gives the device both, as control commands need.
-    pub fn chain(&mut self, first: u16, second: u16) {
-        // SAFETY: Both descriptors lie within the table; the device reads them only once `first` is posted.
+    /// Chain buffers `readable`, each with the length of its contents, for the device to read, and then buffer `written`, for it to write: posting the first then gives the device them all, as control commands need. Each part in a descriptor of its own, since some devices, as Cloud Hypervisor's, read each part of a command from its own, though virtio 1.0 lets the driver lay them out as it will.
+    pub fn chain(&mut self, readable: &[(u16, u32)], written: u16) {
+        let mut next = readable
+            .iter()
+            .skip(1)
+            .map(|&(index, _)| index)
+            .chain([written]);
+        // SAFETY: The descriptors lie within the table; the device reads them only once the first is posted.
         unsafe {
-            let descriptor = self.descriptors.add(usize::from(first));
-            (*descriptor).flags = DESCRIPTOR_NEXT;
-            (*descriptor).next = second;
-            (*self.descriptors.add(usize::from(second))).flags = DESCRIPTOR_WRITE;
+            for &(index, length) in readable {
+                let descriptor = self.descriptors.add(usize::from(index));
+                (*descriptor).flags = DESCRIPTOR_NEXT;
+                (*descriptor).next = next.next().unwrap_or(written);
+                write_volatile(&raw mut (*descriptor).length, length);
+            }
+            (*self.descriptors.add(usize::from(written))).flags = DESCRIPTOR_WRITE;
         }
     }
 

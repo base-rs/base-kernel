@@ -244,6 +244,44 @@ dns_check() {
 	done
 }
 
+# cloud_hypervisor_check: under Cloud Hypervisor, where one is found (BASE_KERNEL_CLOUD_HYPERVISOR, or `cloud-hypervisor` on the PATH): exit statuses, which the kernel prints there, and IPv6 and DNS through its virtio-net device, on a tap device in a user and network namespace (bench/ipv6.sh, bench/dns.sh).
+cloud_hypervisor_check() {
+	local binary="${BASE_KERNEL_CLOUD_HYPERVISOR:-$(command -v cloud-hypervisor || true)}"
+	if [ -z "$binary" ] || [ ! -x "$binary" ]; then
+		echo "skip Cloud Hypervisor: none found (BASE_KERNEL_CLOUD_HYPERVISOR)"
+		return
+	fi
+	export BASE_KERNEL_VMM=cloud-hypervisor BASE_KERNEL_CLOUD_HYPERVISOR="$binary"
+	local output
+	for example in "0 hello" "70 overflow"; do
+		set -- $example
+		output=$(BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} -p base-kernel-system --example "$2" 2>&1 </dev/null)
+		local actual=$?
+		if [ "$actual" -eq "$1" ]; then
+			echo "ok   Cloud Hypervisor: $2 on 2 CPUs: status $actual"
+		else
+			echo "FAIL Cloud Hypervisor: $2 on 2 CPUs: status $actual, expected $1"
+			tail -20 <<<"$output" | sed 's/^/     /'
+			failures=$((failures + 1))
+		fi
+	done
+	local probe='ip tuntap add dev probe mode tap multi_queue && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ]'
+	if ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
+		echo "skip Cloud Hypervisor's network: no user namespaces, multiqueue tap devices, IPv6 or KVM"
+	else
+		for check in "ipv6.sh" "ipv6.sh fixed" "dns.sh"; do
+			if output=$(timeout 300 unshare -rn ./bench/$check ${PROFILE:-} 2>&1); then
+				echo "ok   Cloud Hypervisor: $check: $(tail -1 <<<"$output" | cut -c1-80)"
+			else
+				echo "FAIL Cloud Hypervisor: $check (BASE_KERNEL_VMM=cloud-hypervisor unshare -rn bench/$check ${PROFILE:-})"
+				tail -20 <<<"$output" | sed 's/^/     /'
+				failures=$((failures + 1))
+			fi
+		done
+	fi
+	unset BASE_KERNEL_VMM BASE_KERNEL_CLOUD_HYPERVISOR
+}
+
 PROFILE="${1:-}"
 TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
 ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
@@ -291,6 +329,7 @@ stop_check
 lossy_check
 ipv6_check
 dns_check
+cloud_hypervisor_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"

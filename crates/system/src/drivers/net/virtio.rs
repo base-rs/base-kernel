@@ -229,9 +229,9 @@ impl VirtioNet {
             )?;
             queues.push((receive, transmit));
         }
-        // Commands are written into two 16-byte buffers, polled for and not interrupted for.
+        // Commands are written into three 16-byte buffers, their header, data and status, polled for and not interrupted for.
         let mut control = control
-            .map(|index| enable(&transport, index, 2, 16, false, NO_VECTOR))
+            .map(|index| enable(&transport, index, 4, 16, false, NO_VECTOR))
             .transpose()?;
         transport.driver_ok();
         if let Some(control) = &mut control
@@ -240,7 +240,8 @@ impl VirtioNet {
             let [low, high] = pairs.to_le_bytes();
             command(
                 control,
-                &[CONTROL_MULTIQUEUE, CONTROL_MULTIQUEUE_PAIRS_SET, low, high],
+                [CONTROL_MULTIQUEUE, CONTROL_MULTIQUEUE_PAIRS_SET],
+                &[low, high],
             )?;
         }
         let transport = Arc::new(transport);
@@ -302,12 +303,13 @@ impl VirtioNet {
 /// How long to wait for the device to acknowledge a control command, in polls of the used ring.
 const COMMAND_POLLS: u32 = 100_000_000;
 
-/// Send a control command, its class, command and data in `request`, and wait for the device to acknowledge it.
-fn command(control: &mut Queue, request: &[u8]) -> Result<(), &'static str> {
-    control.chain(0, 1);
-    control.buffer(0)[..request.len()].copy_from_slice(request);
-    control.buffer(1)[0] = !CONTROL_OK;
-    control.post(0, request.len() as u32);
+/// Send a control command, its class and command, and its data, and wait for the device to acknowledge it.
+fn command(control: &mut Queue, header: [u8; 2], data: &[u8]) -> Result<(), &'static str> {
+    control.chain(&[(0, 2), (1, data.len() as u32)], 2);
+    control.buffer(0)[..2].copy_from_slice(&header);
+    control.buffer(1)[..data.len()].copy_from_slice(data);
+    control.buffer(2)[0] = !CONTROL_OK;
+    control.post(0, 2);
     control.publish();
     // The device answers control commands at once; it is set up during boot, before anything else would run.
     let mut polls = 0;
@@ -318,7 +320,7 @@ fn command(control: &mut Queue, request: &[u8]) -> Result<(), &'static str> {
         }
         core::hint::spin_loop();
     }
-    if control.buffer(1)[0] == CONTROL_OK {
+    if control.buffer(2)[0] == CONTROL_OK {
         Ok(())
     } else {
         Err("the device refused a control command")

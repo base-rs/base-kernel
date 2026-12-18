@@ -90,6 +90,22 @@ pub fn print_fmt(arguments: fmt::Arguments<'_>) {
     let _ = Console.write_fmt(arguments);
 }
 
+/// How many times `print_regardless` tries for the console before writing without it.
+const REGARDLESS_TRIES: u32 = 1_000_000;
+
+/// Print, waiting a while for other writers, and then writing regardless: for the last words of a machine that stops, which a thread that faulted while writing must not hold back. Without allocating.
+pub fn print_regardless(arguments: fmt::Arguments<'_>) {
+    let guard = (0..REGARDLESS_TRIES).find_map(|_| {
+        let guard = LOCK.try_lock();
+        if guard.is_none() {
+            core::hint::spin_loop();
+        }
+        guard
+    });
+    let _ = Console.write_fmt(arguments);
+    drop(guard);
+}
+
 /// Print a kernel message to the console.
 #[macro_export]
 macro_rules! kprintln {
