@@ -521,7 +521,7 @@ impl Stack {
             return Err(Error::Unreachable);
         }
         let mtu = match destination {
-            SocketAddr::V4(_) => MTU,
+            SocketAddr::V4(_) => self.ipv4_mtu(),
             SocketAddr::V6(_) => self.ipv6.mtu,
         };
         if link::header_length(destination.ip()) + udp::HEADER_LENGTH + length > mtu {
@@ -662,10 +662,18 @@ impl Stack {
         self.tcp.set_burst(burst, ipv6);
     }
 
+    /// Without IPv4, its packets are never sent; its MTU stays the stack's.
+    #[cfg(not(feature = "ipv4"))]
+    fn ipv4_mtu(&self) -> usize {
+        MTU
+    }
+
     /// The largest TCP segment over the interface to `remote`'s family.
     fn segment_limit(&self, remote: IpAddr) -> usize {
         match remote {
-            IpAddr::V4(_) => SEGMENT_LIMIT,
+            IpAddr::V4(_) => {
+                self.ipv4_mtu() - crate::ipv4::MINIMUM_HEADER_LENGTH - tcp::header::HEADER_LENGTH
+            }
             IpAddr::V6(_) => {
                 self.ipv6.mtu - crate::ipv6::HEADER_LENGTH - tcp::header::HEADER_LENGTH
             }

@@ -130,6 +130,7 @@ fn acquires_a_lease() {
         },
         router: Some(SERVER),
         dns: vec![Address([10, 0, 2, 3])],
+        mtu: None,
         server: SERVER,
         seconds: 86_400,
     };
@@ -492,4 +493,23 @@ fn takes_a_classful_prefix_without_a_subnet_mask() {
     }
     assert_eq!(prefix(Address([255, 255, 255, 255])), Some(32));
     assert_eq!(prefix(Address([0, 0, 0, 0])), Some(0));
+}
+
+#[test]
+fn asks_for_and_takes_the_mtu() {
+    let mut client = Client::new(MAC, 7, 0);
+    let discover = client.transmission(0).unwrap();
+    let parameters = option(&discover.payload, OPTION_PARAMETERS).unwrap();
+    assert!(parameters.contains(&OPTION_MTU));
+    // As GCP gives it; more than the stack's, held to it; less than IPv4's least, or malformed, not believed.
+    for (value, mtu) in [
+        (&1460u16.to_be_bytes()[..], Some(1460)),
+        (&9000u16.to_be_bytes(), Some(1500)),
+        (&67u16.to_be_bytes(), None),
+        (&[5], None),
+    ] {
+        let message = reply(&client, ACK, &[(OPTION_MTU, value)]);
+        let parsed = Reply::parse(&message).unwrap();
+        assert_eq!(parsed.lease(SERVER).unwrap().mtu, mtu, "{value:?}");
+    }
 }

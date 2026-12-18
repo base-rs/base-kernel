@@ -246,6 +246,23 @@ dns_check() {
 	done
 }
 
+# gce_check: boot as Google Compute Engine would, through UEFI on a network as GCP's, its MTU 1460 enforced and its DHCP server's /32 lease, on a tap device in a user and network namespace (bench/gce.sh), where the host allows it and OVMF is found.
+gce_check() {
+	local probe='ip tuntap add dev probe mode tap multi_queue && tc qdisc add dev probe clsact && tc filter add dev probe ingress protocol ip basic match "cmp(u16 at 2 layer network gt 1460)" action drop && [ -w /dev/kvm ] && [ -w /dev/vhost-net ]'
+	if ! ovmf_found || ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
+		echo "skip GCE: no user namespaces, multiqueue tap devices, tc filters, KVM, vhost-net or OVMF"
+		return
+	fi
+	local output
+	if output=$(timeout 300 unshare -rn ./bench/gce.sh ${PROFILE:-} 2>&1); then
+		echo "ok   GCE, locally: $(tail -1 <<<"$output" | sed 's/^gce: //')"
+	else
+		echo "FAIL GCE, locally (unshare -rn bench/gce.sh ${PROFILE:-})"
+		tail -20 <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+}
+
 # platform_check NAME QUEUES [VARIABLE=VALUE...]: on another platform, which the environment given selects: exit statuses, and IPv6 and DNS through its virtio-net device, on a tap device of QUEUES (`multi_queue`, or none) in a user and network namespace (bench/ipv6.sh, bench/dns.sh).
 platform_check() {
 	local name="$1" queues="$2"
@@ -293,16 +310,22 @@ monitor_check() {
 	platform_check "$name" "$queues" BASE_KERNEL_VMM="$vmm" "$variable=$binary"
 }
 
-# uefi_check: the platform checks booting as the clouds do, through UEFI firmware (OVMF) from a disk image with base-kernel's loader, where OVMF is found.
-uefi_check() {
-	# Where run.sh looks.
-	local pair found=""
+# ovmf_found: whether OVMF's code and variables are where run.sh looks.
+ovmf_found() {
+	local pair
 	for pair in "${BASE_KERNEL_OVMF_CODE:-}:${BASE_KERNEL_OVMF_VARS:-}" /usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd \
 		/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd \
 		/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd; do
-		[ -r "${pair%%:*}" ] && [ -r "${pair#*:}" ] && found=yes
+		if [ -r "${pair%%:*}" ] && [ -r "${pair#*:}" ]; then
+			return 0
+		fi
 	done
-	if [ -z "$found" ]; then
+	return 1
+}
+
+# uefi_check: the platform checks booting as the clouds do, through UEFI firmware (OVMF) from a disk image with base-kernel's loader, where OVMF is found.
+uefi_check() {
+	if ! ovmf_found; then
 		echo "skip UEFI: no OVMF firmware (BASE_KERNEL_OVMF_CODE, BASE_KERNEL_OVMF_VARS)"
 		return
 	fi
@@ -386,6 +409,7 @@ monitor_check "Cloud Hypervisor" cloud-hypervisor BASE_KERNEL_CLOUD_HYPERVISOR
 monitor_check Firecracker firecracker BASE_KERNEL_FIRECRACKER
 image_check
 uefi_check
+gce_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"

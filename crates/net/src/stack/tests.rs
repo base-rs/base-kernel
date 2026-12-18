@@ -80,6 +80,7 @@ fn interface(gateway: Option<Address>) -> Interface {
             prefix: 24,
         },
         gateway,
+        mtu: crate::MTU,
     }
 }
 

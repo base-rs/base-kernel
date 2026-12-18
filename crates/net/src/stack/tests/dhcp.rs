@@ -92,6 +92,7 @@ fn lease() -> Lease {
         },
         router: Some(SERVER),
         dns: vec![Address([10, 0, 2, 3])],
+        mtu: None,
         server: SERVER,
         seconds: 3_600,
     }
@@ -328,4 +329,41 @@ fn applies_another_shards_lease() {
         "only the stack running DHCP reports changes"
     );
     assert_eq!(stack.next_deadline(), None);
+}
+
+#[test]
+fn sends_within_the_leases_mtu() {
+    let mut stack = Stack::new(Some(interface(Some(GATEWAY))));
+    let peer = Address([10, 0, 2, 99]);
+    // GCP's MTU: TCP's segments, and UDP's datagrams, within it.
+    stack.configure(Some(&Lease {
+        mtu: Some(1460),
+        ..lease()
+    }));
+    assert_eq!(stack.interface().unwrap().mtu, 1460);
+    assert_eq!(stack.segment_limit(v4(peer)), 1420);
+    let sender = stack.open_udp();
+    let mut frames = Frames::default();
+    let mut send = |length: usize| {
+        stack.send_udp(
+            sender,
+            socket_address(peer, 7),
+            &[&vec![0; length]],
+            false,
+            0,
+            &mut frames,
+            &mut Vec::new(),
+        )
+    };
+    assert_eq!(send(1433), Err(Error::MessageTooLong));
+    assert_eq!(send(1432), Ok(1432));
+    // Without one, or the lease lost, the stack's.
+    stack.configure(Some(&lease()));
+    assert_eq!(stack.segment_limit(v4(peer)), SEGMENT_LIMIT);
+    stack.configure(Some(&Lease {
+        mtu: Some(1460),
+        ..lease()
+    }));
+    stack.configure(None);
+    assert_eq!(stack.interface().unwrap().mtu, crate::MTU);
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Send UDP datagrams to an echo server and check every reply: udp_echo.py ADDRESS [COUNT] [PORT].
+"""Send UDP datagrams to an echo server and check every reply: udp_echo.py ADDRESS [COUNT] [PORT] [MTU].
 
-Each datagram carries its sequence number and a payload of varying size, up to the largest that fits in one unfragmented frame, over IPv4 or, for an address with colons, IPv6; each must come back intact, from the server's address. Prints the round trips' median and 99th percentile, and exits with status 1 on any loss or mismatch.
+Each datagram carries its sequence number and a payload of varying size, up to the largest that fits in one unfragmented packet of the path's MTU, 1500 bytes unless given, over IPv4 or, for an address with colons, IPv6; each must come back intact, from the server's address. Prints the round trips' median and 99th percentile, and exits with status 1 on any loss or mismatch.
 """
 
 import socket
@@ -9,16 +9,17 @@ import statistics
 import sys
 import time
 
-# The largest payload in a 1500-byte frame, after IPv4's or IPv6's header and UDP's.
-LARGEST = {socket.AF_INET: 1472, socket.AF_INET6: 1452}
+# The headers before a payload: IPv4's or IPv6's, and UDP's.
+HEADERS = {socket.AF_INET: 28, socket.AF_INET6: 48}
 
 
 def main():
     address = sys.argv[1]
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
     port = int(sys.argv[3]) if len(sys.argv) > 3 else 7
+    mtu = int(sys.argv[4]) if len(sys.argv) > 4 else 1500
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    largest = LARGEST[family]
+    largest = mtu - HEADERS[family]
     client = socket.socket(family, socket.SOCK_DGRAM)
     client.settimeout(1.0)
     round_trips = []

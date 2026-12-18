@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot a base-kernel image in QEMU, Cloud Hypervisor or Firecracker: run.sh IMAGE [ARGUMENTS...]
-# Kernel parameters go in BASE_KERNEL_PARAMETERS (for example `env=GREETING=hello ip=10.77.0.2/24`). BASE_KERNEL_TAP names a multiqueue tap device to attach as a virtio-net device, with vhost-net under QEMU, and BASE_KERNEL_QUEUES queue pairs (by default one per CPU, and at least two, which a multiqueue tap device requires); under Firecracker, a tap device of one queue, for its device's one queue pair. Without it, BASE_KERNEL_USER_NETWORK, if set, attaches a virtio-net device to QEMU's user-mode network, which needs no privileges and assigns addresses by DHCP, with its value's options (such as `hostfwd=tcp:127.0.0.1:17007-:7`). BASE_KERNEL_MONITOR names a Unix socket for QEMU's monitor, through which `system_powerdown` presses the power button. Exits with the program's status, which QEMU's debug exit device reports; with BASE_KERNEL_DEBUG_EXIT=0, without the device, the program's exit powers the machine off through ACPI, and the script exits with QEMU's status, 0 for a clean power-off.
+# Kernel parameters go in BASE_KERNEL_PARAMETERS (for example `env=GREETING=hello ip=10.77.0.2/24`). BASE_KERNEL_TAP names a multiqueue tap device to attach as a virtio-net device, with vhost-net under QEMU, and BASE_KERNEL_QUEUES queue pairs (by default one per CPU, and at least two, which a multiqueue tap device requires); under Firecracker, a tap device of one queue, for its device's one queue pair. Without it, BASE_KERNEL_USER_NETWORK, if set, attaches a virtio-net device to QEMU's user-mode network, which needs no privileges and assigns addresses by DHCP, with its value's options (such as `hostfwd=tcp:127.0.0.1:17007-:7`). BASE_KERNEL_NET_OPTIONS adds QEMU's options to the tap's virtio-net device (such as `host_tso4=off`). BASE_KERNEL_MONITOR names a Unix socket for QEMU's monitor, through which `system_powerdown` presses the power button. Exits with the program's status, which QEMU's debug exit device reports; with BASE_KERNEL_DEBUG_EXIT=0, without the device, the program's exit powers the machine off through ACPI, and the script exits with QEMU's status, 0 for a clean power-off.
 set -uo pipefail
 image="$1"
 shift
@@ -91,7 +91,7 @@ if [ -n "${BASE_KERNEL_TAP:-}" ]; then
 	queues="${BASE_KERNEL_QUEUES:-$((cpus > 2 ? cpus : 2))}"
 	network=(
 		-netdev "tap,id=net0,ifname=$BASE_KERNEL_TAP,script=no,downscript=no,vhost=on,queues=$queues"
-		-device "virtio-net-pci,netdev=net0,disable-legacy=on,mq=on,vectors=$((2 * queues + 2))"
+		-device "virtio-net-pci,netdev=net0,disable-legacy=on,mq=on,vectors=$((2 * queues + 2))${BASE_KERNEL_NET_OPTIONS:+,$BASE_KERNEL_NET_OPTIONS}"
 	)
 elif [ -n "${BASE_KERNEL_USER_NETWORK+set}" ]; then
 	network=(
@@ -139,7 +139,10 @@ if [ "${BASE_KERNEL_BOOT:-pvh}" = uefi ]; then
 	boot=(
 		-drive "if=pflash,format=raw,readonly=on,file=$code"
 		-drive "if=pflash,format=raw,file=$nvram"
-		-drive "format=raw,file=$disk"
+		# On virtio-scsi, as GCP's persistent disks are.
+		-device virtio-scsi-pci,id=scsi0
+		-drive "if=none,id=disk0,format=raw,file=$disk"
+		-device scsi-hd,drive=disk0,bus=scsi0.0
 	)
 fi
 qemu-system-x86_64 \

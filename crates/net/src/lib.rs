@@ -59,6 +59,8 @@ pub struct Interface {
     pub address: Cidr,
     /// The router for destinations off the interface's network, if any.
     pub gateway: Option<ipv4::Address>,
+    /// The largest IPv4 packet the interface sends: `MTU`, or less, as DHCP may say.
+    pub mtu: usize,
 }
 
 impl Interface {
