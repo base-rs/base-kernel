@@ -46,8 +46,9 @@ if [ "$vmm" = firecracker ]; then
 	memory="${BASE_KERNEL_MEMORY:-512M}"
 	case "$memory" in
 	*[!0-9MG]* | [MG]* | *[MG]?* | "") memory=bad ;;
-	*G) memory=$((${memory%G} * 1024)) ;;
-	*M) memory=${memory%M} ;;
+	*G) memory=$((10#${memory%G} * 1024)) ;;
+	*M) memory=$((10#${memory%M})) ;;
+	*) memory=$((10#$memory)) ;;
 	esac
 	if [ "$memory" = bad ]; then
 		echo "base-kernel: BASE_KERNEL_MEMORY=${BASE_KERNEL_MEMORY:-} is not whole megabytes or gigabytes (512M, 2G) for Firecracker" >&2
@@ -75,6 +76,11 @@ if [ "$vmm" = firecracker ]; then
 	# Errors alone: its warnings include one for every exit, at the debug exit device's port, which it does not have.
 	"${BASE_KERNEL_FIRECRACKER:-firecracker}" --no-api --enable-pci --config-file "$config" --level Error | tee "$output"
 	report_status "$output" Firecracker
+fi
+# Every other monitor's block exits: reaching here otherwise is a misspelt monitor, or a block that failed, which must not quietly run QEMU instead.
+if [ "$vmm" != qemu ]; then
+	echo "base-kernel: no such virtual machine monitor, or it could not be configured: $vmm (qemu, cloud-hypervisor or firecracker)" >&2
+	exit 125
 fi
 network=()
 if [ -n "${BASE_KERNEL_TAP:-}" ]; then

@@ -7,6 +7,7 @@
 
 use crate::arch::{halt, outb, outl};
 use crate::{console, power, time};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const DEBUG_EXIT_PORT: u16 = 0xF4;
 const I8042_COMMAND: u16 = 0x64;
@@ -15,6 +16,9 @@ const I8042_RESET: u8 = 0xFE;
 const SOFT_OFF_WAIT: u64 = 100_000_000;
 const SOFT_OFF_SPINS: u32 = 100_000_000;
 
+/// Whether a thread has begun to exit, and its status been reported.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
 /// The status reported for a CPU exception.
 pub const FAULT_STATUS: i32 = 70;
 
@@ -22,10 +26,13 @@ pub const FAULT_STATUS: i32 = 70;
 pub const ABORT_STATUS: i32 = 71;
 
 pub fn exit(status: i32) -> ! {
-    console::print_regardless(format_args!("base-kernel: exit status {status}\n"));
-    outl(DEBUG_EXIT_PORT, (status as u32).wrapping_add(1));
+    // The first exit's status stands: another thread may exit, panic or fault while this one waits for soft-off. Later ones only stop the machine, so that a fault within this exit still does.
+    if !EXITING.swap(true, Ordering::AcqRel) {
+        console::print_regardless(format_args!("base-kernel: exit status {status}\n"));
+        outl(DEBUG_EXIT_PORT, (status as u32).wrapping_add(1));
+    }
     power::off();
-    // Entering soft-off need not take effect at once: give it a while, bounded in spins too, since an exit before the clock is calibrated finds no time passing.
+    // Entering soft-off need not take effect at once: give it a while, bounded in spins too, since an exit before the clock is calibrated finds no time passing, and then waits the spins out, a few seconds.
     let deadline = time::monotonic_nanoseconds().saturating_add(SOFT_OFF_WAIT);
     for _ in 0..SOFT_OFF_SPINS {
         if time::monotonic_nanoseconds() >= deadline {
