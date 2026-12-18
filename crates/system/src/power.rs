@@ -3,7 +3,7 @@
 
 //! ACPI power management with fixed hardware: the power button, which raises `SIGTERM`, and soft-off (S5), which `exit` enters, so that the machine stops when the program does.
 //!
-//! The FADT names the PM1 registers and the SCI's interrupt; the DSDT's `\_S5` package, the sleep types that soft-off writes. Hardware-reduced ACPI, whose power button is a device that AML methods drive, is not supported: there, the button does nothing, and `exit` halts.
+//! The FADT names the PM1 registers and the SCI's interrupt; the DSDT's `\_S5` package, the sleep types that soft-off writes. With hardware-reduced ACPI, as Cloud Hypervisor's, soft-off writes the sleep type to the FADT's sleep control register instead; its power button, a device that AML methods drive, is not supported, and does nothing.
 
 use crate::acpi::{self, Fadt};
 use crate::arch::ioapic::{self, Trigger};
@@ -45,11 +45,15 @@ pub fn init() {
         })
     });
     let Some(Power { fadt, soft_off }) = power else {
-        kprintln!("base-kernel: power: no fixed-hardware ACPI; the power button does nothing");
+        kprintln!("base-kernel: power: no ACPI power management; the power button does nothing");
         return;
     };
     if soft_off.is_none() {
         kprintln!("base-kernel: power: no \\_S5 in the DSDT; exiting halts");
+    }
+    if fadt.sleep_control.is_some() {
+        kprintln!("base-kernel: power: hardware-reduced ACPI; the power button does nothing");
+        return;
     }
     if inw(fadt.pm1a_control) & SCI_ENABLED == 0 && fadt.smi_command != 0 && fadt.acpi_enable != 0 {
         outb(fadt.smi_command, fadt.acpi_enable);
@@ -128,6 +132,11 @@ pub fn off() {
     else {
         return;
     };
+    // Hardware-reduced: the sleep type and sleep enable, at once (ACPI 6, section 4.8.3.7).
+    if let Some(control) = fadt.sleep_control {
+        control.write((a & 7) << 2 | 1 << 5);
+        return;
+    }
     // As ACPICA does: clear waking, then write the sleep types, and then sleep enable with them, to PM1a and then PM1b.
     for event in blocks(fadt) {
         outw(event, WAKE);

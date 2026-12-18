@@ -244,11 +244,33 @@ pub struct Fadt {
     pub gpe1_length: u8,
     /// Whether the power button is the fixed-feature one, rather than a device that AML methods drive.
     pub fixed_power_button: bool,
+    /// For hardware-reduced ACPI, which has no PM1 blocks, the sleep control register, which soft-off writes instead.
+    pub sleep_control: Option<Register>,
     /// The DSDT's address.
     pub dsdt: u64,
 }
 
-/// The FADT, if ACPI has one with fixed-hardware power management in I/O space; `None` for hardware-reduced ACPI, which drives power through AML.
+/// A register a generic address names: in I/O space, or in memory, which the identity map covers below 4 GiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Register {
+    Port(u16),
+    Memory(u64),
+}
+
+impl Register {
+    /// Write a byte to it.
+    pub fn write(self, value: u8) {
+        match self {
+            Register::Port(port) => crate::arch::outb(port, value),
+            // SAFETY: A register ACPI names, below 4 GiB, which the identity map covers.
+            Register::Memory(address) => unsafe {
+                core::ptr::write_volatile(address as *mut u8, value)
+            },
+        }
+    }
+}
+
+/// The FADT, if ACPI has one with fixed-hardware power management in I/O space, or hardware-reduced ACPI with a sleep control register; `None` otherwise.
 pub fn fadt() -> Option<Fadt> {
     let table = find(b"FACP")?;
     // SAFETY: Fields within the FADT's length, which is checked for the extended ones.
@@ -267,9 +289,16 @@ pub fn fadt() -> Option<Fadt> {
         let flags = double(112);
         const FLAG_POWER_BUTTON: u32 = 1 << 4;
         const FLAG_HARDWARE_REDUCED: u32 = 1 << 20;
-        if length >= 116 && flags & FLAG_HARDWARE_REDUCED != 0 {
-            return None;
-        }
+        let hardware_reduced = length >= 116 && flags & FLAG_HARDWARE_REDUCED != 0;
+        // The sleep control register's generic address (ACPI 5.0): its address space, then its address; I/O (1) or memory (0) below 4 GiB.
+        let sleep_control = (hardware_reduced && length >= 256)
+            .then(|| (byte(244), quad(248)))
+            .and_then(|(space, address)| match (space, address) {
+                (_, 0) => None,
+                (1, port) if port <= 0xFFFF => Some(Register::Port(port as u16)),
+                (0, address) if address < 1 << 32 => Some(Register::Memory(address)),
+                _ => None,
+            });
         // The extended block's address if it is in I/O space (address space 1) and nonzero, which supersedes the 32-bit one.
         let block = |legacy: u64, extended: u64| -> u16 {
             match quad(extended + 4) {
@@ -290,12 +319,16 @@ pub fn fadt() -> Option<Fadt> {
             gpe0_length: byte(92),
             gpe1: double(84) as u16,
             gpe1_length: byte(93),
-            fixed_power_button: flags & FLAG_POWER_BUTTON == 0,
+            fixed_power_button: flags & FLAG_POWER_BUTTON == 0 && !hardware_reduced,
+            sleep_control,
             dsdt: match quad(140) {
                 0 => u64::from(double(40)),
                 address => address,
             },
         };
+        if hardware_reduced {
+            return sleep_control.is_some().then_some(fadt);
+        }
         (fadt.pm1a_event != 0 && fadt.pm1a_control != 0).then_some(fadt)
     }
 }

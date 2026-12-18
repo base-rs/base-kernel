@@ -1,10 +1,35 @@
 #!/usr/bin/env bash
-# Boot a base-kernel image in QEMU: run.sh IMAGE [ARGUMENTS...]
+# Boot a base-kernel image in QEMU, or Cloud Hypervisor: run.sh IMAGE [ARGUMENTS...]
 # Kernel parameters go in BASE_KERNEL_PARAMETERS (for example `env=GREETING=hello ip=10.77.0.2/24`). BASE_KERNEL_TAP names a multiqueue tap device to attach as a virtio-net device, with vhost-net and BASE_KERNEL_QUEUES queue pairs (by default one per CPU, and at least two, which a multiqueue tap device requires). Without it, BASE_KERNEL_USER_NETWORK, if set, attaches a virtio-net device to QEMU's user-mode network, which needs no privileges and assigns addresses by DHCP, with its value's options (such as `hostfwd=tcp:127.0.0.1:17007-:7`). BASE_KERNEL_MONITOR names a Unix socket for QEMU's monitor, through which `system_powerdown` presses the power button. Exits with the program's status, which QEMU's debug exit device reports; with BASE_KERNEL_DEBUG_EXIT=0, without the device, the program's exit powers the machine off through ACPI, and the script exits with QEMU's status, 0 for a clean power-off.
 set -uo pipefail
 image="$1"
 shift
 cpus="${BASE_KERNEL_CPUS:-1}"
+# Cloud Hypervisor (BASE_KERNEL_VMM=cloud-hypervisor, its binary BASE_KERNEL_CLOUD_HYPERVISOR or `cloud-hypervisor`): the same PVH image, with its virtio-net device on BASE_KERNEL_TAP; it has no debug exit device and no user-mode network, so the status is the one the kernel prints as it exits.
+if [ "${BASE_KERNEL_VMM:-qemu}" = cloud-hypervisor ]; then
+	network=()
+	if [ -n "${BASE_KERNEL_TAP:-}" ]; then
+		queues="${BASE_KERNEL_QUEUES:-$((cpus > 2 ? cpus : 2))}"
+		network=(--net "tap=$BASE_KERNEL_TAP,mac=52:54:00:12:34:56,num_queues=$((2 * queues))")
+	elif [ -n "${BASE_KERNEL_USER_NETWORK+set}" ]; then
+		echo "base-kernel: Cloud Hypervisor has no user-mode network; use BASE_KERNEL_TAP" >&2
+		exit 125
+	fi
+	output=$(mktemp)
+	trap 'rm -f "$output"' EXIT
+	"${BASE_KERNEL_CLOUD_HYPERVISOR:-cloud-hypervisor}" \
+		--kernel "$image" --cmdline "${BASE_KERNEL_PARAMETERS:-} -- $*" \
+		--cpus "boot=$cpus" --memory "size=${BASE_KERNEL_MEMORY:-512M}" \
+		--serial tty --console off \
+		"${network[@]}" | tee "$output"
+	status=$(tr -d '\r' <"$output" | sed -n 's/^base-kernel: exit status \(-\{0,1\}[0-9][0-9]*\)$/\1/p' | tail -1)
+	if [ -z "$status" ]; then
+		echo "base-kernel: Cloud Hypervisor exited without the program exiting" >&2
+		exit 125
+	fi
+	# Of eight bits, as a process's status on Linux: -1 is 255.
+	exit $((status & 255))
+fi
 network=()
 if [ -n "${BASE_KERNEL_TAP:-}" ]; then
 	queues="${BASE_KERNEL_QUEUES:-$((cpus > 2 ? cpus : 2))}"
