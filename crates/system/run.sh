@@ -1,19 +1,32 @@
 #!/usr/bin/env bash
-# Boot a base-kernel image in QEMU, or Cloud Hypervisor: run.sh IMAGE [ARGUMENTS...]
+# Boot a base-kernel image in QEMU, Cloud Hypervisor or Firecracker: run.sh IMAGE [ARGUMENTS...]
 # Kernel parameters go in BASE_KERNEL_PARAMETERS (for example `env=GREETING=hello ip=10.77.0.2/24`). BASE_KERNEL_TAP names a multiqueue tap device to attach as a virtio-net device, with vhost-net and BASE_KERNEL_QUEUES queue pairs (by default one per CPU, and at least two, which a multiqueue tap device requires). Without it, BASE_KERNEL_USER_NETWORK, if set, attaches a virtio-net device to QEMU's user-mode network, which needs no privileges and assigns addresses by DHCP, with its value's options (such as `hostfwd=tcp:127.0.0.1:17007-:7`). BASE_KERNEL_MONITOR names a Unix socket for QEMU's monitor, through which `system_powerdown` presses the power button. Exits with the program's status, which QEMU's debug exit device reports; with BASE_KERNEL_DEBUG_EXIT=0, without the device, the program's exit powers the machine off through ACPI, and the script exits with QEMU's status, 0 for a clean power-off.
 set -uo pipefail
 image="$1"
 shift
 cpus="${BASE_KERNEL_CPUS:-1}"
+# Exit with the program's status as the kernel printed it in OUTPUT, for monitors without a debug exit device, or 125 if it did not, as when MONITOR failed.
+report_status() {
+	local output="$1" monitor="$2" status
+	status=$(tr -d '\r' <"$output" | sed -n 's/^base-kernel: exit status \(-\{0,1\}[0-9][0-9]*\)$/\1/p' | tail -1)
+	if [ -z "$status" ]; then
+		echo "base-kernel: $monitor exited without the program exiting" >&2
+		exit 125
+	fi
+	# Of eight bits, as a process's status on Linux: -1 is 255.
+	exit $((status & 255))
+}
+vmm="${BASE_KERNEL_VMM:-qemu}"
+if [ "$vmm" != qemu ] && [ -z "${BASE_KERNEL_TAP:-}" ] && [ -n "${BASE_KERNEL_USER_NETWORK+set}" ]; then
+	echo "base-kernel: $vmm has no user-mode network; use BASE_KERNEL_TAP" >&2
+	exit 125
+fi
 # Cloud Hypervisor (BASE_KERNEL_VMM=cloud-hypervisor, its binary BASE_KERNEL_CLOUD_HYPERVISOR or `cloud-hypervisor`): the same PVH image, with its virtio-net device on BASE_KERNEL_TAP; it has no debug exit device and no user-mode network, so the status is the one the kernel prints as it exits.
-if [ "${BASE_KERNEL_VMM:-qemu}" = cloud-hypervisor ]; then
+if [ "$vmm" = cloud-hypervisor ]; then
 	network=()
 	if [ -n "${BASE_KERNEL_TAP:-}" ]; then
 		queues="${BASE_KERNEL_QUEUES:-$((cpus > 2 ? cpus : 2))}"
 		network=(--net "tap=$BASE_KERNEL_TAP,mac=52:54:00:12:34:56,num_queues=$((2 * queues))")
-	elif [ -n "${BASE_KERNEL_USER_NETWORK+set}" ]; then
-		echo "base-kernel: Cloud Hypervisor has no user-mode network; use BASE_KERNEL_TAP" >&2
-		exit 125
 	fi
 	output=$(mktemp)
 	trap 'rm -f "$output"' EXIT
@@ -22,13 +35,36 @@ if [ "${BASE_KERNEL_VMM:-qemu}" = cloud-hypervisor ]; then
 		--cpus "boot=$cpus" --memory "size=${BASE_KERNEL_MEMORY:-512M}" \
 		--serial tty --console off \
 		"${network[@]}" | tee "$output"
-	status=$(tr -d '\r' <"$output" | sed -n 's/^base-kernel: exit status \(-\{0,1\}[0-9][0-9]*\)$/\1/p' | tail -1)
-	if [ -z "$status" ]; then
-		echo "base-kernel: Cloud Hypervisor exited without the program exiting" >&2
-		exit 125
+	report_status "$output" "Cloud Hypervisor"
+fi
+# Firecracker (BASE_KERNEL_VMM=firecracker, its binary BASE_KERNEL_FIRECRACKER or `firecracker`): the same PVH image, its devices on PCI (`--enable-pci`), with a single-queue virtio-net device on BASE_KERNEL_TAP, which must not be a multiqueue tap device; it stops when the kernel resets the machine, having printed the status.
+if [ "$vmm" = firecracker ]; then
+	output=$(mktemp)
+	config=$(mktemp)
+	trap 'rm -f "$output" "$config"' EXIT
+	memory="${BASE_KERNEL_MEMORY:-512M}"
+	case "$memory" in
+	*G) memory=$((${memory%G} * 1024)) ;;
+	*M) memory=${memory%M} ;;
+	esac
+	# Firecracker panics on a command line that begins with a space; and the line goes in JSON.
+	cmdline="${BASE_KERNEL_PARAMETERS:-} -- $*"
+	cmdline="${cmdline#"${cmdline%%[! ]*}"}"
+	cmdline=$(sed 's/[\\"]/\\&/g' <<<"$cmdline")
+	interfaces="[]"
+	if [ -n "${BASE_KERNEL_TAP:-}" ]; then
+		interfaces='[{"iface_id": "eth0", "host_dev_name": "'"$BASE_KERNEL_TAP"'", "guest_mac": "52:54:00:12:34:56"}]'
 	fi
-	# Of eight bits, as a process's status on Linux: -1 is 255.
-	exit $((status & 255))
+	cat >"$config" <<-EOF
+		{
+		  "boot-source": {"kernel_image_path": "$(realpath "$image")", "boot_args": "$cmdline"},
+		  "machine-config": {"vcpu_count": $cpus, "mem_size_mib": $memory},
+		  "drives": [],
+		  "network-interfaces": $interfaces
+		}
+	EOF
+	"${BASE_KERNEL_FIRECRACKER:-firecracker}" --no-api --enable-pci --config-file "$config" --level Warn | tee "$output"
+	report_status "$output" Firecracker
 fi
 network=()
 if [ -n "${BASE_KERNEL_TAP:-}" ]; then

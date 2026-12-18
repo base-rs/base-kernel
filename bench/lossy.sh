@@ -7,7 +7,10 @@ cd "$(dirname "$0")/.."
 profile="${1:-}"
 tap=bklossy0
 ip link set lo up
-ip tuntap add dev "$tap" mode tap multi_queue
+# Firecracker's device has one queue pair, and opens a tap device of one queue.
+queues=multi_queue
+[ "${BASE_KERNEL_VMM:-}" != firecracker ] || queues=""
+ip tuntap add dev "$tap" mode tap $queues
 ip addr add 10.79.0.1/24 dev "$tap"
 ip link set "$tap" up
 log=$(mktemp)
