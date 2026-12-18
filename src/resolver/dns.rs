@@ -206,13 +206,16 @@ impl NameResolver for Dns {
                 })
                 .collect();
             let server = SocketAddr::new(*server, dns::PORT);
-            // Answered when each query has its answer, of whatever outcome: not merely as many datagrams, which a duplicate or a spoofed reply would make.
+            // How many of the queries have their answer, of whatever outcome: not merely as many datagrams, which a duplicate or a spoofed reply would make.
             let answered = |datagrams: &[Vec<u8>]| {
-                pending.iter().all(|&(index, id)| {
-                    datagrams
-                        .iter()
-                        .any(|datagram| dns::parse(datagram, id, name, kinds[index]).is_some())
-                })
+                pending
+                    .iter()
+                    .filter(|&&(index, id)| {
+                        datagrams
+                            .iter()
+                            .any(|datagram| dns::parse(datagram, id, name, kinds[index]).is_some())
+                    })
+                    .count()
             };
             match network
                 .exchange(server, &queries, &answered, TIMEOUT, cancellation)

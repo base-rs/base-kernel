@@ -52,12 +52,12 @@ pub trait ResolverNetwork: Send + Sync {
     /// Whether the host has an IPv4 address, and a global IPv6 address, with which to reach beyond itself.
     fn configured(&self) -> (bool, bool);
 
-    /// Send each of `queries` to `server`, from a UDP socket of its own, on a random ephemeral port, then gather the datagrams that `server` sends back, until `answered` says that those gathered answer every query, or `timeout` has passed. Datagrams from elsewhere are ignored.
+    /// Send each of `queries` to `server`, from a UDP socket of its own, on a random ephemeral port, then gather the datagrams that `server` sends back, until those gathered answer every query, or `timeout` has passed. `answered` says how many of the queries those gathered answer: a datagram is kept only if it raises the count, so that duplicates, and replies that answer nothing, are neither kept nor end the wait. Datagrams from elsewhere are ignored.
     fn exchange<'a>(
         &'a self,
         server: SocketAddr,
         queries: &'a [Vec<u8>],
-        answered: &'a (dyn Fn(&[Vec<u8>]) -> bool + Sync),
+        answered: &'a (dyn Fn(&[Vec<u8>]) -> usize + Sync),
         timeout: Duration,
         cancellation: &'a Cancellation,
     ) -> Exchange<'a>;

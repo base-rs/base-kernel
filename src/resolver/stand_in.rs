@@ -91,7 +91,7 @@ impl ResolverNetwork for StandIn {
         &'a self,
         server: SocketAddr,
         queries: &'a [Vec<u8>],
-        answered: &'a (dyn Fn(&[Vec<u8>]) -> bool + Sync),
+        answered: &'a (dyn Fn(&[Vec<u8>]) -> usize + Sync),
         timeout: Duration,
         _: &'a Cancellation,
     ) -> Exchange<'a> {
@@ -99,7 +99,9 @@ impl ResolverNetwork for StandIn {
         self.asked.lock().unwrap().push(Asked {
             server,
             queries: queries.to_vec(),
-            answered: replies.as_deref().is_ok_and(answered),
+            answered: replies
+                .as_deref()
+                .is_ok_and(|replies| answered(replies) == queries.len()),
             timeout,
         });
         Box::pin(std::future::ready(replies))

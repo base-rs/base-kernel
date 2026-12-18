@@ -26,14 +26,14 @@ pub(super) struct Timers {
 }
 
 impl Timers {
-    /// Wake `waker` at `deadline`, in place of any earlier registration of the same task. Returns whether this is now the earliest deadline, so that a driver should park again for it.
+    /// Wake `waker` at `deadline`, in place of any earlier registration of the same task. Returns whether this is earlier than every deadline before, the task's own included, so that the drivers should park again for it: registering the same deadline again wakes none.
     fn wake_at(&self, deadline: u64, waker: &Waker) -> bool {
         let mut waiting = self
             .waiting
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        waiting.retain(|(_, waiting)| !waiting.will_wake(waker));
         let earliest = waiting.iter().all(|&(other, _)| deadline < other);
+        waiting.retain(|(_, waiting)| !waiting.will_wake(waker));
         waiting.push((deadline, waker.clone()));
         earliest
     }
@@ -144,7 +144,7 @@ impl KernelNetwork<'_> {
         &self,
         server: SocketAddr,
         queries: &[Vec<u8>],
-        answered: &(dyn Fn(&[Vec<u8>]) -> bool + Sync),
+        answered: &(dyn Fn(&[Vec<u8>]) -> usize + Sync),
         timeout: Duration,
         cancellation: &Cancellation,
     ) -> OperationResult<Vec<Vec<u8>>> {
@@ -164,7 +164,9 @@ impl KernelNetwork<'_> {
             .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
         let watched = !cancellation.is_never();
         let mut cancelled = pin!(cancellation.cancelled());
+        // At most a datagram for each query: one is kept only if it answers a query that those before did not.
         let mut received = Vec::new();
+        let mut count = 0;
         poll_fn(|context| {
             if let Err(error) = self.core.check_open() {
                 return Poll::Ready(Err(error.into()));
@@ -176,6 +178,12 @@ impl KernelNetwork<'_> {
                     match stack.take_received(socket) {
                         Ok(Some(datagram)) if datagram.source == server => {
                             received.push(datagram.payload);
+                            let now = answered(&received);
+                            if now > count {
+                                count = now;
+                            } else {
+                                received.pop();
+                            }
                         }
                         // From elsewhere: not an answer.
                         Ok(Some(_)) => {}
@@ -183,7 +191,7 @@ impl KernelNetwork<'_> {
                         Err(error) => return Err(io_error(error)),
                     }
                 }
-                if answered(&received) {
+                if count >= queries.len() {
                     return Ok(true);
                 }
                 // A datagram that came since is taken by the next poll.
@@ -246,7 +254,7 @@ impl ResolverNetwork for KernelNetwork<'_> {
         &'a self,
         server: SocketAddr,
         queries: &'a [Vec<u8>],
-        answered: &'a (dyn Fn(&[Vec<u8>]) -> bool + Sync),
+        answered: &'a (dyn Fn(&[Vec<u8>]) -> usize + Sync),
         timeout: Duration,
         cancellation: &'a Cancellation,
     ) -> Exchange<'a> {
