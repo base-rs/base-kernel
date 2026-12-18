@@ -17,6 +17,10 @@ report_status() {
 	exit $((status & 255))
 }
 vmm="${BASE_KERNEL_VMM:-qemu}"
+if [ "$vmm" != qemu ] && [ "${BASE_KERNEL_BOOT:-pvh}" != pvh ]; then
+	echo "base-kernel: $vmm boots images by PVH alone; BASE_KERNEL_BOOT=${BASE_KERNEL_BOOT} is for QEMU" >&2
+	exit 125
+fi
 if [ "$vmm" != qemu ] && [ -z "${BASE_KERNEL_TAP:-}" ] && [ -n "${BASE_KERNEL_USER_NETWORK+set}" ]; then
 	echo "base-kernel: $vmm has no user-mode network; use BASE_KERNEL_TAP" >&2
 	exit 125
@@ -102,14 +106,49 @@ fi
 if [ -n "${BASE_KERNEL_MONITOR:-}" ]; then
 	devices+=(-monitor "unix:$BASE_KERNEL_MONITOR,server,nowait")
 fi
+# Booting: by PVH, QEMU loading the image itself; or, with BASE_KERNEL_BOOT=uefi, as the clouds boot, through UEFI firmware (OVMF, from BASE_KERNEL_OVMF_CODE and BASE_KERNEL_OVMF_VARS, or where distributions install it) from a disk image that base-kernel's loader starts the image from (crates/boot, crates/image).
+boot=(-kernel "$image" -append "${BASE_KERNEL_PARAMETERS:-} -- $*")
+if [ "${BASE_KERNEL_BOOT:-pvh}" = uefi ]; then
+	code="${BASE_KERNEL_OVMF_CODE:-}" variables="${BASE_KERNEL_OVMF_VARS:-}"
+	if [ -z "$code" ]; then
+		for candidate in /usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd \
+			/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd \
+			/usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd \
+			/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd; do
+			if [ -r "${candidate%%:*}" ] && [ -r "${candidate#*:}" ]; then
+				code="${candidate%%:*}" variables="${candidate#*:}"
+				break
+			fi
+		done
+	fi
+	if [ -z "$code" ] || [ -z "$variables" ]; then
+		echo "base-kernel: no OVMF firmware found; set BASE_KERNEL_OVMF_CODE and BASE_KERNEL_OVMF_VARS" >&2
+		exit 125
+	fi
+	root="$(cd "$(dirname "$0")/../.." && pwd)"
+	# Wherever Cargo builds, as its configuration may say.
+	target=$("${CARGO:-cargo}" metadata --format-version 1 --no-deps --manifest-path "$root/Cargo.toml" | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+	disk=$(mktemp)
+	nvram=$(mktemp)
+	trap 'rm -f "$disk" "$nvram"' EXIT
+	cp "$variables" "$nvram"
+	"${CARGO:-cargo}" build -q --manifest-path "$root/Cargo.toml" -p base-kernel-boot --target x86_64-unknown-uefi || exit 125
+	"${CARGO:-cargo}" run -q --manifest-path "$root/Cargo.toml" -p base-kernel-image -- \
+		--loader "$target/x86_64-unknown-uefi/debug/base-kernel-boot.efi" --kernel "$image" \
+		--command-line "${BASE_KERNEL_PARAMETERS:-} -- $*" --output "$disk" || exit 125
+	boot=(
+		-drive "if=pflash,format=raw,readonly=on,file=$code"
+		-drive "if=pflash,format=raw,file=$nvram"
+		-drive "format=raw,file=$disk"
+	)
+fi
 qemu-system-x86_64 \
 	-machine q35 -accel kvm -cpu host \
 	-smp "$cpus" -m "${BASE_KERNEL_MEMORY:-512M}" \
 	-display none -serial stdio -no-reboot \
 	"${devices[@]}" \
 	"${network[@]}" \
-	-kernel "$image" \
-	-append "${BASE_KERNEL_PARAMETERS:-} -- $*"
+	"${boot[@]}"
 status=$?
 if [ "${BASE_KERNEL_DEBUG_EXIT:-1}" = 0 ]; then
 	exit "$status"

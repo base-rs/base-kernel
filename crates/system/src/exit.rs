@@ -20,9 +20,9 @@ const SOFT_OFF_SPINS: u32 = 100_000_000;
 static EXITING: AtomicBool = AtomicBool::new(false);
 static REPORTED: AtomicBool = AtomicBool::new(false);
 
-/// Wait until `done`, or `SOFT_OFF_WAIT` has passed, bounded in spins too, since an exit before the clock is calibrated finds no time passing, and then waits the spins out, a few seconds.
-fn wait_until(done: impl Fn() -> bool) {
-    let deadline = time::monotonic_nanoseconds().saturating_add(SOFT_OFF_WAIT);
+/// Wait until `done`, or `wait` nanoseconds have passed, bounded in spins too, since an exit before the clock is calibrated finds no time passing, and then waits the spins out, a few seconds.
+fn wait_until(wait: u64, done: impl Fn() -> bool) {
+    let deadline = time::monotonic_nanoseconds().saturating_add(wait);
     for _ in 0..SOFT_OFF_SPINS {
         if done() || time::monotonic_nanoseconds() >= deadline {
             return;
@@ -40,7 +40,8 @@ pub const ABORT_STATUS: i32 = 71;
 pub fn exit(status: i32) -> ! {
     // The first exit's status stands: another thread may exit, panic or fault while this one reports, or waits for soft-off. Later ones wait for the report, so as not to stop the machine before it, and then stop the machine, a while later at most, so that a fault within the first exit still does.
     if EXITING.swap(true, Ordering::AcqRel) {
-        wait_until(|| REPORTED.load(Ordering::Acquire));
+        // Twice as long as the reporter may wait for the console, so as to outlast it.
+        wait_until(2 * SOFT_OFF_WAIT, || REPORTED.load(Ordering::Acquire));
     } else {
         console::print_regardless(format_args!("base-kernel: exit status {status}\n"));
         outl(DEBUG_EXIT_PORT, (status as u32).wrapping_add(1));
@@ -48,7 +49,7 @@ pub fn exit(status: i32) -> ! {
     }
     power::off();
     // Entering soft-off need not take effect at once: give it a while.
-    wait_until(|| false);
+    wait_until(SOFT_OFF_WAIT, || false);
     // Said, so that a restart in a serial log is explained, and so that `test.sh` can tell soft-off from the reset that follows it.
     console::print_regardless(format_args!(
         "base-kernel: soft-off did not stop the machine; resetting it\n"

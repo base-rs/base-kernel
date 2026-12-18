@@ -246,7 +246,40 @@ dns_check() {
 	done
 }
 
-# monitor_check NAME VMM VARIABLE: under another virtual machine monitor, where one is found (its binary in VARIABLE, or VMM on the PATH): exit statuses, which the kernel prints there, and IPv6 and DNS through its virtio-net device, on a tap device in a user and network namespace (bench/ipv6.sh, bench/dns.sh).
+# platform_check NAME QUEUES [VARIABLE=VALUE...]: on another platform, which the environment given selects: exit statuses, and IPv6 and DNS through its virtio-net device, on a tap device of QUEUES (`multi_queue`, or none) in a user and network namespace (bench/ipv6.sh, bench/dns.sh).
+platform_check() {
+	local name="$1" queues="$2"
+	shift 2
+	local output
+	for example in "0 hello" "70 overflow"; do
+		local expected="${example%% *}" program="${example#* }"
+		output=$(env "$@" BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} -p base-kernel-system --example "$program" 2>&1 </dev/null)
+		local actual=$?
+		if [ "$actual" -eq "$expected" ]; then
+			echo "ok   $name: $program on 2 CPUs: status $actual"
+		else
+			echo "FAIL $name: $program on 2 CPUs: status $actual, expected $expected"
+			tail -20 <<<"$output" | sed 's/^/     /'
+			failures=$((failures + 1))
+		fi
+	done
+	local probe="ip tuntap add dev probe mode tap $queues && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ]"
+	if ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
+		echo "skip $name's network: no user namespaces, tap devices, IPv6 or KVM"
+		return
+	fi
+	for check in "ipv6.sh" "ipv6.sh fixed" "dns.sh"; do
+		if output=$(env "$@" timeout 300 unshare -rn ./bench/$check ${PROFILE:-} 2>&1); then
+			echo "ok   $name: $check: $(tail -1 <<<"$output" | cut -c1-80)"
+		else
+			echo "FAIL $name: $check ($* unshare -rn bench/$check ${PROFILE:-})"
+			tail -20 <<<"$output" | sed 's/^/     /'
+			failures=$((failures + 1))
+		fi
+	done
+}
+
+# monitor_check NAME VMM VARIABLE: the platform checks under another virtual machine monitor, where one is found (its binary in VARIABLE, or VMM on the PATH).
 monitor_check() {
 	local name="$1" vmm="$2" variable="$3"
 	local binary="${!variable:-$(command -v "$vmm" || true)}"
@@ -254,38 +287,52 @@ monitor_check() {
 		echo "skip $name: none found ($variable)"
 		return
 	fi
-	export BASE_KERNEL_VMM="$vmm" "$variable"="$binary"
-	local output
-	for example in "0 hello" "70 overflow"; do
-		set -- $example
-		output=$(BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} -p base-kernel-system --example "$2" 2>&1 </dev/null)
-		local actual=$?
-		if [ "$actual" -eq "$1" ]; then
-			echo "ok   $name: $2 on 2 CPUs: status $actual"
-		else
-			echo "FAIL $name: $2 on 2 CPUs: status $actual, expected $1"
-			tail -20 <<<"$output" | sed 's/^/     /'
-			failures=$((failures + 1))
-		fi
-	done
-	# The tap devices the harnesses make: of one queue for Firecracker, multiqueue otherwise.
+	# Firecracker's device has one queue pair, and its harnesses' tap devices one queue.
 	local queues=multi_queue
 	[ "$vmm" != firecracker ] || queues=""
-	local probe="ip tuntap add dev probe mode tap $queues && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ]"
-	if ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
-		echo "skip $name's network: no user namespaces, tap devices, IPv6 or KVM"
-	else
-		for check in "ipv6.sh" "ipv6.sh fixed" "dns.sh"; do
-			if output=$(timeout 300 unshare -rn ./bench/$check ${PROFILE:-} 2>&1); then
-				echo "ok   $name: $check: $(tail -1 <<<"$output" | cut -c1-80)"
-			else
-				echo "FAIL $name: $check (BASE_KERNEL_VMM=$vmm $variable=$binary unshare -rn bench/$check ${PROFILE:-})"
-				tail -20 <<<"$output" | sed 's/^/     /'
-				failures=$((failures + 1))
-			fi
-		done
+	platform_check "$name" "$queues" BASE_KERNEL_VMM="$vmm" "$variable=$binary"
+}
+
+# uefi_check: the platform checks booting as the clouds do, through UEFI firmware (OVMF) from a disk image with base-kernel's loader, where OVMF is found.
+uefi_check() {
+	# Where run.sh looks.
+	local pair found=""
+	for pair in "${BASE_KERNEL_OVMF_CODE:-}:${BASE_KERNEL_OVMF_VARS:-}" /usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd \
+		/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd \
+		/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd; do
+		[ -r "${pair%%:*}" ] && [ -r "${pair#*:}" ] && found=yes
+	done
+	if [ -z "$found" ]; then
+		echo "skip UEFI: no OVMF firmware (BASE_KERNEL_OVMF_CODE, BASE_KERNEL_OVMF_VARS)"
+		return
 	fi
-	unset BASE_KERNEL_VMM "$variable"
+	platform_check UEFI multi_queue BASE_KERNEL_BOOT=uefi
+}
+
+# image_check: make a disk image of `hello` (crates/image), and check its partition with `fsck.fat`, where it is found, as firmware and other tools would read it.
+image_check() {
+	if ! command -v fsck.fat >/dev/null; then
+		echo "skip disk image: no fsck.fat"
+		return
+	fi
+	local directory output target profile=debug
+	directory=$(mktemp -d)
+	[ -z "${PROFILE:-}" ] || profile=release
+	target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+	if output=$(cargo build -q ${PROFILE:-} --target x86_64-unknown-hermit -p base-kernel-system --example hello 2>&1 &&
+		cargo build -q -p base-kernel-boot --target x86_64-unknown-uefi 2>&1 &&
+		cargo run -q -p base-kernel-image -- --loader "$target/x86_64-unknown-uefi/debug/base-kernel-boot.efi" \
+			--kernel "$target/x86_64-unknown-hermit/$profile/examples/hello" \
+			--command-line "-- check" --output "$directory/disk.raw" 2>&1 &&
+		dd if="$directory/disk.raw" of="$directory/partition.raw" bs=1M skip=1 count=$(($(stat -c %s "$directory/disk.raw") / 1048576 - 2)) status=none &&
+		fsck.fat -n "$directory/partition.raw" 2>&1); then
+		echo "ok   disk image: $(tail -1 <<<"$output" | sed 's|.*partition.raw: ||')"
+	else
+		echo "FAIL disk image"
+		tail -20 <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	rm -rf "$directory"
 }
 
 PROFILE="${1:-}"
@@ -337,6 +384,8 @@ ipv6_check
 dns_check
 monitor_check "Cloud Hypervisor" cloud-hypervisor BASE_KERNEL_CLOUD_HYPERVISOR
 monitor_check Firecracker firecracker BASE_KERNEL_FIRECRACKER
+image_check
+uefi_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"
