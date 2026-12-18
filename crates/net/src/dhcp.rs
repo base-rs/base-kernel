@@ -35,6 +35,7 @@ const OPTION_PAD: u8 = 0;
 const OPTION_SUBNET_MASK: u8 = 1;
 const OPTION_ROUTER: u8 = 3;
 const OPTION_DNS: u8 = 6;
+const OPTION_MTU: u8 = 26;
 const OPTION_REQUESTED_ADDRESS: u8 = 50;
 const OPTION_LEASE_TIME: u8 = 51;
 const OPTION_MESSAGE_TYPE: u8 = 53;
@@ -68,6 +69,8 @@ pub struct Lease {
     pub address: Cidr,
     pub router: Option<Address>,
     pub dns: Vec<Address>,
+    /// The interface's MTU (option 26), as clouds give theirs, such as GCP's 1460: from 576 (`MINIMUM_MTU`) to the stack's, 1500, which a larger one is held to.
+    pub mtu: Option<u16>,
     /// The server that granted it, and for how long, in seconds (`u32::MAX` for ever).
     pub server: Address,
     pub seconds: u32,
@@ -101,6 +104,7 @@ struct Reply {
     mask: Option<Address>,
     router: Option<Address>,
     dns: Vec<Address>,
+    mtu: Option<u16>,
     lease: Option<u32>,
     renewal: Option<u32>,
     rebinding: Option<u32>,
@@ -156,6 +160,11 @@ impl Reply {
                         .take(DNS_LIMIT)
                         .collect();
                 }
+                OPTION_MTU => {
+                    reply.mtu = value
+                        .first_chunk::<2>()
+                        .map(|&octets| u16::from_be_bytes(octets))
+                }
                 OPTION_LEASE_TIME => reply.lease = seconds(),
                 OPTION_RENEWAL_TIME => reply.renewal = seconds(),
                 OPTION_REBINDING_TIME => reply.rebinding = seconds(),
@@ -186,11 +195,18 @@ impl Reply {
                 .copied()
                 .filter(Address::is_routable)
                 .collect(),
+            mtu: self
+                .mtu
+                .filter(|&mtu| mtu >= MINIMUM_MTU)
+                .map(|mtu| mtu.min(crate::MTU as u16)),
             server,
             seconds: self.lease.unwrap_or(INFINITE).max(MINIMUM_LEASE),
         })
     }
 }
+
+/// The least MTU an option may set: IPv4's least datagram every host takes (RFC 791), as dhcpcd holds it; IPv4's least MTU, 68, would leave TCP's acknowledgments with options no room.
+const MINIMUM_MTU: u16 = 576;
 
 /// A subnet mask's prefix length, if its ones are contiguous.
 fn prefix(mask: Address) -> Option<u8> {
@@ -473,10 +489,11 @@ impl Client {
         message.extend_from_slice(&maximum.to_be_bytes());
         message.extend_from_slice(&[
             OPTION_PARAMETERS,
-            6,
+            7,
             OPTION_SUBNET_MASK,
             OPTION_ROUTER,
             OPTION_DNS,
+            OPTION_MTU,
             OPTION_LEASE_TIME,
             OPTION_RENEWAL_TIME,
             OPTION_REBINDING_TIME,

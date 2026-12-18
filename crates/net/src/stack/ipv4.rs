@@ -53,10 +53,19 @@ impl Stack {
             .interface
             .as_mut()
             .expect("leases configure an interface");
-        (interface.address, interface.gateway) = match lease {
-            Some(lease) => (lease.address, lease.router),
-            None => (Cidr::UNSPECIFIED, None),
+        (interface.address, interface.gateway, interface.mtu) = match lease {
+            Some(lease) => (
+                lease.address,
+                lease.router,
+                lease.mtu.map_or(crate::MTU, usize::from),
+            ),
+            None => (Cidr::UNSPECIFIED, None, crate::MTU),
         };
+    }
+
+    /// The largest IPv4 packet the interface sends.
+    pub(super) fn ipv4_mtu(&self) -> usize {
+        self.interface.map_or(crate::MTU, |interface| interface.mtu)
     }
 
     fn take_dhcp_event(&mut self, event: Option<dhcp::Event>) {

@@ -198,6 +198,7 @@ pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
                 mac,
                 address,
                 gateway,
+                mtu: base_kernel_net::MTU,
             };
             let mut shards: Vec<_> = pairs
                 .into_iter()
@@ -392,8 +393,9 @@ fn configure(from: usize, number: u64, lease: Option<Lease>) {
         return;
     }
     // A renewal that changes nothing is not worth a line.
-    let same =
-        |a: &Lease, b: &Lease| (a.address, a.router, &a.dns) == (b.address, b.router, &b.dns);
+    let same = |a: &Lease, b: &Lease| {
+        (a.address, a.router, &a.dns, a.mtu) == (b.address, b.router, &b.dns, b.mtu)
+    };
     match (&lease, &current.1) {
         (Some(lease), Some(previous)) if same(lease, previous) => {}
         (Some(lease), _) => {
@@ -404,6 +406,9 @@ fn configure(from: usize, number: u64, lease: Option<Lease>) {
             }
             for (index, server) in lease.dns.iter().enumerate() {
                 let _ = write!(text, "{} {server}", if index == 0 { ", DNS" } else { "," });
+            }
+            if let Some(mtu) = lease.mtu {
+                let _ = write!(text, ", MTU {mtu}");
             }
             kprintln!(
                 "{text}, leased from {} for {} s",
