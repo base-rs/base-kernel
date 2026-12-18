@@ -191,10 +191,18 @@ impl Directory {
                 ),
             ]
         };
-        let mut taken = Vec::new();
+        // The plain 8.3 names first, so that no alias takes one that comes later.
+        let mut taken: Vec<[u8; 11]> = self
+            .entries
+            .iter()
+            .filter_map(|(name, _)| short_name(name))
+            .collect();
         for (name, node) in &self.entries {
-            let short = short_name(name).unwrap_or_else(|| alias(name, &taken));
-            taken.push(short);
+            let short = short_name(name).unwrap_or_else(|| {
+                let short = alias(name, &taken);
+                taken.push(short);
+                short
+            });
             table.extend(match node {
                 Node::Directory(directory) => named(name, &short, DIRECTORY, directory.cluster, 0),
                 Node::File { bytes, cluster } => {

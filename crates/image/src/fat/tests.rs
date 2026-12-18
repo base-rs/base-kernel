@@ -151,6 +151,23 @@ fn names() {
 }
 
 #[test]
+fn keeps_aliases_from_later_short_names() {
+    let files = [
+        File {
+            path: "kernel",
+            bytes: b"lower",
+        },
+        File {
+            path: "KERNEL~1",
+            bytes: b"upper",
+        },
+    ];
+    let volume = assemble(&files, minimum_sectors(&files).unwrap());
+    assert_eq!(read(&volume, "kernel"), b"lower");
+    assert_eq!(read(&volume, "KERNEL~1"), b"upper");
+}
+
+#[test]
 fn refuses_what_cannot_be() {
     let one = |path| [File { path, bytes: b"" }];
     let long = "x".repeat(256);

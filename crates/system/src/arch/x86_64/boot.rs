@@ -126,11 +126,12 @@ entry64_start:
     cmpq $2048, %rcx
     jne 5b
 
-    # CR4 as the PVH entry leaves it, PAE, OSFXSR and OSXMMEXCPT, rather than whatever the firmware set: no global pages, which would outlive the switch of tables, nor SMEP, SMAP, CET or protection keys. The loader refused five-level paging, which cannot be left in long mode. Then our tables, which identity-map this code as UEFI's did.
-    movq $((1 << 5) | (1 << 9) | (1 << 10)), %rax
-    movq %rax, %cr4
+    # Our tables, which identity-map this code as UEFI's did; first, so that clearing PCIDE below finds no process-context identifier in CR3.
     movq $boot_pml4, %rax
     movq %rax, %cr3
+    # CR4 as the PVH entry leaves it, PAE, OSFXSR and OSXMMEXCPT, rather than whatever the firmware set: no global pages, which this write flushes, nor PCIDs, SMEP, SMAP, CET or protection keys. The loader refused five-level paging, which cannot be left in long mode.
+    movq $((1 << 5) | (1 << 9) | (1 << 10)), %rax
+    movq %rax, %cr4
 
     # EFER: no-execute (long mode is on already).
     movl $0xC0000080, %ecx
@@ -138,7 +139,7 @@ entry64_start:
     orl $(1 << 11), %eax
     wrmsr
 
-    # CR0 as the PVH entry leaves it: paging, protection, monitor coprocessor, extension type, and numeric errors; caches on, no write protection, x87 emulation or task switch.
+    # CR0 set whole, rather than the firmware's: paging, protection, monitor coprocessor, extension type, and native numeric errors; caches on, no write protection (after CR4 has cleared CET, as it must be), x87 emulation or task switch.
     movq $((1 << 31) | (1 << 5) | (1 << 4) | (1 << 1) | 1), %rax
     movq %rax, %cr0
 

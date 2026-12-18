@@ -79,17 +79,10 @@ mod uefi_main {
                 "the firmware enabled five-level paging, which the kernel does not support",
             );
         }
-        // The page the kernel starts the other CPUs from must be memory the firmware no longer needs once boot services exit.
-        let trampoline_free = boot::memory_map(MemoryType::LOADER_DATA).is_ok_and(|memory| {
-            memory.entries().any(|descriptor| {
-                let end = descriptor.phys_start + descriptor.page_count * PAGE_SIZE as u64;
-                (descriptor.phys_start..end).contains(&TRAMPOLINE)
-                    && memory_map::kind(descriptor.ty.0) == memory_map::RAM
-            })
-        });
-        if !trampoline_free {
+        // The page the kernel starts the other CPUs from: taken now, so that it is free memory, which becomes RAM once boot services exit, and so that nothing allocated hereafter, as the start information, lands on it.
+        if allocate(Some(TRAMPOLINE), 1, MemoryType::LOADER_DATA).is_none() {
             return fail(
-                "the page at 0x8000, from which the kernel starts the other CPUs, is the firmware's",
+                "the page at 0x8000, from which the kernel starts the other CPUs, is not free",
             );
         }
         // Each page once, though segments share them; as code, which firmware that keeps data from executing lets run, since the kernel's entry runs under its page tables.
