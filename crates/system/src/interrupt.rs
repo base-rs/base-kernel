@@ -48,8 +48,9 @@ fn allocate(index: usize, target: Target) -> Option<Registration> {
     if matches!(target, Target::Run(_)) {
         cpu.late_eoi.fetch_or(1 << slot, Ordering::Release);
     }
-    threads[slot] = Some(target);
+    // Cleared before the vector is used, so that its first interrupt is not forgotten.
     cpu.interrupted.fetch_and(!(1 << slot), Ordering::Relaxed);
+    threads[slot] = Some(target);
     Some(Registration {
         cpu: index,
         slot,

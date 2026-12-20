@@ -82,6 +82,10 @@ pub trait Hardware {
     fn allocate(&self, size: usize) -> Option<Memory>;
     /// Wait about 10 µs, between polls of the device.
     fn pause(&self);
+    /// Told what the device said of itself, as soon as it has, so that a setup failing after can still be read: by default, nothing.
+    fn described(&self, description: &Description) {
+        let _ = description;
+    }
 }
 
 /// Why the device cannot be used.
@@ -95,6 +99,8 @@ pub enum Error {
     Failed { command: u32, status: u32 },
     /// The device is not one the driver can use, as it says why.
     Unusable(&'static str),
+    /// The device named a doorbell at this index, beyond the BAR's doorbells, of which there are this many.
+    Doorbell { index: u32, limit: u32 },
 }
 
 impl core::fmt::Display for Error {
@@ -112,6 +118,10 @@ impl core::fmt::Display for Error {
                 admin::name(command)
             ),
             Error::Unusable(reason) => formatter.write_str(reason),
+            Error::Doorbell { index, limit } => write!(
+                formatter,
+                "the device named doorbell {index:#x}, beyond its BAR's {limit:#x}"
+            ),
         }
     }
 }
@@ -260,7 +270,9 @@ fn configure<H: Hardware + Clone>(
 fn describe<H: Hardware>(hardware: &H, admin: &mut AdminQueue) -> Result<Description, Error> {
     let memory = allocate(hardware, PAGE)?;
     admin.describe_device(hardware, &memory)?;
-    description::parse(&memory.read(0, PAGE))
+    let description = description::parse(&memory.read(0, PAGE))?;
+    hardware.described(&description);
+    Ok(description)
 }
 
 /// At least `size` bytes of the device's memory, in whole pages.

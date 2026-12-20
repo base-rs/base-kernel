@@ -588,9 +588,10 @@ fn refuses_doorbells_beyond_their_bar() {
         model.state().wild_doorbell = Some(wild);
         assert_eq!(
             start(model.clone(), 0, 5, 1).err(),
-            Some(Error::Unusable(
-                "the device named a doorbell beyond its doorbells' BAR"
-            ))
+            Some(Error::Doorbell {
+                index: 0x400,
+                limit: 0x400
+            })
         );
         assert!(model.state().reset);
     }
@@ -638,6 +639,13 @@ fn says_why_it_cannot_be_used() {
             "the device did not finish an admin command in time",
         ),
         (Error::Unusable("why"), "why"),
+        (
+            Error::Doorbell {
+                index: 0x400,
+                limit: 0x400,
+            },
+            "the device named doorbell 0x400, beyond its BAR's 0x400",
+        ),
     ];
     for (error, message) in messages {
         assert_eq!(format!("{error}"), message);

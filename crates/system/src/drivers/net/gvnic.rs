@@ -88,6 +88,21 @@ impl Hardware for Bars {
         Some(unsafe { Memory::new(pointer, pointer as u64, size) })
     }
 
+    /// Said at once, so that a setup that fails after can still be read.
+    fn described(&self, description: &gvnic::Description) {
+        kprintln!(
+            "base-kernel: gVNIC: MTU {}; rings of {} and {} descriptors, {} transmit pages, {} counters, {} registered pages, {} queues by default; options {:x?}",
+            description.mtu,
+            description.transmit_entries,
+            description.receive_entries,
+            description.transmit_pages,
+            description.counters,
+            description.registered_pages,
+            description.default_queues,
+            description.options
+        );
+    }
+
     fn pause(&self) {
         let until = time::monotonic_nanoseconds() + 10_000;
         while time::monotonic_nanoseconds() < until {
@@ -131,18 +146,9 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
     );
     let device = gvnic::start(bars, revision, msix.entries(), pairs)
         .map_err(|error| alloc::format!("{error}"))?;
-    let description = &device.description;
     kprintln!(
-        "base-kernel: gVNIC: GQI's queues with queue page lists; MTU {}, link {}; rings of {} and {} descriptors, {} transmit pages, {} counters, {} registered pages, {} queues by default; options {:x?}; {} notification blocks",
-        description.mtu,
+        "base-kernel: gVNIC: GQI's queues with queue page lists; link {}; {} notification blocks",
         if device.link { "up" } else { "down" },
-        description.transmit_entries,
-        description.receive_entries,
-        description.transmit_pages,
-        description.counters,
-        description.registered_pages,
-        description.default_queues,
-        description.options,
         device.blocks
     );
     for (index, pair) in device.pairs.iter().enumerate() {

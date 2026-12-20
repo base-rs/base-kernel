@@ -624,7 +624,10 @@ impl Shard {
         if stack.is_blocked() {
             stack.retry_blocked(now, &mut Sink(Some(&mut device.transmitter())));
         }
+        // With offloads off, the device is not trusted to have verified checksums either.
+        let offload = OFFLOAD.load(Ordering::Relaxed);
         let received = device.receive(BATCH, |frame, verified, mut transmitter| {
+            let verified = verified && offload;
             let steering = stack.steer(frame);
             if matches!(steering, Steering::Here | Steering::Everywhere) {
                 let sink = &mut Sink(Some(&mut transmitter));

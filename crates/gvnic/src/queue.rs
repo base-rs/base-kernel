@@ -101,12 +101,11 @@ pub struct Doorbells {
 
 /// A doorbell the device named, checked to be within BAR 2.
 fn doorbell<H: Hardware>(hardware: &H, index: u32) -> Result<u32, Error> {
-    if index < hardware.doorbells() {
+    let limit = hardware.doorbells();
+    if index < limit {
         Ok(index)
     } else {
-        Err(Error::Unusable(
-            "the device named a doorbell beyond its doorbells' BAR",
-        ))
+        Err(Error::Doorbell { index, limit })
     }
 }
 
