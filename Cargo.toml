@@ -32,6 +32,7 @@ pci-ports = ["base-kernel-system/pci-ports"]
 virtio-net = ["base-kernel-system/virtio-net"]
 virtio-modern = ["base-kernel-system/virtio-modern"]
 virtio-legacy = ["base-kernel-system/virtio-legacy"]
+gvnic = ["base-kernel-system/gvnic"]
 # Platforms, as `base-kernel-system` defines them.
 platform-qemu = ["ipv4", "base-kernel-system/platform-qemu"]
 platform-firecracker = ["ipv4", "base-kernel-system/platform-firecracker"]

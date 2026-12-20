@@ -126,6 +126,44 @@ impl Function {
         }
     }
 
+    pub fn write32(&self, offset: u16, value: u32) {
+        match self.config {
+            // SAFETY: As for `read8`; callers write registers they own.
+            Config::Memory(base) => unsafe {
+                write_volatile((base + u64::from(offset & 0xFFC)) as *mut u32, value)
+            },
+            Config::Ports(_) if offset >= PORTS_REACH => {}
+            Config::Ports(address) => {
+                let (_guard, port) = Config::select(address, offset & !3);
+                outl(port, value);
+            }
+        }
+    }
+
+    /// The size of the memory that BAR `index` decodes, as it answers being written all ones, its decoding off meanwhile; or `None` for an I/O or unassigned BAR. For a function not yet in use: its BAR moves while it is sized.
+    pub fn bar_size(&self, index: u8) -> Option<u64> {
+        self.bar(index)?;
+        let offset = 0x10 + 4 * u16::from(index);
+        let wide = (self.read32(offset) >> 1) & 0b11 == 0b10;
+        let command = self.read16(COMMAND);
+        self.write16(COMMAND, command & !(COMMAND_IO | COMMAND_MEMORY));
+        let answer = |offset| {
+            let original = self.read32(offset);
+            self.write32(offset, u32::MAX);
+            let answer = self.read32(offset);
+            self.write32(offset, original);
+            answer
+        };
+        let low = u64::from(answer(offset) & !0xF);
+        let mask = if wide {
+            low | u64::from(answer(offset + 4)) << 32
+        } else {
+            low | 0xFFFF_FFFF_0000_0000
+        };
+        self.write16(COMMAND, command);
+        Some((!mask).wrapping_add(1))
+    }
+
     /// The memory address that BAR `index` decodes, or `None` for an I/O or unassigned BAR.
     pub fn bar(&self, index: u8) -> Option<u64> {
         if index > 5 {
@@ -183,6 +221,67 @@ impl Function {
             COMMAND,
             command | COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
         );
+    }
+}
+
+/// A function's MSI-X table, mapped, and enabled with every entry masked until it is routed.
+pub struct Msix {
+    table: u64,
+    entries: u16,
+}
+
+impl Msix {
+    /// Find, map and enable `function`'s MSI-X table, masking every entry.
+    pub fn enable(function: &Function) -> Result<Self, &'static str> {
+        let capability = function
+            .capabilities(CAPABILITY_MSIX)
+            .next()
+            .ok_or("the device lacks MSI-X")?;
+        let control = function.read16(capability + 2);
+        let table = function.read32(capability + 4);
+        let entries = (control & 0x7FF) + 1;
+        let table = function
+            .bar((table & 7) as u8)
+            .ok_or("the device's MSI-X table is in no memory BAR")?
+            + u64::from(table & !7);
+        crate::memory::map_device(table, u64::from(entries) * 16)
+            .map_err(|_| "the device's MSI-X table cannot be mapped")?;
+        function.write16(capability + 2, control | (1 << 15));
+        let msix = Self { table, entries };
+        for entry in 0..entries {
+            msix.mask(entry);
+        }
+        Ok(msix)
+    }
+
+    /// How many entries the table has.
+    pub fn entries(&self) -> u16 {
+        self.entries
+    }
+
+    /// Mask entry `entry`, which must be in the table.
+    pub fn mask(&self, entry: u16) {
+        // SAFETY: The table was mapped in `enable`, and the entry is within it; the vector control word is at offset 12.
+        unsafe { write_volatile((self.table + u64::from(entry) * 16 + 12) as *mut u32, 1) };
+    }
+
+    /// Deliver entry `entry` as `vector` to the CPU with this APIC ID, and unmask it.
+    pub fn route(&self, entry: u16, apic_id: u32, vector: u8) -> Result<(), &'static str> {
+        if entry >= self.entries {
+            return Err("no such MSI-X entry");
+        }
+        if apic_id > 0xFF {
+            return Err("MSI-X cannot address APIC IDs above 255 without interrupt remapping");
+        }
+        let address = self.table + u64::from(entry) * 16;
+        // SAFETY: As for `mask`: the message's address, its upper address, its data, then the vector control.
+        unsafe {
+            write_volatile(address as *mut u32, 0xFEE0_0000u32 | (apic_id << 12));
+            write_volatile((address + 4) as *mut u32, 0);
+            write_volatile((address + 8) as *mut u32, u32::from(vector));
+            write_volatile((address + 12) as *mut u32, 0);
+        }
+        Ok(())
     }
 }
 

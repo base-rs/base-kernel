@@ -6,7 +6,7 @@
 //! A legacy device offers only 32 feature bits, so never `VERSION_1`, and has no `FEATURES_OK` step; fixes each queue's size itself; takes each queue as one region, at a page number, laid out as `Queue` lays out every queue; and is notified by writing the queue's index to an I/O port.
 
 use crate::arch::{inb, inl, inw, outb, outl, outw};
-use crate::drivers::pci::{self, Function};
+use crate::drivers::pci::{self, Function, Msix};
 use crate::drivers::virtio::queue::Notify;
 use crate::memory;
 use core::ptr::{read_volatile, write_volatile};
@@ -73,8 +73,7 @@ enum Registers {
 pub struct Transport {
     pub function: Function,
     registers: Registers,
-    msix_table: u64,
-    msix_entries: u16,
+    msix: Msix,
 }
 
 /// Read a register.
@@ -162,30 +161,13 @@ impl Transport {
         } else {
             return Err("the device has neither a modern virtio interface nor a legacy one");
         };
-        let msix = function
-            .capabilities(pci::CAPABILITY_MSIX)
-            .next()
-            .ok_or("the device lacks MSI-X")?;
-        let control = function.read16(msix + 2);
-        let table = function.read32(msix + 4);
-        let entries = (control & 0x7FF) + 1;
-        let table = function
-            .bar((table & 7) as u8)
-            .ok_or("the device's MSI-X table is in no memory BAR")?
-            + u64::from(table & !7);
-        memory::map_device(table, u64::from(entries) * 16)
-            .map_err(|_| "the device's MSI-X table cannot be mapped")?;
-        // Enable MSI-X, with every entry masked until it is routed; a legacy device's configuration then moves past its MSI-X vectors.
-        function.write16(msix + 2, control | (1 << 15));
+        // Every entry masked until it is routed; a legacy device's configuration then moves past its MSI-X vectors.
+        let msix = Msix::enable(&function)?;
         let transport = Self {
             function,
             registers,
-            msix_table: table,
-            msix_entries: entries,
+            msix,
         };
-        for entry in 0..entries {
-            transport.mask(entry);
-        }
         function.enable();
         Ok(transport)
     }
@@ -373,30 +355,11 @@ impl Transport {
 
     /// How many MSI-X entries the device has.
     pub fn msix_entries(&self) -> u16 {
-        self.msix_entries
-    }
-
-    fn mask(&self, entry: u16) {
-        // SAFETY: The MSI-X table was mapped in `new`; the vector control word is at offset 12.
-        unsafe { write(self.msix_table + u64::from(entry) * 16 + 12, 1u32) };
+        self.msix.entries()
     }
 
     /// Deliver MSI-X entry `entry` as `vector` to the CPU with this APIC ID, and unmask it.
     pub fn route(&self, entry: u16, apic_id: u32, vector: u8) -> Result<(), &'static str> {
-        if entry >= self.msix_entries {
-            return Err("no such MSI-X entry");
-        }
-        if apic_id > 0xFF {
-            return Err("MSI-X cannot address APIC IDs above 255 without interrupt remapping");
-        }
-        let address = self.msix_table + u64::from(entry) * 16;
-        // SAFETY: As for `mask`: message address, upper address, data, then vector control.
-        unsafe {
-            write(address, 0xFEE0_0000u32 | (apic_id << 12));
-            write(address + 4, 0u32);
-            write(address + 8, u32::from(vector));
-            write(address + 12, 0u32);
-        }
-        Ok(())
+        self.msix.route(entry, apic_id, vector)
     }
 }

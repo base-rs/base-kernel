@@ -3,13 +3,16 @@
 
 //! Network device drivers, and the queue pairs the network's shards use, whichever driver's they are.
 //!
-//! Each driver is a Cargo feature: `virtio-net`, which its transports, `virtio-modern` and `virtio-legacy`, bring; each brings `network-driver` too, which says the image has one. A queue pair and its transmitter are enums of the drivers the image has, dispatched statically, so that an image with one driver has nothing to choose between, and one with none, which has loopback alone, has none to choose from. A device whose driver the image was built without is named at boot, with the feature that would drive it.
+//! Each driver is a Cargo feature: `virtio-net`, which its transports, `virtio-modern` and `virtio-legacy`, bring; and `gvnic`, Google Compute Engine's NIC; each brings `network-driver` too, which says the image has one. A queue pair and its transmitter are enums of the drivers the image has, dispatched statically, so that an image with one driver has nothing to choose between, and one with none, which has loopback alone, has none to choose from. A device whose driver the image was built without is named at boot, with the feature that would drive it.
 
+#[cfg(feature = "gvnic")]
+pub mod gvnic;
 #[cfg(feature = "virtio-net")]
 pub mod virtio;
 
 use crate::drivers::pci::Function;
 use crate::kprintln;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// In PCI's configuration space: the class, and that of network controllers.
@@ -35,7 +38,7 @@ pub fn is_virtio_net(function: &Function) -> bool {
 type Started = ([u8; 6], Vec<QueuePair>);
 
 /// Set up the device at a function with up to so many queue pairs, or say why not.
-type Start = fn(Function, usize) -> Result<Started, &'static str>;
+type Start = fn(Function, usize) -> Result<Started, String>;
 
 /// A network device base-kernel has a driver for.
 struct Driver {
@@ -49,7 +52,7 @@ struct Driver {
 }
 
 #[cfg(feature = "virtio-net")]
-fn start_virtio(function: Function, pairs: usize) -> Result<Started, &'static str> {
+fn start_virtio(function: Function, pairs: usize) -> Result<Started, String> {
     let device = virtio::VirtioNet::new(function, pairs)?;
     let mac = device.mac();
     Ok((
@@ -67,12 +70,43 @@ const VIRTIO: Option<Start> = Some(start_virtio);
 #[cfg(not(feature = "virtio-net"))]
 const VIRTIO: Option<Start> = None;
 
-const DRIVERS: &[Driver] = &[Driver {
-    name: "virtio-net",
-    feature: "virtio-net",
-    start: VIRTIO,
-    matches: is_virtio_net,
-}];
+/// gVNIC's identity, which its driver's crate has whether the image has the driver or not.
+const GVNIC_VENDOR: u16 = 0x1AE0;
+const GVNIC_DEVICE: u16 = 0x0042;
+
+/// Whether `function` is a gVNIC device, Google Compute Engine's virtual NIC.
+pub fn is_gvnic(function: &Function) -> bool {
+    function.vendor == GVNIC_VENDOR && function.device_id == GVNIC_DEVICE
+}
+
+#[cfg(feature = "gvnic")]
+fn start_gvnic(function: Function, pairs: usize) -> Result<Started, String> {
+    let device = gvnic::start(function, pairs)?;
+    Ok((
+        device.mac,
+        device.pairs.into_iter().map(QueuePair::Gvnic).collect(),
+    ))
+}
+
+#[cfg(feature = "gvnic")]
+const GVNIC: Option<Start> = Some(start_gvnic);
+#[cfg(not(feature = "gvnic"))]
+const GVNIC: Option<Start> = None;
+
+const DRIVERS: &[Driver] = &[
+    Driver {
+        name: "virtio-net",
+        feature: "virtio-net",
+        start: VIRTIO,
+        matches: is_virtio_net,
+    },
+    Driver {
+        name: "gVNIC",
+        feature: "gvnic",
+        start: GVNIC,
+        matches: is_gvnic,
+    },
+];
 
 /// The first network device, in PCI's order, that a driver the image has sets up, with up to `pairs` queue pairs: its MAC address and its queue pairs. Each before it is named: one its driver could not set up, saying why; one whose driver the image was built without, with the feature that builds it; and any other network controller, such as ENA, as one no driver takes, so that a cloud's serial log says why the network is missing.
 pub fn probe(functions: &[Function], pairs: usize) -> Option<Started> {
@@ -119,12 +153,16 @@ pub fn probe(functions: &[Function], pairs: usize) -> Option<Started> {
 pub enum QueuePair {
     #[cfg(feature = "virtio-net")]
     Virtio(virtio::QueuePair),
+    #[cfg(feature = "gvnic")]
+    Gvnic(gvnic::QueuePair),
 }
 
 /// Posts frames to a queue pair's transmit queue; the device is notified at `QueuePair::flush`.
 pub enum Transmitter<'a> {
     #[cfg(feature = "virtio-net")]
     Virtio(virtio::Transmitter<'a>),
+    #[cfg(feature = "gvnic")]
+    Gvnic(gvnic::Transmitter<'a>),
     /// Only so that an image with no driver uses the lifetime; never made, since no queue pair exists to make it, nor anything outside this module.
     #[doc(hidden)]
     #[cfg(not(feature = "network-driver"))]
@@ -148,6 +186,13 @@ macro_rules! each {
                 // A function, which any transmitter's lifetime fits.
                 fn $wrap(transmitter: virtio::Transmitter<'_>) -> Transmitter<'_> {
                     Transmitter::Virtio(transmitter)
+                }
+                $body
+            }
+            #[cfg(feature = "gvnic")]
+            Self::Gvnic($driver) => {
+                fn $wrap(transmitter: gvnic::Transmitter<'_>) -> Transmitter<'_> {
+                    Transmitter::Gvnic(transmitter)
                 }
                 $body
             }
