@@ -3,7 +3,7 @@
 
 //! One connection's state machine (RFC 9293, section 3.10), with copying send and receive buffers.
 //!
-//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is CUBIC (RFC 9438), or Reno's (RFC 5681), with an initial window of ten segments (RFC 6928), growing only while it limits what is sent (RFC 7661), and slow start ends before it overflows a queue (HyStart, as Linux runs it); loss recovery is NewReno's (RFC 6582), or, when both sides offer selective acknowledgments (RFC 2018), follows the SACK scoreboard (RFC 6675); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). The buffers grow as the path needs, as Linux's do: the receive buffer by dynamic right-sizing, to twice what the application reads in a round trip, and the send buffer to twice the congestion window, up to `BUFFER_LIMIT`. Resets and SYNs in a synchronized state are checked as RFC 5961 describes. With keep-alive on, an idle connection probes its peer, and gives up on one that does not answer (RFC 1122, section 4.2.3.6).
+//! A connection does no I/O: `receive` takes a segment addressed to it, `transmit` emits the segments it has to send, and `poll` runs its timers, which `next_deadline` reports. Retransmission follows RFC 6298, with Karn's algorithm for round-trip samples, and a timeout at least `MINIMUM_VARIATION` beyond the smoothed round trip, as Linux's, and timestamps (RFC 7323), when both sides offer them, time retransmissions too and reject old duplicates (PAWS); congestion control is CUBIC (RFC 9438), or Reno's (RFC 5681), with an initial window of ten segments (RFC 6928), growing only while it limits what is sent (RFC 7661), by the bytes each acknowledgment acknowledges, in slow start all of them, as Linux grows, so that stretch acknowledgments grow it as fast as many, and slow start ends before it overflows a queue (HyStart, as Linux runs it); loss recovery is NewReno's (RFC 6582), or, when both sides offer selective acknowledgments (RFC 2018), follows the SACK scoreboard (RFC 6675); acknowledgments are delayed for at most `ACK_DELAY`, and every second full segment is acknowledged at once (RFC 1122, section 4.2.3.2). The buffers grow as the path needs, as Linux's do: the receive buffer by dynamic right-sizing, to twice what the application reads in a round trip, and the send buffer to twice the congestion window, up to `BUFFER_LIMIT`. Resets and SYNs in a synchronized state are checked as RFC 5961 describes. With keep-alive on, an idle connection probes its peer, and gives up on one that does not answer (RFC 1122, section 4.2.3.6).
 
 use super::cubic::Cubic;
 use super::header::SACK_BLOCKS;
@@ -43,8 +43,8 @@ pub const BUFFER_LIMIT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_SEGMENT_SIZE: usize = 536;
 /// The retransmission timeout before any round trip is measured (RFC 6298).
 pub const INITIAL_TIMEOUT: u64 = 1_000_000_000;
-/// The least retransmission timeout, as on Linux; RFC 6298's one second is conservative for a data center.
-pub const MINIMUM_TIMEOUT: u64 = 200_000_000;
+/// The least the retransmission timeout exceeds the smoothed round trip by, whatever its variation, as Linux's `tcp_rto_min` bounds its mean deviation: on a steady path, where the variation falls to nothing, an acknowledgment a little late, as a delayed one is, does not time a segment out, which would cut the congestion window to a segment for nothing, and on a path of hundreds of milliseconds, for many round trips. RFC 6298's least timeout, a second, is conservative for a data center; this gives one of 200 ms there.
+pub const MINIMUM_VARIATION: u64 = 200_000_000;
 /// The greatest retransmission timeout, to which backing off doubles.
 pub const MAXIMUM_TIMEOUT: u64 = 120_000_000_000;
 /// How many times a SYN is sent before the connection gives up.
@@ -226,6 +226,10 @@ pub struct Connection {
     hystart: HyStart,
     congestion_window: usize,
     threshold: usize,
+    /// The highest sequence number sent when a timeout last went back, until it is acknowledged: slow start grows by a segment at most an acknowledgment until then (RFC 3465, section 2.3), since the acknowledgment that fills the hole may acknowledge most of the flight sent before, which would grow the window at once to the threshold, its bytes sent in one burst.
+    timed_out_to: Option<Sequence>,
+    /// Bytes acknowledged in Reno's congestion avoidance towards its next segment of window (RFC 3465, section 2.1).
+    avoided: usize,
     /// Whether the congestion window limited what was last sent, without which it does not grow (RFC 7661; RFC 9438, section 5.8).
     congestion_limited: bool,
     duplicates: u32,
@@ -344,6 +348,8 @@ impl Connection {
             hystart: HyStart::default(),
             congestion_window: INITIAL_SEGMENTS * segment_limit.min(DEFAULT_SEGMENT_SIZE),
             threshold: usize::MAX,
+            timed_out_to: None,
+            avoided: 0,
             congestion_limited: false,
             duplicates: 0,
             recovery: None,
@@ -1010,7 +1016,7 @@ impl Connection {
         acknowledged
     }
 
-    /// Grow the congestion window for an acknowledgment of `acknowledged` bytes, outside recovery, if it limited what was sent: in slow start by what was acknowledged, up to a segment (RFC 5681, section 3.1, with RFC 3465's limit), and beyond by the algorithm's increase.
+    /// Grow the congestion window for an acknowledgment of `acknowledged` bytes, outside recovery, if it limited what was sent: in slow start by what was acknowledged, up to the threshold, and beyond by the algorithm's increase, for the bytes acknowledged. Not by a segment an acknowledgment at most in slow start, as RFC 5681, section 3.1, has it, with RFC 3465's limit, but by all that it acknowledges, as Linux grows: a peer that receives segmentation offload's bursts coalesced (GRO), or acknowledges every few segments, acknowledges a round's flight in a few stretch acknowledgments, or one, with which a window grown a segment each would grow linearly, by a segment a round trip, from its first ten.
     fn grow(&mut self, acknowledged: usize, sample: Option<u64>, now: u64) {
         self.grow_window(acknowledged, sample, now);
         self.send_wanted = self
@@ -1032,15 +1038,23 @@ impl Connection {
             ) {
                 self.threshold = self.congestion_window;
             } else if self.congestion_limited {
-                self.congestion_window += acknowledged.min(segment_size);
+                let growth = match self.timed_out_to {
+                    Some(_) => acknowledged.min(segment_size),
+                    None => acknowledged,
+                };
+                self.congestion_window = (self.congestion_window + growth).min(self.threshold);
             }
             return;
         }
         match self.algorithm {
+            // A segment a window's worth of bytes acknowledged, however many acknowledgments they come in (RFC 3465, section 2.1).
             Algorithm::Reno => {
                 if self.congestion_limited {
-                    self.congestion_window +=
-                        (segment_size * segment_size / self.congestion_window).max(1);
+                    self.avoided += acknowledged;
+                    while self.avoided >= self.congestion_window {
+                        self.avoided -= self.congestion_window;
+                        self.congestion_window += segment_size;
+                    }
                 }
             }
             Algorithm::Cubic => {
@@ -1059,6 +1073,7 @@ impl Connection {
     /// A loss, with `flight` bytes in flight: returns the slow start threshold, to half of what was in flight for Reno, to 70% for CUBIC, which remembers the window too.
     fn reduce(&mut self, flight: usize) -> usize {
         self.hystart.reset();
+        self.avoided = 0;
         match self.algorithm {
             Algorithm::Reno => (flight / 2).max(2 * self.segment_size),
             Algorithm::Cubic => {
@@ -1089,7 +1104,7 @@ impl Connection {
     fn base_timeout(&self) -> u64 {
         match self.smoothed {
             Some(smoothed) => {
-                (smoothed + 4 * self.variation).clamp(MINIMUM_TIMEOUT, MAXIMUM_TIMEOUT)
+                (smoothed + (4 * self.variation).max(MINIMUM_VARIATION)).min(MAXIMUM_TIMEOUT)
             }
             None => INITIAL_TIMEOUT,
         }
@@ -1155,6 +1170,8 @@ impl Connection {
                 Some(_) => {}
                 None => self.grow(acknowledged, sample, now),
             }
+            // Once what was sent before the timeout is acknowledged, slow start grows as fast as acknowledgments let it again.
+            self.timed_out_to = self.timed_out_to.filter(|&high| acknowledgment < high);
             self.duplicates = 0;
         }
         // A duplicate acknowledgment (RFC 5681, section 2), or with SACK any that reports more data held beyond a gap (RFC 6675, section 2); with SACK, one that reports nothing new, such as a duplicate's report (RFC 2883), is none, but one that reports nothing at all still is, for a peer that takes SACK and sends no blocks.
@@ -1955,6 +1972,7 @@ impl Connection {
                 self.congestion_window = self.segment_size;
                 self.recovery = None;
                 self.recover = Some(self.high);
+                self.timed_out_to = Some(self.high);
                 self.duplicates = 0;
                 // What the peer selectively acknowledged, it may have given up (RFC 2018, section 8): only what it reports from here is skipped.
                 self.sacked.clear();
