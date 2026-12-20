@@ -154,7 +154,7 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
     for (index, pair) in device.pairs.iter().enumerate() {
         let doorbells = pair.doorbells();
         kprintln!(
-            "base-kernel: gVNIC: queue pair {index}: MSI-X entries {:?}, doorbells {:#x} (transmit), {:#x} (receive), {:#x?} (interrupts), counter {}",
+            "base-kernel: gVNIC: queue pair {index}: MSI-X entries {:?}, doorbells {:#x} (transmit), {:#x} (receive), {:x?} (interrupts), counter {}",
             pair.entries(),
             doorbells.transmit,
             doorbells.receive,
