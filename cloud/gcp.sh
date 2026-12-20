@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, for GCP alone (`platform-gce`, unless BASE_KERNEL_FEATURES gives cargo other arguments), make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`. With `--dry-run`, print the `gcloud` commands, making nothing.
+# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, for GCP alone (`platform-gce`, unless BASE_KERNEL_FEATURES gives cargo other arguments), make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`; the instance's serial output, the firmware's and the kernel's, is kept first, in `target/cloud/gcp/INSTANCE.serial.log`, as it stands then. With `--dry-run`, print the `gcloud` commands, making nothing.
 #
 # So that nothing runs up a bill: the instance deletes itself after 30 minutes, whatever becomes of this script (`--max-run-duration`); everything made is named `base-kernel-test-…`, and the images and instances labelled `base-kernel-test=true`, so that `--sweep` finds and deletes what a failed run left; and machine types other than e2's small ones need `--any-machine`.
 set -euo pipefail
@@ -89,8 +89,21 @@ else
 	here=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
 fi
 directory=$(mktemp -d)
+# Each run's serial output, the firmware's and the kernel's, kept in the target directory, which git ignores, under the instance's name.
+logs="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/cloud/gcp"
+log="$logs/$name.serial.log"
 
 cleanup() {
+	# The instance's serial output as it stands at the end, before the instance goes, if it was made.
+	if [ -z "$dry" ] && [ -n "${created:-}" ]; then
+		mkdir -p "$logs"
+		if gcloud compute instances get-serial-port-output "$name" --zone="$zone" >"$log.part" 2>/dev/null; then
+			mv "$log.part" "$log"
+			echo "cloud/gcp.sh: serial output in $log" >&2
+		else
+			rm -f "$log.part"
+		fi
+	fi
 	if [ -z "$keep" ]; then
 		cloud gcloud compute instances delete "$name" --zone="$zone" --quiet || true
 		cloud gcloud compute images delete "$name" --quiet || true
