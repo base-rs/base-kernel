@@ -85,8 +85,15 @@ if [ -n "$sweep" ]; then
 	list rules gcloud compute firewall-rules list --filter="name~^base-kernel-test-" --format="value(name)"
 	list subnets gcloud compute networks subnets list --filter="name~^base-kernel-test-" --format="value(name,region.basename())"
 	list networks gcloud compute networks list --filter="name~^base-kernel-test-" --format="value(name)"
-	# The bucket may not exist yet, which leaves no objects, and is no failure.
-	objects=$(gcloud storage ls "$bucket/base-kernel-test-*" 2>/dev/null || true)
+	# The bucket may not exist yet, which leaves no objects, and is no failure; but any other failure to read it is. Listing the bucket whole, which succeeds when it is empty, where a pattern matching nothing would fail.
+	objects=""
+	if missing=$(gcloud storage buckets describe "$bucket" --format="value(name)" 2>&1 >/dev/null); then
+		list objects gcloud storage ls "$bucket"
+		objects=$(grep -E "^$bucket/base-kernel-test-" <<<"$objects" || true)
+	elif ! grep -q "not found: 404" <<<"$missing"; then
+		echo "cloud/gcp.sh: could not read the bucket $bucket: $missing" >&2
+		failed=yes
+	fi
 	# Each deletion's input is nothing, so that none reads the list being worked through.
 	while read -r instance where; do
 		[ -z "$instance" ] || cloud gcloud compute instances delete "$instance" --zone="$where" --quiet </dev/null || failed=yes
