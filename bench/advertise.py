@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Send an IPv6 router advertisement on an interface, as a router would: python3 -I bench/advertise.py INTERFACE PREFIX
+"""Send an IPv6 router advertisement on an interface, as a router would: python3 -I bench/advertise.py INTERFACE PREFIX|managed
 
-Advertises PREFIX, a /64 such as 2001:db8:1::, on the link and for addresses, from this host's link-local address, with a router lifetime of 30 minutes and a DNS server, PREFIX::53. Needs a raw socket, so root, or a user and network namespace of its own; the kernel fills in the checksum.
+Advertises PREFIX, a /64 such as 2001:db8:1::, on the link and for addresses, from this host's link-local address, with a router lifetime of 30 minutes and a DNS server, PREFIX::53. With `managed` instead, advertises as Google Compute Engine's network does: addresses come from DHCPv6 (the M flag), the MTU is 1460, and there is no prefix or DNS server, so that only DHCPv6 can give the guest an address. Needs a raw socket, so root, or a user and network namespace of its own; the kernel fills in the checksum.
 """
 
 import ipaddress
 import socket
 import struct
 import sys
+
+
+def managed():
+    # Hop limit 64, addresses from DHCPv6, router lifetime 1800 s; then the MTU.
+    return struct.pack("!BBHBBHII", 134, 0, 0, 64, 0x80, 1800, 0, 0) + struct.pack("!BBHI", 5, 1, 0, 1460)
 
 
 def advertisement(prefix):
@@ -22,12 +27,13 @@ def advertisement(prefix):
 
 
 def main():
-    interface, prefix = sys.argv[1], ipaddress.IPv6Address(sys.argv[2])
+    interface = sys.argv[1]
+    message = managed() if sys.argv[2] == "managed" else advertisement(ipaddress.IPv6Address(sys.argv[2]))
     index = socket.if_nametoindex(interface)
     sock = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, index)
-    sock.sendto(advertisement(prefix), ("ff02::1", 0, 0, index))
+    sock.sendto(message, ("ff02::1", 0, 0, index))
 
 
 if __name__ == "__main__":

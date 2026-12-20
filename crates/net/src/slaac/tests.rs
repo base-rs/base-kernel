@@ -494,3 +494,157 @@ fn takes_the_link_local_address_given_by_hand_once() {
         vec![Transmission::Probe(LINK_LOCAL)]
     );
 }
+
+#[test]
+fn takes_what_dhcpv6_leases() {
+    use crate::dhcpv6::{Lease, Leased};
+    const LEASED: Ipv6Addr = Ipv6Addr::new(0x2001, 0xDB8, 7, 0, 0, 0, 0, 0x42);
+    const NEXT: Ipv6Addr = Ipv6Addr::new(0x2001, 0xDB8, 7, 0, 0, 0, 0, 0x43);
+    const OTHER_DNS: Ipv6Addr = Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x54);
+    let lease = |address, dns: &[Ipv6Addr]| Lease {
+        address: Some(Leased {
+            address,
+            preferred: 10,
+            valid: 100,
+        }),
+        dns: dns.to_vec(),
+    };
+    let preferred = |configuration: &Configuration, address| {
+        configuration
+            .addresses
+            .iter()
+            .find(|assigned| assigned.address == address)
+            .map(|assigned| (assigned.prefix.length(), assigned.preferred))
+    };
+    let (mut client, now) = started();
+    // Routers name a DNS server too.
+    let mut ad = advertisement(1800, vec![]);
+    ad.dns = vec![(DNS, u32::MAX)];
+    client.advertise(ROUTER, &ad, now);
+    client.take_change();
+    // Its DNS servers at once, after routers', each once; its address once probed for, a /128.
+    client.lease(Some(&lease(LEASED, &[DNS, OTHER_DNS])), now);
+    assert_eq!(client.take_change().unwrap().dns, vec![DNS, OTHER_DNS]);
+    assert!(client.is_tentative(LEASED));
+    assert_eq!(poll(&mut client, now), vec![Transmission::Probe(LEASED)]);
+    poll(&mut client, now + PROBE_WAIT);
+    let configuration = client.take_change().unwrap();
+    assert_eq!(preferred(&configuration, LEASED), Some((128, true)));
+    // Deprecated when its preferred lifetime ends, and preferred again when renewed.
+    let later = now + 10 * SECOND;
+    poll(&mut client, later);
+    assert_eq!(
+        preferred(&client.take_change().unwrap(), LEASED),
+        Some((128, false))
+    );
+    client.lease(Some(&lease(LEASED, &[DNS, OTHER_DNS])), later);
+    assert_eq!(
+        preferred(&client.take_change().unwrap(), LEASED),
+        Some((128, true))
+    );
+    // Renewed again, nothing changes.
+    client.lease(Some(&lease(LEASED, &[DNS, OTHER_DNS])), later);
+    assert_eq!(client.take_change(), None);
+    // Another address: the one before goes at once, the new one once probed for.
+    client.lease(Some(&lease(NEXT, &[DNS, OTHER_DNS])), later);
+    let configuration = client.take_change().unwrap();
+    assert!(!configuration.has(LEASED) && !configuration.has(NEXT));
+    // Lost while tentative: nothing to tell but the DNS servers that went.
+    client.lease(None, later);
+    assert_eq!(client.take_change().unwrap().dns, vec![DNS]);
+    assert!(!client.is_tentative(NEXT));
+    // With every address taken, a leased one is not, though its DNS servers are.
+    let prefixes = (0..ADDRESS_LIMIT as u16)
+        .map(|index| PrefixInformation {
+            prefix: Prefix::new(Ipv6Addr::new(0x2001, 0xDB8, index, 0, 0, 0, 0, 0), 64),
+            ..information(86_400, 14_400)
+        })
+        .collect();
+    client.advertise(ROUTER, &advertisement(1800, prefixes), later);
+    client.lease(Some(&lease(LEASED, &[OTHER_DNS])), later);
+    assert!(!client.is_tentative(LEASED));
+    assert_eq!(client.take_change().unwrap().dns, vec![DNS, OTHER_DNS]);
+}
+
+#[test]
+fn refuses_to_lease_its_own_addresses() {
+    use crate::dhcpv6::{Lease, Leased};
+    let (mut client, now) = started();
+    client.advertise(
+        ROUTER,
+        &advertisement(1800, vec![information(86_400, 14_400)]),
+        now,
+    );
+    poll(&mut client, now);
+    poll(&mut client, now + PROBE_WAIT);
+    client.take_change();
+    // A lease of the link-local address, or of one autoconfigured, changes nothing, and its end takes nothing away.
+    for address in [LINK_LOCAL, GLOBAL] {
+        let lease = Lease {
+            address: Some(Leased {
+                address,
+                preferred: 1,
+                valid: 2,
+            }),
+            dns: vec![],
+        };
+        client.lease(Some(&lease), now + PROBE_WAIT);
+        client.lease(None, now + PROBE_WAIT);
+        assert_eq!(client.take_change(), None);
+        let after = poll(&mut client, now + PROBE_WAIT + 10 * SECOND);
+        assert!(after.is_empty());
+        assert!(
+            client
+                .take_change()
+                .is_none_or(|configuration| configuration.has(address))
+        );
+    }
+}
+
+#[test]
+fn takes_over_a_leased_address_its_prefix_makes() {
+    use crate::dhcpv6::{Lease, Leased};
+    let (mut client, now) = started();
+    // DHCPv6 leases the address a prefix makes from the link address.
+    let lease = Lease {
+        address: Some(Leased {
+            address: GLOBAL,
+            preferred: 1_800,
+            valid: 3_600,
+        }),
+        dns: vec![],
+    };
+    client.lease(Some(&lease), now);
+    poll(&mut client, now);
+    poll(&mut client, now + PROBE_WAIT);
+    let length = |client: &Client| {
+        client
+            .addresses
+            .iter()
+            .filter(|entry| entry.address == GLOBAL)
+            .map(|entry| entry.prefix.length())
+            .collect::<Vec<_>>()
+    };
+    assert!(client.take_change().unwrap().has(GLOBAL));
+    assert_eq!(length(&client), [128]);
+    // A router withdrawing the prefix leaves the lease's address alone.
+    client.advertise(
+        ROUTER,
+        &advertisement(1800, vec![information(0, 0)]),
+        now + PROBE_WAIT,
+    );
+    assert_eq!(length(&client), [128]);
+    // A router advertising it: one address, autoconfiguration's, in the prefix, which the lease's end leaves.
+    client.advertise(
+        ROUTER,
+        &advertisement(1800, vec![information(86_400, 14_400)]),
+        now + PROBE_WAIT,
+    );
+    assert!(client.take_change().is_some());
+    assert_eq!(length(&client), [64]);
+    client.lease(None, now + PROBE_WAIT);
+    assert_eq!(length(&client), [64]);
+    // A lease of it again is refused.
+    client.lease(Some(&lease), now + PROBE_WAIT);
+    assert_eq!(length(&client), [64]);
+}

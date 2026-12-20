@@ -637,3 +637,5 @@ fn steers_ipv6_transport_to_its_shards() {
     assert_eq!(stack.steer(&other), Steering::Here);
     let _ = now;
 }
+
+mod dhcpv6;

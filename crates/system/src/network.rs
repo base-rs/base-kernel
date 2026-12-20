@@ -65,10 +65,10 @@ pub fn has_ipv4_address() -> bool {
             .is_some_and(Interface::is_configured)
 }
 
-/// The DNS servers given by hand (`dns=`), which come before those DHCP and routers name.
+/// The DNS servers given by hand (`dns=`), which come before those DHCP, routers and DHCPv6 name.
 static GIVEN_DNS: Once<Vec<IpAddr>> = Once::new();
 
-/// The DNS servers to ask, in order: those given by hand, then those of DHCP's lease, then those routers advertise; each once, and IPv6's alone without IPv4. Not to be called while holding a shard's lock, as for `lease`.
+/// The DNS servers to ask, in order: those given by hand, then those of DHCP's lease, then those routers advertise, then those DHCPv6 names; each once, and IPv6's alone without IPv4. Not to be called while holding a shard's lock, as for `lease`.
 pub fn name_servers() -> Vec<IpAddr> {
     let mut servers: Vec<IpAddr> = GIVEN_DNS.get().cloned().unwrap_or_default();
     #[cfg(feature = "ipv4")]
@@ -347,9 +347,6 @@ fn configure_ipv6(from: usize, number: u64, configuration: Configuration) {
         }
         for (index, server) in configuration.dns.iter().enumerate() {
             let _ = write!(text, "{} {server}", if index == 0 { ", DNS" } else { "," });
-        }
-        if configuration.managed {
-            text.push_str(" (the router offers addresses by DHCPv6, not yet supported)");
         }
         kprintln!("{text}");
     }

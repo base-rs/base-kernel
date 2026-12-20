@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run]
 #
-# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-base-kernel`, made if missing), make an image of it for UEFI, and boot an instance of it, e2-small by default, with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`. With `--dry-run`, print the `gcloud` commands, making nothing.
+# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-base-kernel`, made if missing), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 70 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`. With `--dry-run`, print the `gcloud` commands, making nothing.
 #
 # So that nothing runs up a bill: the instance deletes itself after 30 minutes, whatever becomes of this script (`--max-run-duration`); everything made is named `base-kernel-test-…`, and the images and instances labelled `base-kernel-test=true`, so that `--sweep` finds and deletes what a failed run left; and machine types other than e2's small ones need `--any-machine`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" any="" machine=e2-small
+dry="" keep="" sweep="" any="" machine=e2-micro
 usage="usage: cloud/gcp.sh [--dry-run] [--keep] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run]"
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -45,6 +45,15 @@ if [ -z "${project:-}" ] || [ -z "${zone:-}" ]; then
 	exit 2
 fi
 region=${zone%-*}
+case "$region" in
+us-central1 | us-east1 | us-west1) ;;
+*) echo "cloud/gcp.sh: $region is not one of the regions where GCP's free tier covers an e2-micro and its disk: us-central1, us-east1, us-west1" >&2 ;;
+esac
+# A standard persistent disk for e2's machines, which the free tier covers; others take their own default, as some offer none.
+disk=()
+case "$machine" in
+e2-*) disk=(--boot-disk-type=pd-standard --boot-disk-size=10GB) ;;
+esac
 name="base-kernel-test-$(date +%Y%m%d-%H%M%S)"
 bucket="gs://$project-base-kernel"
 label=base-kernel-test=true
@@ -105,6 +114,7 @@ cloud gcloud compute images create "$name" --source-uri="$bucket/$name.tar.gz" -
 cloud gcloud compute firewall-rules create "$name" --network=default --direction=INGRESS \
 	--allow=icmp,tcp:7,udp:7 --source-ranges="$here/32" --target-tags="$name"
 cloud gcloud compute instances create "$name" --zone="$zone" --machine-type="$machine" --image="$name" \
+	"${disk[@]}" \
 	--network-interface=nic-type=VIRTIO_NET --tags="$name" \
 	--no-shielded-secure-boot --labels="$label" \
 	--max-run-duration=30m --instance-termination-action=DELETE
