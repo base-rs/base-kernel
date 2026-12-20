@@ -21,7 +21,7 @@ compile_error!("enable `pci-ecam` or `pci-ports`, or a `platform-…` feature");
 compile_error!("`virtio-net` needs `virtio-modern` or `virtio-legacy`, or a `platform-…` feature");
 #[cfg(all(
     feature = "network-driver",
-    not(any(feature = "virtio-net", feature = "gvnic"))
+    not(any(feature = "virtio-net", feature = "gvnic", feature = "ena"))
 ))]
 compile_error!("`network-driver` comes with a driver: enable one, such as `virtio-net`");
 

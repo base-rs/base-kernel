@@ -85,15 +85,23 @@ mismatch_check() {
 		tail -10 <<<"$output" | sed 's/^/     /'
 		failures=$((failures + 1))
 	fi
-	output=$(BASE_KERNEL_USER_NETWORK= BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} --no-default-features --features ipv4,timer-tsc-deadline,pci-ecam --example network -- 1 2>&1 </dev/null)
-	status=$?
-	if [ "$status" -eq 0 ] && grep -q "a virtio-net device, .*, which this image was built without: its driver is the feature \`virtio-net\`" <<<"$output"; then
-		echo "ok   an image without virtio-net: names the device and its feature, and runs on loopback: status $status"
-	else
-		echo "FAIL an image without virtio-net: status $status, or no message naming the device and its feature"
-		tail -10 <<<"$output" | sed 's/^/     /'
-		failures=$((failures + 1))
-	fi
+	# No network driver; and EC2's, ENA alone.
+	local name
+	for features in ipv4,timer-tsc-deadline,pci-ecam platform-aws; do
+		case "$features" in
+		platform-aws) name="platform-aws, with ENA alone" ;;
+		*) name="an image without a network driver" ;;
+		esac
+		output=$(BASE_KERNEL_USER_NETWORK= BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} --no-default-features --features "$features" --example network -- 1 2>&1 </dev/null)
+		status=$?
+		if [ "$status" -eq 0 ] && grep -q "a virtio-net device, .*, which this image was built without: its driver is the feature \`virtio-net\`" <<<"$output"; then
+			echo "ok   $name: names the device and its feature, and runs on loopback: status $status"
+		else
+			echo "FAIL $name: status $status, or no message naming the device and its feature"
+			tail -10 <<<"$output" | sed 's/^/     /'
+			failures=$((failures + 1))
+		fi
+	done
 }
 
 # dhcp_check [NAME LINES VARIABLE=VALUE...]: boot the `network` example on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port; with NAME, on the machine the variables make for `run.sh`, its log having each of LINES, patterns separated by `|`, so that the check shows the machine is as asked.

@@ -3,8 +3,10 @@
 
 //! Network device drivers, and the queue pairs the network's shards use, whichever driver's they are.
 //!
-//! Each driver is a Cargo feature: `virtio-net`, which its transports, `virtio-modern` and `virtio-legacy`, bring; and `gvnic`, Google Compute Engine's NIC; each brings `network-driver` too, which says the image has one. A queue pair and its transmitter are enums of the drivers the image has, dispatched statically, so that an image with one driver has nothing to choose between, and one with none, which has loopback alone, has none to choose from. A device whose driver the image was built without is named at boot, with the feature that would drive it.
+//! Each driver is a Cargo feature: `virtio-net`, which its transports, `virtio-modern` and `virtio-legacy`, bring; `gvnic`, Google Compute Engine's NIC; and `ena`, Amazon EC2's; each brings `network-driver` too, which says the image has one. A queue pair and its transmitter are enums of the drivers the image has, dispatched statically, so that an image with one driver has nothing to choose between, and one with none, which has loopback alone, has none to choose from. A device whose driver the image was built without is named at boot, with the feature that would drive it.
 
+#[cfg(feature = "ena")]
+pub mod ena;
 #[cfg(feature = "gvnic")]
 pub mod gvnic;
 #[cfg(feature = "virtio-net")]
@@ -93,6 +95,29 @@ const GVNIC: Option<Start> = Some(start_gvnic);
 #[cfg(not(feature = "gvnic"))]
 const GVNIC: Option<Start> = None;
 
+/// ENA's identity: Amazon's vendor ID, and its device IDs.
+const ENA_VENDOR: u16 = 0x1D0F;
+const ENA_DEVICES: [u16; 5] = [0x0EC2, 0x1EC2, 0xEC20, 0xEC21, 0x0051];
+
+/// Whether `function` is an ENA device, Amazon EC2's Elastic Network Adapter.
+pub fn is_ena(function: &Function) -> bool {
+    function.vendor == ENA_VENDOR && ENA_DEVICES.contains(&function.device_id)
+}
+
+#[cfg(feature = "ena")]
+fn start_ena(function: Function, pairs: usize) -> Result<Started, String> {
+    let device = ena::start(function, pairs)?;
+    Ok((
+        device.mac,
+        device.pairs.into_iter().map(QueuePair::Ena).collect(),
+    ))
+}
+
+#[cfg(feature = "ena")]
+const ENA: Option<Start> = Some(start_ena);
+#[cfg(not(feature = "ena"))]
+const ENA: Option<Start> = None;
+
 const DRIVERS: &[Driver] = &[
     Driver {
         name: "virtio-net",
@@ -105,6 +130,12 @@ const DRIVERS: &[Driver] = &[
         feature: "gvnic",
         start: GVNIC,
         matches: is_gvnic,
+    },
+    Driver {
+        name: "ENA",
+        feature: "ena",
+        start: ENA,
+        matches: is_ena,
     },
 ];
 
@@ -155,6 +186,8 @@ pub enum QueuePair {
     Virtio(virtio::QueuePair),
     #[cfg(feature = "gvnic")]
     Gvnic(gvnic::QueuePair),
+    #[cfg(feature = "ena")]
+    Ena(ena::QueuePair),
 }
 
 /// Posts frames to a queue pair's transmit queue; the device is notified at `QueuePair::flush`.
@@ -163,6 +196,8 @@ pub enum Transmitter<'a> {
     Virtio(virtio::Transmitter<'a>),
     #[cfg(feature = "gvnic")]
     Gvnic(gvnic::Transmitter<'a>),
+    #[cfg(feature = "ena")]
+    Ena(ena::Transmitter<'a>),
     /// Only so that an image with no driver uses the lifetime; never made, since no queue pair exists to make it, nor anything outside this module.
     #[doc(hidden)]
     #[cfg(not(feature = "network-driver"))]
@@ -193,6 +228,13 @@ macro_rules! each {
             Self::Gvnic($driver) => {
                 fn $wrap(transmitter: gvnic::Transmitter<'_>) -> Transmitter<'_> {
                     Transmitter::Gvnic(transmitter)
+                }
+                $body
+            }
+            #[cfg(feature = "ena")]
+            Self::Ena($driver) => {
+                fn $wrap(transmitter: ena::Transmitter<'_>) -> Transmitter<'_> {
+                    Transmitter::Ena(transmitter)
                 }
                 $body
             }

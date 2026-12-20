@@ -71,7 +71,7 @@ jobs:
       - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features all-platforms -- -D warnings
       - name: Check each platform's image, built for it alone
         run: |
-          for platform in qemu firecracker cloud-hypervisor gce; do
+          for platform in qemu firecracker cloud-hypervisor gce aws; do
             cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features "platform-$platform" -- -D warnings
           done
       - name: Check an image without a network driver

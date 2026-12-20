@@ -12,7 +12,7 @@ include = ["src/**", "Cargo.toml", "readme.md", "license.md"]
 [features]
 # IPv4, and every capability, so that an image runs on any platform; a platform's image builds only what it needs with `--no-default-features --features platform-…`, and an image for any platform without IPv4 with `--no-default-features --features all-platforms`.
 default = ["ipv4", "all-platforms"]
-all-platforms = ["timer-tsc-deadline", "timer-apic-oneshot", "pci-ecam", "pci-ports", "virtio-modern", "virtio-legacy", "gvnic"]
+all-platforms = ["timer-tsc-deadline", "timer-apic-oneshot", "pci-ecam", "pci-ports", "virtio-modern", "virtio-legacy", "gvnic", "ena"]
 # IPv4, with ARP, ICMP and DHCP (see `base-kernel-net`).
 ipv4 = ["base-kernel-net/ipv4"]
 # The local APIC's timer: in TSC-deadline mode, where the CPU offers it; and one-shot, calibrated at boot, which works on any CPU, for those that do not, as GCP's E2 machines. At least one.
@@ -29,16 +29,21 @@ virtio-modern = ["virtio-net"]
 virtio-legacy = ["virtio-net"]
 # The gVNIC driver, Google Compute Engine's virtual NIC, which its machines from the third generation on have alone, and the earlier ones beside virtio-net (see `base-kernel-gvnic`).
 gvnic = ["network-driver", "dep:base-kernel-gvnic"]
+# The ENA driver, the Elastic Network Adapter of Amazon EC2's Nitro instances, which have it alone (see `base-kernel-ena`).
+ena = ["network-driver", "dep:base-kernel-ena"]
 # Platforms: what an image for each needs, with IPv4, which their usual networks have, and nothing else.
 platform-qemu = ["ipv4", "timer-tsc-deadline", "pci-ecam", "virtio-modern"]
 platform-firecracker = ["ipv4", "timer-tsc-deadline", "pci-ecam", "virtio-modern"]
 platform-cloud-hypervisor = ["ipv4", "timer-tsc-deadline", "pci-ecam", "virtio-modern"]
 # GCP as its E2 machines have shown it: no TSC-deadline timer, no MCFG, and a legacy virtio-net, or gVNIC; the TSC-deadline timer for machines that have it.
 platform-gce = ["ipv4", "timer-tsc-deadline", "timer-apic-oneshot", "pci-ports", "virtio-legacy", "gvnic"]
+# EC2's Nitro instances, with ENA alone; both timers and both ways to PCI's configuration, until a run shows what its machines have.
+platform-aws = ["ipv4", "timer-tsc-deadline", "timer-apic-oneshot", "pci-ecam", "pci-ports", "ena"]
 
 [dependencies]
 base-kernel-net = { path = "../net", version = "0.1.0", default-features = false }
 base-kernel-gvnic = { path = "../gvnic", version = "0.1.0", optional = true }
+base-kernel-ena = { path = "../ena", version = "0.1.0", optional = true }
 # The types of the functions the standard library calls, at the version it was built with.
 hermit-abi = "=0.5.2"
 talc = { version = "5.2", default-features = false }
