@@ -3,7 +3,7 @@
 
 //! gVNIC, Google Compute Engine's virtual NIC (`base_kernel_gvnic`), on the kernel's PCI, memory and time: its registers and doorbells mapped from its BARs, the memory it reaches from the heap, which is identity-mapped, and its notification blocks' MSI-X entries routed to the shard's owner, both of a queue pair's to the same vector.
 //!
-//! Its queues, GQI's with queue page lists, copy frames into and out of pages registered with the device: they cut no TCP segments; the device completes transmitted checksums, and gives each received frame a partial sum of its own, which Linux's driver uses, but never says one is verified, so the stack verifies them.
+//! Its queues, DQO's with raw addressing, as machines from C3 on have them, or else GQI's with queue page lists, copy frames into and out of buffers, which GQI's register with the device: they cut no TCP segments; the device completes transmitted checksums, and verifies received ones, which the driver does not yet trust it to, so the stack verifies them.
 //!
 //! At boot, it says what the device said of itself, its options, and each queue pair's doorbells, since a first run on a machine's gVNIC is otherwise hard to read when it fails.
 
@@ -147,7 +147,11 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
     let device = gvnic::start(bars, revision, msix.entries(), pairs)
         .map_err(|error| alloc::format!("{error}"))?;
     kprintln!(
-        "base-kernel: gVNIC: GQI's queues with queue page lists; link {}; {} notification blocks",
+        "base-kernel: gVNIC: {}; link {}; {} notification blocks",
+        match device.description.format {
+            gvnic::Format::Gqi => "GQI's queues with queue page lists",
+            gvnic::Format::Dqo => "DQO's queues with raw addressing",
+        },
         if device.link { "up" } else { "down" },
         device.blocks
     );
