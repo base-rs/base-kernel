@@ -3,10 +3,7 @@
 
 //! Network device drivers, and the queue pairs the network's shards use, whichever driver's they are.
 //!
-//! Each driver is a Cargo feature: `virtio-net`, which its transports, `virtio-modern` and `virtio-legacy`, bring. A queue pair and its transmitter are enums of the drivers the image has, dispatched statically, so that an image with one driver has nothing to choose between, and one with none, which has loopback alone, has none to choose from. A device whose driver the image was built without is named at boot, with the feature that would drive it.
-
-// Without a driver, the operations have nothing to give their arguments to: no queue pair exists to call them.
-#![cfg_attr(not(feature = "virtio-net"), allow(unused_variables, unused_mut))]
+//! Each driver is a Cargo feature: `virtio-net`, which its transports, `virtio-modern` and `virtio-legacy`, bring; each brings `network-driver` too, which says the image has one. A queue pair and its transmitter are enums of the drivers the image has, dispatched statically, so that an image with one driver has nothing to choose between, and one with none, which has loopback alone, has none to choose from. A device whose driver the image was built without is named at boot, with the feature that would drive it.
 
 #[cfg(feature = "virtio-net")]
 pub mod virtio;
@@ -34,41 +31,52 @@ pub fn is_virtio_net(function: &Function) -> bool {
                 && function.read16(VIRTIO_SUBSYSTEM) == VIRTIO_SUBSYSTEM_NETWORK)
 }
 
+/// A device's MAC address and its queue pairs, one for each shard of the network.
+type Started = ([u8; 6], Vec<QueuePair>);
+
+/// Set up the device at a function with up to so many queue pairs, or say why not.
+type Start = fn(Function, usize) -> Result<Started, &'static str>;
+
 /// A network device base-kernel has a driver for.
 struct Driver {
     /// What the device is called.
     name: &'static str,
-    /// The feature that builds its driver, and whether this image has it.
+    /// The feature that builds its driver; and the driver, if this image has it.
     feature: &'static str,
-    built: bool,
+    start: Option<Start>,
     /// Whether a PCI function is such a device.
     matches: fn(&Function) -> bool,
 }
 
+#[cfg(feature = "virtio-net")]
+fn start_virtio(function: Function, pairs: usize) -> Result<Started, &'static str> {
+    let device = virtio::VirtioNet::new(function, pairs)?;
+    let mac = device.mac();
+    Ok((
+        mac,
+        device
+            .into_pairs()
+            .into_iter()
+            .map(QueuePair::Virtio)
+            .collect(),
+    ))
+}
+
+#[cfg(feature = "virtio-net")]
+const VIRTIO: Option<Start> = Some(start_virtio);
+#[cfg(not(feature = "virtio-net"))]
+const VIRTIO: Option<Start> = None;
+
 const DRIVERS: &[Driver] = &[Driver {
     name: "virtio-net",
     feature: "virtio-net",
-    built: cfg!(feature = "virtio-net"),
+    start: VIRTIO,
     matches: is_virtio_net,
 }];
 
-/// The first network device the image has a driver for, set up with up to `pairs` queue pairs: its MAC address, and its queue pairs, one for each shard of the network. Every other network controller is named: one whose driver the image was built without, with the feature that builds it; one base-kernel has no driver for, such as ENA, as such, so that a cloud's serial log says why the network is missing.
-pub fn probe(functions: &[Function], pairs: usize) -> Option<([u8; 6], Vec<QueuePair>)> {
-    #[cfg(feature = "virtio-net")]
-    if let Some(function) = functions.iter().find(|function| is_virtio_net(function)) {
-        match virtio::VirtioNet::new(*function, pairs) {
-            Ok(device) => {
-                let mac = device.mac();
-                let pairs = device.into_pairs().into_iter().map(QueuePair::Virtio);
-                return Some((mac, pairs.collect()));
-            }
-            Err(message) => kprintln!("base-kernel: virtio-net: {message}"),
-        }
-    }
-    for function in functions
-        .iter()
-        .filter(|function| function.read8(PCI_CLASS) == PCI_CLASS_NETWORK)
-    {
+/// The first network device, in PCI's order, that a driver the image has sets up, with up to `pairs` queue pairs: its MAC address and its queue pairs. Each before it is named: one its driver could not set up, saying why; one whose driver the image was built without, with the feature that builds it; and any other network controller, such as ENA, as one no driver takes, so that a cloud's serial log says why the network is missing.
+pub fn probe(functions: &[Function], pairs: usize) -> Option<Started> {
+    for function in functions {
         let at = (
             function.vendor,
             function.device_id,
@@ -77,8 +85,14 @@ pub fn probe(functions: &[Function], pairs: usize) -> Option<([u8; 6], Vec<Queue
             function.function,
         );
         match DRIVERS.iter().find(|driver| (driver.matches)(function)) {
-            // A device with a driver was taken, or said why not, above.
-            Some(Driver { built: true, .. }) => {}
+            Some(Driver {
+                name,
+                start: Some(start),
+                ..
+            }) => match start(*function, pairs) {
+                Ok(started) => return Some(started),
+                Err(message) => kprintln!("base-kernel: {name}: {message}"),
+            },
             Some(Driver { name, feature, .. }) => kprintln!(
                 "base-kernel: network: a {name} device, {:04x}:{:04x} at {:02x}:{:02x}.{}, which this image was built without: its driver is the feature `{feature}`",
                 at.0,
@@ -87,7 +101,7 @@ pub fn probe(functions: &[Function], pairs: usize) -> Option<([u8; 6], Vec<Queue
                 at.3,
                 at.4
             ),
-            None => kprintln!(
+            None if function.read8(PCI_CLASS) == PCI_CLASS_NETWORK => kprintln!(
                 "base-kernel: network: no driver for the network controller {:04x}:{:04x} at {:02x}:{:02x}.{}",
                 at.0,
                 at.1,
@@ -95,6 +109,7 @@ pub fn probe(functions: &[Function], pairs: usize) -> Option<([u8; 6], Vec<Queue
                 at.3,
                 at.4
             ),
+            None => {}
         }
     }
     None
@@ -110,25 +125,40 @@ pub enum QueuePair {
 pub enum Transmitter<'a> {
     #[cfg(feature = "virtio-net")]
     Virtio(virtio::Transmitter<'a>),
-    /// Only so that an image with no driver uses the lifetime; never made, since no queue pair exists to make it.
+    /// Only so that an image with no driver uses the lifetime; never made, since no queue pair exists to make it, nor anything outside this module.
     #[doc(hidden)]
-    #[cfg(not(feature = "virtio-net"))]
-    Never(core::marker::PhantomData<&'a ()>),
+    #[cfg(not(feature = "network-driver"))]
+    Never(NoDriver<'a>),
 }
 
-/// `$body` for the driver's own value, `$value` being `QueuePair` or `Transmitter`.
+/// What an image with no driver's `Transmitter` holds, which only this module could make.
+#[doc(hidden)]
+#[cfg(not(feature = "network-driver"))]
+pub struct NoDriver<'a>(core::marker::PhantomData<&'a ()>);
+
+/// `$body` for the driver's own value, `$value` being `QueuePair` or `Transmitter`; with `$wrap`, the same driver's `Transmitter` variant, to make one of its own.
 macro_rules! each {
     ($value:expr, $driver:ident => $body:expr) => {
+        each!($value, $driver, _wrap => $body)
+    };
+    ($value:expr, $driver:ident, $wrap:ident => $body:expr) => {
         match $value {
             #[cfg(feature = "virtio-net")]
-            Self::Virtio($driver) => $body,
-            #[allow(unreachable_patterns)]
-            #[cfg(not(feature = "virtio-net"))]
+            Self::Virtio($driver) => {
+                // A function, which any transmitter's lifetime fits.
+                fn $wrap(transmitter: virtio::Transmitter<'_>) -> Transmitter<'_> {
+                    Transmitter::Virtio(transmitter)
+                }
+                $body
+            }
+            #[cfg(not(feature = "network-driver"))]
             _ => unreachable!(),
         }
     };
 }
 
+// Without a driver, the operations have nothing to give their arguments to: no queue pair exists to call them.
+#[cfg_attr(not(feature = "network-driver"), allow(unused_variables, unused_mut))]
 impl QueuePair {
     /// Route the pair's interrupts to `vector` on the CPU with this APIC ID.
     pub fn route_interrupts(&self, apic_id: u32, vector: u8) -> Result<(), &'static str> {
@@ -141,19 +171,19 @@ impl QueuePair {
         limit: usize,
         mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
     ) -> usize {
-        each!(self, pair => pair.receive(limit, |frame, verified, transmitter| {
-            handle(frame, verified, Transmitter::Virtio(transmitter))
+        each!(self, pair, wrap => pair.receive(limit, |frame, verified, transmitter| {
+            handle(frame, verified, wrap(transmitter))
         }))
     }
 
     /// A transmitter, for frames that are not answers to received ones.
     pub fn transmitter(&mut self) -> Transmitter<'_> {
-        each!(self, pair => Transmitter::Virtio(pair.transmitter()))
+        each!(self, pair, wrap => wrap(pair.transmitter()))
     }
 
     /// The most payload a TCP segment over IPv6 if `ipv6`, or else IPv4, may carry for the device to cut into segments (see `Transmitter::send_segmented`), if it cuts them.
     pub fn segmentation(&self, ipv6: bool) -> Option<usize> {
-        each!(self, pair => pair.segments(ipv6).then_some(virtio::SEGMENTATION_BURST))
+        each!(self, pair => pair.segmentation(ipv6))
     }
 
     /// Notify the device of frames posted since the last flush.
@@ -185,6 +215,7 @@ impl QueuePair {
     }
 }
 
+#[cfg_attr(not(feature = "network-driver"), allow(unused_variables, unused_mut))]
 impl Transmitter<'_> {
     /// Whether the device completes checksums (see `send_checksummed`).
     pub fn completes_checksums(&self) -> bool {

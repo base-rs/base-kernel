@@ -54,7 +54,7 @@ const GATHER_LIMIT: usize = 14 + 40 + 65_535;
 const LARGE_BUFFERS: u16 = 16;
 const LARGE_SIZE: usize = 66 * 1024;
 /// The most payload a segmented frame carries, which `LARGE_SIZE` has room for after the virtio, Ethernet, IPv4 and longest TCP headers.
-pub const SEGMENTATION_BURST: usize = 65_535 - 20 - 60;
+const SEGMENTATION_BURST: usize = 65_535 - 20 - 60;
 /// Room for a 1514-byte frame and the header, without mergeable receive buffers.
 const BUFFER_SIZE: u32 = 2048;
 const QUEUE_SIZE: u16 = 256;
@@ -468,9 +468,9 @@ impl QueuePair {
         }
     }
 
-    /// Whether the device cuts large TCP segments over IPv6 if `ipv6`, or else IPv4 (see `Transmitter::send_segmented`).
-    pub fn segments(&self, ipv6: bool) -> bool {
-        self.segments[usize::from(ipv6)]
+    /// The most payload a TCP segment over IPv6 if `ipv6`, or else IPv4, may carry for the device to cut into segments (see `Transmitter::send_segmented`), if it cuts them.
+    pub fn segmentation(&self, ipv6: bool) -> Option<usize> {
+        self.segments[usize::from(ipv6)].then_some(SEGMENTATION_BURST)
     }
 
     /// Notify the device of frames posted since the last flush.
@@ -556,7 +556,7 @@ impl Transmitter<'_> {
         })
     }
 
-    /// Transmit a TCP segment of up to `SEGMENTATION_BURST` bytes of payload, which the device cuts as `segmentation` says, completing each piece's checksum, into one of the large buffers. Returns `false` if no transmit descriptor or large buffer is free. Only for a device that `QueuePair::segments`.
+    /// Transmit a TCP segment of up to `SEGMENTATION_BURST` bytes of payload, which the device cuts as `segmentation` says, completing each piece's checksum, into one of the large buffers. Returns `false` if no transmit descriptor or large buffer is free. Only for a device whose `QueuePair::segmentation` is some, for the segment's family.
     pub fn send_segmented(
         &mut self,
         segmentation: base_kernel_net::Segmentation,
