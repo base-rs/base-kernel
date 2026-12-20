@@ -5,4 +5,5 @@
 
 pub mod net;
 pub mod pci;
+#[cfg(feature = "virtio-net")]
 pub mod virtio;

@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The network: a shard for each of the virtio-net device's queue pairs (one per CPU, as far as the device allows), or one per CPU, for loopback, without a device. Each shard is an IPv4 and IPv6 stack (`base_kernel_net::Stack`) and its queue pair behind its own lock.
+//! The network: a shard for each of the network device's queue pairs (one per CPU, as far as the device allows), or one per CPU, for loopback, without a device. Each shard is an IPv4 and IPv6 stack (`base_kernel_net::Stack`) and its queue pair behind its own lock.
 //!
 //! Any thread takes a shard's lock to use the sockets in it. Each shard has an owner, one of the selector's workers, which polls the queue pair for received frames and runs the stack's timers, woken by the queue pair's interrupt, or by an operation on another thread that gives the stack an earlier timer. Senders reclaim transmitted buffers themselves, so sending needs nothing from the owner.
 //!
@@ -11,7 +11,7 @@
 //!
 //! Configured by DHCP, the interface's address comes from shard 0's stack, which runs the client because it holds every UDP socket; `with` hands each change of lease to the other shards once shard 0 is released. Shard 0 also autoconfigures IPv6 on the interface, whose changes `with` hands on in the same way.
 
-use crate::drivers::net::virtio::{QueuePair, Transmitter};
+use crate::drivers::net::{QueuePair, Transmitter};
 use crate::interrupt::{self, Registration};
 use crate::thread::{Thread, scheduler};
 use crate::{arch, cpu, kprintln, thread, time};
@@ -123,8 +123,8 @@ fn shard(
     let mut stack = Stack::new(interface);
     stack.set_shard(index, count);
     for ipv6 in [false, true] {
-        if device.as_ref().is_some_and(|device| device.segments(ipv6)) {
-            stack.set_segmentation(crate::drivers::net::virtio::SEGMENTATION_BURST, ipv6);
+        if let Some(burst) = device.as_ref().and_then(|device| device.segmentation(ipv6)) {
+            stack.set_segmentation(burst, ipv6);
         }
     }
     // Unpredictable ephemeral ports and TCP sequence numbers, from the processor's random number generator.
@@ -608,10 +608,10 @@ impl Shard {
         if stack.is_blocked() {
             stack.retry_blocked(now, &mut Sink(Some(&mut device.transmitter())));
         }
-        let received = device.receive(BATCH, |frame, verified, transmitter| {
+        let received = device.receive(BATCH, |frame, verified, mut transmitter| {
             let steering = stack.steer(frame);
             if matches!(steering, Steering::Here | Steering::Everywhere) {
-                let sink = &mut Sink(Some(transmitter));
+                let sink = &mut Sink(Some(&mut transmitter));
                 receive_into(stack, frame, verified, now, sink, wakers);
             }
             if steering != Steering::Here {

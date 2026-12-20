@@ -7,6 +7,8 @@
 //!
 //! With `VIRTIO_NET_F_MQ`, the device has up to `max_virtqueue_pairs` receive and transmit queue pairs, of which the driver enables some through the control queue; each pair is a `QueuePair`, for one shard of the network, raising its own MSI-X entry. Which pair the device delivers a frame to is its choice: a tap device sends a flow's frames to the queue that last transmitted on it, or else by a hash of the flow.
 
+#[cfg(doc)]
+use crate::drivers::net::is_virtio_net;
 use crate::drivers::pci::Function;
 use crate::drivers::virtio::pci::{FEATURE_VERSION_1, NO_VECTOR, Transport};
 use crate::drivers::virtio::queue::Queue;
@@ -56,21 +58,6 @@ pub const SEGMENTATION_BURST: usize = 65_535 - 20 - 60;
 /// Room for a 1514-byte frame and the header, without mergeable receive buffers.
 const BUFFER_SIZE: u32 = 2048;
 const QUEUE_SIZE: u16 = 256;
-
-pub const VENDOR: u16 = 0x1AF4;
-/// A modern device's ID; and that of a transitional device, which offers the legacy interface beside the modern one, or of a legacy device alone, as GCP's virtio-net is, which say what they are in their subsystem ID.
-pub const DEVICE: u16 = 0x1041;
-pub const TRANSITIONAL_DEVICE: u16 = 0x1000;
-const SUBSYSTEM: u16 = 0x2E;
-const SUBSYSTEM_NETWORK: u16 = 1;
-
-/// Whether `function` is a virtio-net device: modern, or transitional or legacy, whose modern interface the driver uses if it has one, and its legacy one otherwise.
-pub fn is_virtio_net(function: &Function) -> bool {
-    function.vendor == VENDOR
-        && (function.device_id == DEVICE
-            || function.device_id == TRANSITIONAL_DEVICE
-                && function.read16(SUBSYSTEM) == SUBSYSTEM_NETWORK)
-}
 
 /// The device: its MAC address and the queue pairs it was set up with.
 pub struct VirtioNet {
@@ -180,7 +167,7 @@ fn enable(
 }
 
 impl VirtioNet {
-    /// Initialize the virtio-net device at `function`, with up to `pairs` queue pairs.
+    /// Initialize the virtio-net device at `function` (see `is_virtio_net`), with up to `pairs` queue pairs.
     pub fn new(function: Function, pairs: usize) -> Result<Self, &'static str> {
         let transport = Transport::new(function)?;
         let wanted = FEATURE_VERSION_1
@@ -398,7 +385,7 @@ impl QueuePair {
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], bool, &mut Transmitter<'_>),
+        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
     ) -> usize {
         let mut count = 0;
         let mut posted = false;
@@ -408,7 +395,7 @@ impl QueuePair {
             };
             let length = (used.length as usize).min(BUFFER_SIZE as usize);
             let buffer = self.receive.buffer(used.index);
-            let mut transmitter = Transmitter {
+            let transmitter = Transmitter {
                 queue: &mut self.transmit,
                 free: &mut self.free,
                 pending: &mut self.pending,
@@ -426,7 +413,7 @@ impl QueuePair {
                 gather.remaining -= 1;
                 if gather.remaining == 0 {
                     if gather.fits {
-                        handle(&gather.frame, gather.verified, &mut transmitter);
+                        handle(&gather.frame, gather.verified, transmitter);
                     }
                     count += 1;
                 }
@@ -442,7 +429,7 @@ impl QueuePair {
                 };
                 if spread <= 1 {
                     // The device-written buffer is not touched by the device again until it is posted below.
-                    handle(frame, verified, &mut transmitter);
+                    handle(frame, verified, transmitter);
                     count += 1;
                 } else {
                     let mut gathered = core::mem::take(&mut self.gathered);

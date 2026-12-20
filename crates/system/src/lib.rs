@@ -9,13 +9,16 @@
 #![cfg(target_os = "hermit")]
 #![no_std]
 
-// A platform's image needs a way to time, to reach PCI, and to drive virtio's devices: at least one of each (see `Cargo.toml`).
+// A platform's image needs a way to time and to reach PCI: at least one of each; and virtio-net, if it has it, one of virtio's transports (see `Cargo.toml`). An image with no network driver has loopback alone.
 #[cfg(not(any(feature = "timer-tsc-deadline", feature = "timer-apic-oneshot")))]
 compile_error!("enable `timer-tsc-deadline` or `timer-apic-oneshot`, or a `platform-…` feature");
 #[cfg(not(any(feature = "pci-ecam", feature = "pci-ports")))]
 compile_error!("enable `pci-ecam` or `pci-ports`, or a `platform-…` feature");
-#[cfg(not(any(feature = "virtio-modern", feature = "virtio-legacy")))]
-compile_error!("enable `virtio-modern` or `virtio-legacy`, or a `platform-…` feature");
+#[cfg(all(
+    feature = "virtio-net",
+    not(any(feature = "virtio-modern", feature = "virtio-legacy"))
+))]
+compile_error!("`virtio-net` needs `virtio-modern` or `virtio-legacy`, or a `platform-…` feature");
 
 extern crate alloc;
 
@@ -93,10 +96,6 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
     array
 }
 
-/// A PCI function's base class, and that of network controllers.
-const PCI_CLASS: u16 = 0x0B;
-const PCI_CLASS_NETWORK: u8 = 0x02;
-
 /// Nanoseconds, shown as seconds to the millisecond.
 struct Seconds(u64);
 
@@ -116,37 +115,14 @@ impl core::fmt::Display for Seconds {
 /// How long boot waits for DHCP's first lease before starting the program, which may then find itself without an address until one is granted.
 const DHCP_WAIT: u64 = 10_000_000_000;
 
-/// Set up the network: loopback always, and a virtio-net device if there is one, configured for each family as the boot parameters say (`base_kernel_net::parameters`): by default, IPv4 by DHCP and IPv6 by SLAAC; with a queue pair, and so a shard of the network, for each CPU, as far as the device has them. With DHCP, boot waits up to `DHCP_WAIT` for a lease. Parameters that cannot be parsed leave the device unused.
+/// Set up the network: loopback always, and the first network device the image has a driver for, if there is one (`drivers::net::probe`), configured for each family as the boot parameters say (`base_kernel_net::parameters`): by default, IPv4 by DHCP and IPv6 by SLAAC; with a queue pair, and so a shard of the network, for each CPU, as far as the device has them. With DHCP, boot waits up to `DHCP_WAIT` for a lease. Parameters that cannot be parsed leave the device unused.
 fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     use base_kernel_net::parameters::{Ipv4, Ipv6, Parameters};
-    use drivers::net::virtio::{self, VirtioNet};
-    let functions = drivers::pci::functions();
-    let device = functions
-        .iter()
-        .find(|function| virtio::is_virtio_net(function))
-        .and_then(|function| {
-            VirtioNet::new(*function, cpu::count())
-                .inspect_err(|message| kprintln!("base-kernel: virtio-net: {message}"))
-                .ok()
-        });
-    let Some(device) = device else {
-        // A network controller no driver takes, such as gVNIC or ENA, is named, so that a cloud's serial log says why the network is missing.
-        for function in functions.iter().filter(|function| {
-            function.read8(PCI_CLASS) == PCI_CLASS_NETWORK && !virtio::is_virtio_net(function)
-        }) {
-            kprintln!(
-                "base-kernel: network: no driver for the network controller {:04x}:{:04x} at {:02x}:{:02x}.{}",
-                function.vendor,
-                function.device_id,
-                function.bus,
-                function.device,
-                function.function
-            );
-        }
+    let Some((mac, pairs)) = drivers::net::probe(&drivers::pci::functions(), cpu::count()) else {
         network::init(None);
         return;
     };
-    let mac = base_kernel_net::ethernet::MacAddress(device.mac());
+    let mac = base_kernel_net::ethernet::MacAddress(mac);
     let words = parameters.filter_map(|word| core::str::from_utf8(word).ok());
     let configuration = match Parameters::parse(words) {
         Ok((configuration, warnings)) => {
@@ -161,7 +137,6 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
             return;
         }
     };
-    let pairs = device.into_pairs();
     let queues = pairs.len();
     let ipv4 = match configuration.ipv4 {
         Ipv4::Dhcp => alloc::string::String::from("by DHCP"),
