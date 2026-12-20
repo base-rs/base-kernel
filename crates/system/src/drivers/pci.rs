@@ -1,15 +1,30 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! PCI enumeration through the memory-mapped configuration space (ECAM), from ACPI's MCFG.
+//! PCI enumeration through the memory-mapped configuration space (ECAM), from ACPI's MCFG; or, on a machine without one, as GCP's and QEMU's i440FX are, through the legacy configuration ports (mechanism #1, 0xCF8 and 0xCFC), which reach each function's first 256 bytes, where its capabilities are.
 //!
-//! QEMU's firmware has already assigned every BAR, so the kernel reads addresses rather than allocating them. Enumeration walks bridges from bus 0 instead of probing every bus, since each configuration access is a VM exit.
+//! The firmware has already assigned every BAR, so the kernel reads addresses rather than allocating them. Enumeration walks bridges from bus 0 instead of probing every bus, since each configuration access is a VM exit.
 
 use crate::acpi::{self, PciSegment};
+use crate::arch::{inb, inl, inw, outl, outw};
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
+use spin::Mutex;
+
+/// The legacy mechanism's address and data ports, and the address's enable bit.
+const CONFIG_ADDRESS: u16 = 0xCF8;
+const CONFIG_DATA: u16 = 0xCFC;
+const CONFIG_ENABLE: u32 = 1 << 31;
+/// A host bridge's base class and subclass.
+const CLASS_BRIDGE: u8 = 0x06;
+const SUBCLASS_HOST: u8 = 0x00;
+/// How much of a function's configuration space the legacy ports reach.
+const PORTS_REACH: u16 = 256;
+/// Held across a legacy access, which writes the address and then reads or writes the data.
+static PORTS: Mutex<()> = Mutex::new(());
 
 const COMMAND: u16 = 0x04;
+const COMMAND_IO: u16 = 1 << 0;
 const COMMAND_MEMORY: u16 = 1 << 1;
 const COMMAND_BUS_MASTER: u16 = 1 << 2;
 const COMMAND_INTX_DISABLE: u16 = 1 << 10;
@@ -20,7 +35,7 @@ pub const CAPABILITY_VENDOR: u8 = 0x09;
 /// One PCI function, addressed through its 4 KiB of configuration space.
 #[derive(Clone, Copy, Debug)]
 pub struct Function {
-    config: u64,
+    config: Config,
     pub bus: u8,
     pub device: u8,
     pub function: u8,
@@ -28,25 +43,87 @@ pub struct Function {
     pub device_id: u16,
 }
 
+/// How a function's configuration space is reached: at its address in the ECAM, 4 KiB; or through the legacy ports, by its bus, device and function, 256 bytes.
+#[derive(Clone, Copy, Debug)]
+enum Config {
+    Memory(u64),
+    Ports(u32),
+}
+
+impl Config {
+    fn ports(bus: u8, device: u8, function: u8) -> Self {
+        Config::Ports(
+            CONFIG_ENABLE
+                | u32::from(bus) << 16
+                | u32::from(device) << 11
+                | u32::from(function) << 8,
+        )
+    }
+
+    /// Select the register holding `offset`, below 256, through the legacy ports, returning the data port that reaches it, and the lock held meanwhile.
+    fn select(address: u32, offset: u16) -> (spin::MutexGuard<'static, ()>, u16) {
+        let guard = PORTS.lock();
+        outl(CONFIG_ADDRESS, address | u32::from(offset & 0xFC));
+        (guard, CONFIG_DATA + (offset & 3))
+    }
+}
+
 impl Function {
     pub fn read8(&self, offset: u16) -> u8 {
-        // SAFETY: The configuration space is identity-mapped device memory; `offset` is within its 4 KiB.
-        unsafe { read_volatile((self.config + u64::from(offset & 0xFFF)) as *const u8) }
+        match self.config {
+            // SAFETY: The configuration space is identity-mapped device memory; `offset` is within its 4 KiB.
+            Config::Memory(base) => unsafe {
+                read_volatile((base + u64::from(offset & 0xFFF)) as *const u8)
+            },
+            // Beyond the legacy ports' reach: as if absent.
+            Config::Ports(_) if offset >= PORTS_REACH => u8::MAX,
+            Config::Ports(address) => {
+                let (_guard, port) = Config::select(address, offset);
+                inb(port)
+            }
+        }
     }
 
     pub fn read16(&self, offset: u16) -> u16 {
-        // SAFETY: As for `read8`, aligned.
-        unsafe { read_volatile((self.config + u64::from(offset & 0xFFE)) as *const u16) }
+        match self.config {
+            // SAFETY: As for `read8`, aligned.
+            Config::Memory(base) => unsafe {
+                read_volatile((base + u64::from(offset & 0xFFE)) as *const u16)
+            },
+            Config::Ports(_) if offset >= PORTS_REACH => u16::MAX,
+            Config::Ports(address) => {
+                let (_guard, port) = Config::select(address, offset & !1);
+                inw(port)
+            }
+        }
     }
 
     pub fn read32(&self, offset: u16) -> u32 {
-        // SAFETY: As for `read8`, aligned.
-        unsafe { read_volatile((self.config + u64::from(offset & 0xFFC)) as *const u32) }
+        match self.config {
+            // SAFETY: As for `read8`, aligned.
+            Config::Memory(base) => unsafe {
+                read_volatile((base + u64::from(offset & 0xFFC)) as *const u32)
+            },
+            Config::Ports(_) if offset >= PORTS_REACH => u32::MAX,
+            Config::Ports(address) => {
+                let (_guard, port) = Config::select(address, offset & !3);
+                inl(port)
+            }
+        }
     }
 
     pub fn write16(&self, offset: u16, value: u16) {
-        // SAFETY: As for `read8`; callers write registers they own.
-        unsafe { write_volatile((self.config + u64::from(offset & 0xFFE)) as *mut u16, value) }
+        match self.config {
+            // SAFETY: As for `read8`; callers write registers they own.
+            Config::Memory(base) => unsafe {
+                write_volatile((base + u64::from(offset & 0xFFE)) as *mut u16, value)
+            },
+            Config::Ports(_) if offset >= PORTS_REACH => {}
+            Config::Ports(address) => {
+                let (_guard, port) = Config::select(address, offset & !1);
+                outw(port, value);
+            }
+        }
     }
 
     /// The memory address that BAR `index` decodes, or `None` for an I/O or unassigned BAR.
@@ -65,6 +142,16 @@ impl Function {
             u64::from(low & !0xF)
         };
         (address != 0).then_some(address)
+    }
+
+    /// The I/O port at which BAR `index` decodes, or `None` for a memory or unassigned BAR.
+    pub fn io_bar(&self, index: u8) -> Option<u16> {
+        if index > 5 {
+            return None;
+        }
+        let low = self.read32(0x10 + 4 * u16::from(index));
+        let port = u16::try_from(low & !0b11).ok()?;
+        (low & 1 != 0 && port != 0).then_some(port)
     }
 
     /// The offsets of the function's capabilities with this ID.
@@ -89,49 +176,74 @@ impl Function {
         })
     }
 
-    /// Let the function decode its memory BARs and master the bus (DMA, and MSI-X messages), with legacy interrupts off.
+    /// Let the function decode its memory and I/O BARs and master the bus (DMA, and MSI-X messages), with legacy interrupts off.
     pub fn enable(&self) {
         let command = self.read16(COMMAND);
         self.write16(
             COMMAND,
-            command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
+            command | COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
         );
     }
 }
 
-fn config_address(segment: &PciSegment, bus: u8, device: u8, function: u8) -> u64 {
-    segment.base + (u64::from(bus) << 20) + (u64::from(device) << 15) + (u64::from(function) << 12)
+/// How the configuration spaces on a bus are reached: through an ECAM segment, or the legacy ports.
+#[derive(Clone, Copy)]
+enum Space<'a> {
+    Segment(&'a PciSegment),
+    Ports,
 }
 
-fn scan_bus(segment: &PciSegment, bus: u8, functions: &mut Vec<Function>, depth: u32) {
-    if bus < segment.first_bus || bus > segment.last_bus || depth > 8 {
+impl Space<'_> {
+    fn config(&self, bus: u8, device: u8, function: u8) -> Config {
+        match self {
+            Space::Segment(segment) => Config::Memory(
+                segment.base
+                    + (u64::from(bus) << 20)
+                    + (u64::from(device) << 15)
+                    + (u64::from(function) << 12),
+            ),
+            Space::Ports => Config::ports(bus, device, function),
+        }
+    }
+
+    fn covers(&self, bus: u8) -> bool {
+        match self {
+            Space::Segment(segment) => (segment.first_bus..=segment.last_bus).contains(&bus),
+            Space::Ports => true,
+        }
+    }
+}
+
+fn scan_bus(space: Space, bus: u8, functions: &mut Vec<Function>, depth: u32) {
+    if !space.covers(bus) || depth > 8 {
         return;
     }
     for device in 0..32 {
         for function in 0..8 {
-            let config = config_address(segment, bus, device, function);
-            // SAFETY: The configuration space is below 4 GiB on QEMU, identity-mapped, and covers this bus.
-            let id = unsafe { read_volatile(config as *const u32) };
+            let mut found = Function {
+                config: space.config(bus, device, function),
+                bus,
+                device,
+                function,
+                vendor: 0,
+                device_id: 0,
+            };
+            let id = found.read32(0);
             let vendor = id as u16;
-            if vendor == 0xFFFF {
+            // No function answers with all ones; through the legacy ports, perhaps with zeros.
+            if vendor == 0xFFFF || vendor == 0 {
                 if function == 0 {
                     break;
                 }
                 continue;
             }
-            let found = Function {
-                config,
-                bus,
-                device,
-                function,
-                vendor,
-                device_id: (id >> 16) as u16,
-            };
+            found.vendor = vendor;
+            found.device_id = (id >> 16) as u16;
             functions.push(found);
             let header = found.read8(0x0E);
             // A PCI-to-PCI bridge: scan its secondary bus.
             if header & 0x7F == 1 {
-                scan_bus(segment, found.read8(0x19), functions, depth + 1);
+                scan_bus(space, found.read8(0x19), functions, depth + 1);
             }
             // Only multifunction devices have functions beyond 0.
             if function == 0 && header & 0x80 == 0 {
@@ -141,16 +253,50 @@ fn scan_bus(segment: &PciSegment, bus: u8, functions: &mut Vec<Function>, depth:
     }
 }
 
+/// Whether the legacy configuration ports are there: the address port reads back what was written, as Linux checks (`pci_check_type1`), and, since a monitor without them may echo what was written to any port, 00:00.0 is a host bridge, as Linux's `pci_sanity_check` asks of a bus.
+fn ports_present() -> bool {
+    let echoed = {
+        let _guard = PORTS.lock();
+        let saved = inl(CONFIG_ADDRESS);
+        outl(CONFIG_ADDRESS, CONFIG_ENABLE);
+        let echoed = inl(CONFIG_ADDRESS) == CONFIG_ENABLE;
+        outl(CONFIG_ADDRESS, saved);
+        echoed
+    };
+    let host = Function {
+        config: Config::ports(0, 0, 0),
+        bus: 0,
+        device: 0,
+        function: 0,
+        vendor: 0,
+        device_id: 0,
+    };
+    echoed && host.read8(0x0B) == CLASS_BRIDGE && host.read8(0x0A) == SUBCLASS_HOST
+}
+
 /// Every PCI function, in bus order.
 pub fn functions() -> Vec<Function> {
     let mut functions = Vec::new();
-    for segment in acpi::pci_segments() {
+    let segments = acpi::pci_segments();
+    for segment in &segments {
         // On QEMU the configuration space lies below 4 GiB; elsewhere, map it before reading.
         let size = (u64::from(segment.last_bus) + 1) << 20;
         if crate::memory::map_device(segment.base, size).is_err() {
             continue;
         }
-        scan_bus(&segment, segment.first_bus, &mut functions, 0);
+        scan_bus(
+            Space::Segment(segment),
+            segment.first_bus,
+            &mut functions,
+            0,
+        );
+    }
+    // Without an MCFG, the legacy ports, from bus 0, if there are any: the address port keeps its enable bit only where it is.
+    if segments.is_empty() && ports_present() {
+        crate::kprintln!(
+            "base-kernel: PCI through the legacy configuration ports, without an MCFG"
+        );
+        scan_bus(Space::Ports, 0, &mut functions, 0);
     }
     functions
 }

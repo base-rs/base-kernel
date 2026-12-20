@@ -58,33 +58,62 @@ pub unsafe fn init(rsdp: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The addresses of the tables the root table lists: the XSDT's, or else the RSDT's.
+fn tables() -> impl Iterator<Item = u64> {
+    let rsdp = ROOT.load(Ordering::Relaxed);
+    // SAFETY: `init` checked the root pointer; the firmware's tables are identity-mapped and read without assuming alignment.
+    let (table, entry_size, entries) = unsafe {
+        let root = (rsdp != 0).then(|| read_unaligned(rsdp as *const Rsdp));
+        match root {
+            Some(root) => {
+                let (table, entry_size) = if root.revision >= 2 && root.xsdt != 0 {
+                    (root.xsdt, 8)
+                } else {
+                    (u64::from(root.rsdt), 4)
+                };
+                let header = read_unaligned(table as *const Header);
+                let entries =
+                    (header.length as usize).saturating_sub(size_of::<Header>()) / entry_size;
+                (table, entry_size, entries)
+            }
+            None => (0, 4, 0),
+        }
+    };
+    (0..entries).map(move |index| {
+        let entry = table + size_of::<Header>() as u64 + (index * entry_size) as u64;
+        // SAFETY: Within the root table.
+        unsafe {
+            if entry_size == 8 {
+                read_unaligned(entry as *const u64)
+            } else {
+                u64::from(read_unaligned(entry as *const u32))
+            }
+        }
+    })
+}
+
+/// A table's signature.
+fn signature(table: u64) -> [u8; 4] {
+    // SAFETY: `table` came from `tables`, or the FADT.
+    unsafe { read_unaligned(table as *const Header) }.signature
+}
+
 /// The address of the table with this signature, if ACPI has one.
 fn find(signature: &[u8; 4]) -> Option<u64> {
-    let rsdp = ROOT.load(Ordering::Relaxed);
-    if rsdp == 0 {
-        return None;
-    }
-    // SAFETY: `init` checked the root pointer; the firmware's tables are identity-mapped and read without assuming alignment.
-    unsafe {
-        let root = read_unaligned(rsdp as *const Rsdp);
-        let (table, entry_size) = if root.revision >= 2 && root.xsdt != 0 {
-            (root.xsdt, 8)
-        } else {
-            (u64::from(root.rsdt), 4)
-        };
-        let header = read_unaligned(table as *const Header);
-        let entries = (header.length as usize).saturating_sub(size_of::<Header>()) / entry_size;
-        (0..entries)
-            .map(|index| {
-                let entry = table + size_of::<Header>() as u64 + (index * entry_size) as u64;
-                if entry_size == 8 {
-                    read_unaligned(entry as *const u64)
-                } else {
-                    u64::from(read_unaligned(entry as *const u32))
-                }
-            })
-            .find(|&address| read_unaligned(address as *const Header).signature == *signature)
-    }
+    tables().find(|&address| self::signature(address) == *signature)
+}
+
+/// The signatures of every table the root lists, for a message.
+pub fn signatures() -> alloc::string::String {
+    tables()
+        .map(|table| {
+            signature(table)
+                .map(char::from)
+                .iter()
+                .collect::<alloc::string::String>()
+        })
+        .collect::<alloc::vec::Vec<_>>()
+        .join(" ")
 }
 
 /// The variable-length entries after a table's header and `skip` fixed bytes: each entry's type, and the entry's address.
@@ -333,8 +362,16 @@ pub fn fadt() -> Option<Fadt> {
     }
 }
 
-/// The soft-off sleep types for PM1a and PM1b control, from the `\_S5` package in the DSDT at `dsdt`, if it has one in the usual form, as QEMU's: found by scanning the AML, without interpreting it, for a name `_S5_` defined as a package whose first two elements are integer constants, of which the low bytes are taken. A definition in an SSDT, or computed by a method, is not found.
+/// The soft-off sleep types for PM1a and PM1b control, from the `\_S5` package in the DSDT at `dsdt`, or else in an SSDT, if one defines it in the usual form, as QEMU's DSDT does: found by scanning the AML, without interpreting it, for a name `_S5_` defined as a package whose first two elements are integer constants, of which the low bytes are taken. A definition computed by a method is not found.
 pub fn soft_off(dsdt: u64) -> Option<(u8, u8)> {
+    core::iter::once(dsdt)
+        .chain(tables().filter(|&table| signature(table) == *b"SSDT"))
+        .find_map(sleep_package)
+}
+
+/// The `\_S5` package's sleep types in the AML of the table at `table`, if it defines one.
+fn sleep_package(table: u64) -> Option<(u8, u8)> {
+    let dsdt = table;
     // SAFETY: The DSDT, identity-mapped, within its own length.
     let aml = unsafe {
         let length = read_unaligned(dsdt as *const Header).length as usize;

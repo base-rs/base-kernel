@@ -85,6 +85,10 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
     array
 }
 
+/// A PCI function's base class, and that of network controllers.
+const PCI_CLASS: u16 = 0x0B;
+const PCI_CLASS_NETWORK: u8 = 0x02;
+
 #[cfg(feature = "ipv4")]
 /// How long boot waits for DHCP's first lease before starting the program, which may then find itself without an address until one is granted.
 const DHCP_WAIT: u64 = 10_000_000_000;
@@ -93,15 +97,29 @@ const DHCP_WAIT: u64 = 10_000_000_000;
 fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     use base_kernel_net::parameters::{Ipv4, Ipv6, Parameters};
     use drivers::net::virtio::{self, VirtioNet};
-    let device = drivers::pci::functions()
-        .into_iter()
-        .find(|function| function.vendor == virtio::VENDOR && function.device_id == virtio::DEVICE)
+    let functions = drivers::pci::functions();
+    let device = functions
+        .iter()
+        .find(|function| virtio::is_virtio_net(function))
         .and_then(|function| {
-            VirtioNet::new(function, cpu::count())
+            VirtioNet::new(*function, cpu::count())
                 .inspect_err(|message| kprintln!("base-kernel: virtio-net: {message}"))
                 .ok()
         });
     let Some(device) = device else {
+        // A network controller no driver takes, such as gVNIC or ENA, is named, so that a cloud's serial log says why the network is missing.
+        for function in functions.iter().filter(|function| {
+            function.read8(PCI_CLASS) == PCI_CLASS_NETWORK && !virtio::is_virtio_net(function)
+        }) {
+            kprintln!(
+                "base-kernel: network: no driver for the network controller {:04x}:{:04x} at {:02x}:{:02x}.{}",
+                function.vendor,
+                function.device_id,
+                function.bus,
+                function.device,
+                function.function
+            );
+        }
         network::init(None);
         return;
     };
@@ -264,6 +282,13 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
         }
     }
 
+    // When the program starts, by kvmclock, which counts from when the machine was made, so that the firmware's and loader's time is counted too, as a cloud's boot time is.
+    let started = time::monotonic_nanoseconds() / 1_000_000;
+    kprintln!(
+        "base-kernel: starting the program, {}.{:03} s after the machine started",
+        started / 1_000,
+        started % 1_000
+    );
     // SAFETY: The standard library's entry runs `main` and never returns.
     unsafe { runtime_entry(argc, argv, env) }
 }

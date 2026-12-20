@@ -51,6 +51,17 @@ pub fn inw(port: u16) -> u16 {
     value
 }
 
+/// Read a 32-bit value from an I/O port.
+#[inline]
+pub fn inl(port: u16) -> u32 {
+    let value: u32;
+    // SAFETY: As for `outb`.
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags))
+    };
+    value
+}
+
 /// Read a byte from an I/O port.
 #[inline]
 pub fn inb(port: u16) -> u8 {

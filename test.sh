@@ -13,9 +13,9 @@ expect() {
 	output=$(BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_PARAMETERS="env=GREETING=hello" timeout 120 cargo boot -q ${PROFILE:-} -p "$package" --example "$example" -- "$@" 2>&1)
 	local actual=$?
 	if [ "$actual" -eq "$status" ]; then
-		echo "ok   $example on $cpus CPUs: status $actual"
+		echo "ok   $example on $cpus CPUs${BASE_KERNEL_CPU_FEATURES:+ ($BASE_KERNEL_CPU_FEATURES)}: status $actual"
 	else
-		echo "FAIL $example on $cpus CPUs: status $actual, expected $status"
+		echo "FAIL $example on $cpus CPUs${BASE_KERNEL_CPU_FEATURES:+ ($BASE_KERNEL_CPU_FEATURES)}: status $actual, expected $status"
 		echo "$output" | tail -20 | sed 's/^/     /'
 		failures=$((failures + 1))
 	fi
@@ -55,12 +55,14 @@ network_check() {
 	rm -f "$log"
 }
 
-# dhcp_check: boot the `network` example on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port.
+# dhcp_check [NAME LINES VARIABLE=VALUE...]: boot the `network` example on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port; with NAME, on the machine the variables make for `run.sh`, its log having each of LINES, patterns separated by `|`, so that the check shows the machine is as asked.
 dhcp_check() {
+	local name="${1:+ ($1)}" lines="${2:-}"
+	shift $(($# > 1 ? 2 : $#))
 	local log port
 	log=$(mktemp)
 	port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-	BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:$port-:7" \
+	env "$@" BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:$port-:7" \
 		timeout 120 cargo boot -q ${PROFILE:-} --example network -- 10 >"$log" 2>&1 &
 	local vm=$!
 	for _ in $(seq 1 600); do
@@ -86,10 +88,14 @@ sys.exit(echoed != data)
 	wait "$vm"
 	local status=$?
 	[ "$status" -eq 0 ] || problems+=("status $status")
+	local line
+	while IFS= read -r line; do
+		[ -z "$line" ] || grep -q "$line" "$log" || problems+=("no \"$line\"")
+	done <<<"${lines//|/$'\n'}"
 	if [ ${#problems[@]} -eq 0 ]; then
-		echo "ok   network by DHCP: $(grep -o '10.0.2.15/24.*' "$log")"
+		echo "ok   network by DHCP$name: $(grep -o '10.0.2.15/24.*' "$log")"
 	else
-		echo "FAIL network by DHCP: ${problems[*]}"
+		echo "FAIL network by DHCP$name: ${problems[*]}"
 		tail -20 "$log" | sed 's/^/     /'
 		failures=$((failures + 1))
 	fi
@@ -382,6 +388,10 @@ expect 70 2 base-kernel-system overflow
 for cpus in 1 4 8; do
 	expect 0 "$cpus" base-kernel smoke
 done
+# Without the TSC-deadline timer, as on GCP's E2 machines: the local APIC's one-shot timer, its rate measured at boot, wakes the CPUs for the executor's timers.
+for cpus in 1 4; do
+	BASE_KERNEL_CPU_FEATURES=-tsc-deadline expect 0 "$cpus" base-kernel smoke
+done
 # The conformance suites, one boot per case.
 for cpus in 2 4; do
 	if BASE_KERNEL_CPUS="$cpus" ./conformance.sh ${PROFILE:-} >/dev/null 2>&1; then
@@ -401,6 +411,9 @@ else
 fi
 
 dhcp_check
+# As GCP's E2 machines are: without an MCFG (i440FX), so PCI is found through the legacy ports, with a legacy virtio-net device, here without mergeable buffers, for its shorter header, and without the TSC-deadline timer.
+dhcp_check "as on GCE" "legacy configuration ports|virtio-net: a legacy device|runs one-shot" \
+	BASE_KERNEL_MACHINE=pc BASE_KERNEL_VIRTIO=legacy BASE_KERNEL_NET_OPTIONS=mrg_rxbuf=off BASE_KERNEL_CPU_FEATURES=-tsc-deadline
 stop_check
 lossy_check
 ipv6_check

@@ -49,7 +49,10 @@ pub fn init() {
         return;
     };
     if soft_off.is_none() {
-        kprintln!("base-kernel: power: no \\_S5 in the DSDT; exiting halts");
+        kprintln!(
+            "base-kernel: power: no \\_S5 in the DSDT or an SSDT, of tables {}; exiting resets the machine, which a cloud may start again",
+            acpi::signatures()
+        );
     }
     if fadt.sleep_control.is_some() {
         kprintln!("base-kernel: power: hardware-reduced ACPI; the power button does nothing");
