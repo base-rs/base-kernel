@@ -65,7 +65,7 @@ features_of() {
 	done
 }
 
-# mismatch_check: images built for one platform, booted on another's machine, say what they lack: QEMU's, without the TSC-deadline timer, as on GCP's E2 machines, stops at once; and on i440FX, without an MCFG, finds no PCI devices, and so no network, but runs its program. And an image without a network driver names the device it has no driver for, with the feature that builds one, and runs on loopback.
+# mismatch_check: images built for one platform, booted on another's machine, say what they lack: QEMU's, without the TSC-deadline timer, as on GCP's E2 machines, stops at once; and on i440FX, without an MCFG, finds no PCI devices, and so no network, but runs its program. And an image without a network driver, and one for EC2 with ENA alone, name the device they have no driver for, with the feature that builds one, and run on loopback.
 mismatch_check() {
 	local output features="--no-default-features --features platform-qemu"
 	output=$(BASE_KERNEL_CPU_FEATURES=-tsc-deadline BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} $features -p base-kernel-system --example hello 2>&1 </dev/null)
