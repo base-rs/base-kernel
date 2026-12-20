@@ -161,6 +161,16 @@ struct Entry {
     deprecated: bool,
 }
 
+impl Entry {
+    /// Prefer it until `preferred`, no longer deprecated if that is after `now`. Returns whether that changes the configuration: whether an address in use was deprecated and is preferred again.
+    fn prefer_until(&mut self, preferred: u64, now: u64) -> bool {
+        self.preferred = preferred;
+        let renewed = self.deprecated && preferred > now;
+        self.deprecated &= !renewed;
+        renewed && self.detection == Detection::Done
+    }
+}
+
 /// Something learned from routers, until it expires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Expiring<T> {
@@ -222,6 +232,9 @@ pub struct Client {
     autoconfigure: bool,
     /// The addresses found to be another's, with their prefixes, not to be made again until the address's valid lifetime would have ended, as Linux forgets a failed address then (at most `ADDRESS_LIMIT`).
     duplicates: Vec<Expiring<(Prefix, Ipv6Addr)>>,
+    /// The address DHCPv6 leases (`dhcpv6`), if any, and the DNS servers it names, besides routers'.
+    leased: Option<Ipv6Addr>,
+    leased_dns: Vec<Ipv6Addr>,
     /// Whether the configuration changed since it was last taken.
     changed: bool,
     random: u64,
@@ -246,6 +259,8 @@ impl Client {
             failed: false,
             autoconfigure: true,
             duplicates: Vec::new(),
+            leased: None,
+            leased_dns: Vec::new(),
             changed: false,
             random: seed,
         };
@@ -428,28 +443,84 @@ impl Client {
             .iter_mut()
             .find(|entry| entry.prefix == prefix)
         else {
-            if valid > now && self.addresses.len() < ADDRESS_LIMIT {
-                self.add(
-                    prefix.with_identifier(self.identifier),
-                    prefix,
-                    valid,
-                    preferred,
-                    now,
-                );
+            let address = prefix.with_identifier(self.identifier);
+            match self
+                .addresses
+                .iter()
+                .position(|entry| entry.address == address)
+            {
+                // The address DHCPv6 leased, which the prefix makes too: autoconfiguration's from now on, in the prefix, for its lifetimes, so that the lease's end does not take it.
+                Some(index) if valid > now => {
+                    let entry = &mut self.addresses[index];
+                    entry.prefix = prefix;
+                    entry.valid = valid;
+                    let renewed = entry.prefer_until(preferred, now);
+                    self.changed |= renewed || entry.detection == Detection::Done;
+                    self.leased = None;
+                }
+                None if valid > now && self.addresses.len() < ADDRESS_LIMIT => {
+                    self.add(address, prefix, valid, preferred, now);
+                }
+                _ => {}
             }
             return;
         };
-        entry.preferred = preferred;
-        if entry.deprecated && preferred > now {
-            entry.deprecated = false;
-            self.changed |= entry.detection == Detection::Done;
-        }
+        self.changed |= entry.prefer_until(preferred, now);
         // An advertisement may lengthen an address's life, or shorten it to no less than two hours, so that a forged one cannot end it.
         let remaining = entry.valid.saturating_sub(now);
         if valid.saturating_sub(now) > TWO_HOURS || valid > entry.valid {
             entry.valid = valid;
         } else if remaining > TWO_HOURS {
             entry.valid = now + TWO_HOURS;
+        }
+    }
+
+    /// Whether routers' advertisements configure the interface, so that DHCPv6 may, as they say.
+    pub fn autoconfigures(&self) -> bool {
+        self.autoconfigure && !self.failed
+    }
+
+    /// Use what DHCPv6 leases at `now` (`dhcpv6::Lease`), or, with none, no longer: its address, a /128, since DHCPv6 says nothing of prefixes, which is probed for first as autoconfigured ones are, and kept for its lifetimes; and its DNS servers, after routers'.
+    pub fn lease(&mut self, lease: Option<&crate::dhcpv6::Lease>, now: u64) {
+        let leased = lease.and_then(|lease| lease.address);
+        // Another address, or none: the one leased before goes.
+        if let Some(previous) = self.leased
+            && leased.is_none_or(|leased| leased.address != previous)
+        {
+            // A change, unless it was still tentative, or gone already, as another's.
+            self.changed |= self
+                .addresses
+                .iter()
+                .any(|entry| entry.address == previous && entry.detection == Detection::Done);
+            self.addresses.retain(|entry| entry.address != previous);
+            self.leased = None;
+        }
+        if let Some(leased) = leased {
+            let (valid, preferred) = (until(now, leased.valid), until(now, leased.preferred));
+            let found = self
+                .addresses
+                .iter()
+                .position(|entry| entry.address == leased.address);
+            // An address autoconfigured, or the link-local one, is not DHCPv6's to change or take away: a lease of it is refused.
+            match found {
+                Some(index) if self.leased == Some(leased.address) => {
+                    let entry = &mut self.addresses[index];
+                    entry.valid = valid;
+                    self.changed |= entry.prefer_until(preferred, now);
+                }
+                Some(_) => {}
+                None if self.addresses.len() < ADDRESS_LIMIT => {
+                    let prefix = Prefix::new(leased.address, 128);
+                    self.add(leased.address, prefix, valid, preferred, now);
+                    self.leased = Some(leased.address);
+                }
+                None => {}
+            }
+        }
+        let dns = lease.map_or_else(Vec::new, |lease| lease.dns.clone());
+        if dns != self.leased_dns {
+            self.leased_dns = dns;
+            self.changed = true;
         }
     }
 
@@ -554,7 +625,18 @@ impl Client {
                 .collect(),
             routers: self.routers.iter().map(|router| router.value).collect(),
             on_link: self.on_link.iter().map(|prefix| prefix.value).collect(),
-            dns: self.dns.iter().map(|server| server.value).collect(),
+            // Routers', then DHCPv6's, each once.
+            dns: self
+                .dns
+                .iter()
+                .map(|server| server.value)
+                .chain(
+                    self.leased_dns
+                        .iter()
+                        .copied()
+                        .filter(|server| !self.dns.iter().any(|known| known.value == *server)),
+                )
+                .collect(),
             duplicates: self
                 .duplicates
                 .iter()

@@ -110,6 +110,9 @@ pub struct Stack {
     /// The client autoconfiguring IPv6 on the interface, in the shard that does, and the change it last made, for `take_ipv6_change`.
     slaac: Option<slaac::Client>,
     ipv6_change: Option<slaac::Configuration>,
+    /// The DHCPv6 client, in that shard, once routers say addresses or other configuration come from DHCPv6, and the seed it is to start with.
+    dhcpv6: Option<crate::dhcpv6::Client>,
+    dhcpv6_seed: u64,
     /// Datagrams and packets dropped: no receiving socket or a full queue, no transmit buffer, an unresolved or evicted neighbor, or an impossible source address.
     pub dropped: u64,
     /// This stack's place among the host's shards: its index, and how many there are (none counts as one).
@@ -275,6 +278,20 @@ fn here(ip: IpAddr) -> IpAddr {
 
 /// How a TCP operation sends segments.
 type TcpEmit<'a> = dyn FnMut(SocketAddr, SocketAddr, &tcp::Header, &[&[u8]], usize) -> bool + 'a;
+
+/// The UDP datagram `segment` from `source` to `destination`: its header and payload, its checksum verified unless a device has (`verified`).
+fn parse_udp(
+    source: IpAddr,
+    destination: IpAddr,
+    segment: &[u8],
+    verified: bool,
+) -> Option<(udp::Header, &[u8])> {
+    if verified {
+        udp::Header::parse_verified(segment)
+    } else {
+        udp::Header::parse(source, destination, segment)
+    }
+}
 
 impl Stack {
     pub fn new(interface: Option<Interface>) -> Self {
@@ -1026,12 +1043,7 @@ impl Stack {
                     self.dropped += 1;
                     return;
                 }
-                let parsed = if verified {
-                    udp::Header::parse_verified(payload)
-                } else {
-                    udp::Header::parse(source, destination, payload)
-                };
-                let Some((udp, data)) = parsed else {
+                let Some((udp, data)) = parse_udp(source, destination, payload, verified) else {
                     return;
                 };
                 let datagram = Datagram {
@@ -1086,6 +1098,10 @@ impl Stack {
             self.slaac
                 .as_ref()
                 .map(slaac::Client::next_deadline)
+                .filter(|&deadline| deadline < u64::MAX),
+            self.dhcpv6
+                .as_ref()
+                .map(crate::dhcpv6::Client::next_deadline)
                 .filter(|&deadline| deadline < u64::MAX),
             self.tcp.next_deadline(),
         ]

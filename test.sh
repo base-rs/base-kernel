@@ -246,11 +246,11 @@ dns_check() {
 	done
 }
 
-# gce_check: boot as Google Compute Engine would, through UEFI on a network as GCP's, its MTU 1460 enforced and its DHCP server's /32 lease, on a tap device in a user and network namespace (bench/gce.sh), where the host allows it and OVMF is found.
+# gce_check: boot as Google Compute Engine would, through UEFI on a network as GCP's, its MTU 1460 enforced, its DHCP server's /32 lease and its DHCPv6 server's /128, on a tap device in a user and network namespace (bench/gce.sh), where the host allows it and OVMF is found.
 gce_check() {
-	local probe='ip tuntap add dev probe mode tap multi_queue && tc qdisc add dev probe clsact && tc filter add dev probe ingress protocol ip basic match "cmp(u16 at 2 layer network gt 1460)" action drop && [ -w /dev/kvm ] && [ -w /dev/vhost-net ]'
+	local probe='ip tuntap add dev probe mode tap multi_queue && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && tc qdisc add dev probe clsact && tc filter add dev probe ingress protocol ip basic match "cmp(u16 at 2 layer network gt 1460)" action drop && tc filter add dev probe ingress protocol ipv6 basic match "cmp(u16 at 4 layer network gt 1420)" action drop && [ -w /dev/kvm ] && [ -w /dev/vhost-net ]'
 	if ! ovmf_found || ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
-		echo "skip GCE: no user namespaces, multiqueue tap devices, tc filters, KVM, vhost-net or OVMF"
+		echo "skip GCE: no user namespaces, multiqueue tap devices, IPv6 sysctls, tc filters, KVM, vhost-net or OVMF"
 		return
 	fi
 	local output

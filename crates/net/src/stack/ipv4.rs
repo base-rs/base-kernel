@@ -3,10 +3,10 @@
 
 //! IPv4 on the interface: ARP, with the neighbor table it fills; DHCP; and IPv4's packets, answering pings and handing TCP and UDP on. Built with the `ipv4` feature.
 
-use super::{FrameSink, Held, Stack, release};
+use super::{FrameSink, Held, Stack, parse_udp, release};
 use crate::ethernet::{self, MacAddress};
 use crate::ipv4::{self, Address, Cidr};
-use crate::{Interface, arp, dhcp, icmp, udp};
+use crate::{Interface, arp, dhcp, icmp};
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::task::Waker;
@@ -186,15 +186,12 @@ impl Stack {
                 || !interface.is_configured())
         {
             let payload = &packet[header.header_length..header.total_length];
-            if let Some((udp, data)) = (if verified {
-                udp::Header::parse_verified(payload)
-            } else {
-                udp::Header::parse(
-                    ip(header.source).into(),
-                    ip(header.destination).into(),
-                    payload,
-                )
-            }) && udp.destination_port == dhcp::CLIENT_PORT
+            if let Some((udp, data)) = parse_udp(
+                ip(header.source).into(),
+                ip(header.destination).into(),
+                payload,
+                verified,
+            ) && udp.destination_port == dhcp::CLIENT_PORT
             {
                 let event = self
                     .dhcp
