@@ -29,6 +29,7 @@ timer-tsc-deadline = ["base-kernel-system/timer-tsc-deadline"]
 timer-apic-oneshot = ["base-kernel-system/timer-apic-oneshot"]
 pci-ecam = ["base-kernel-system/pci-ecam"]
 pci-ports = ["base-kernel-system/pci-ports"]
+virtio-net = ["base-kernel-system/virtio-net"]
 virtio-modern = ["base-kernel-system/virtio-modern"]
 virtio-legacy = ["base-kernel-system/virtio-legacy"]
 # Platforms, as `base-kernel-system` defines them.

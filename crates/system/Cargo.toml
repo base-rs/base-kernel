@@ -21,9 +21,12 @@ timer-apic-oneshot = []
 # PCI's configuration space: memory-mapped (ECAM), where ACPI's MCFG says it is; and through the legacy ports, 0xCF8 and 0xCFC, which every x86 machine with PCI has, and machines without an MCFG need, as GCP's. At least one.
 pci-ecam = []
 pci-ports = []
-# virtio's PCI transports: the modern one (virtio 1.x), and the legacy one, which GCP's virtio-net offers alone. At least one.
-virtio-modern = []
-virtio-legacy = []
+# That the image has a network driver, which each brings: not to be asked for itself.
+network-driver = []
+# The virtio-net driver, and virtio's PCI transports, which bring it: the modern one (virtio 1.x), and the legacy one, which GCP's virtio-net offers alone; with the driver, at least one. Without it, or another network driver, an image has loopback alone.
+virtio-net = ["network-driver"]
+virtio-modern = ["virtio-net"]
+virtio-legacy = ["virtio-net"]
 # Platforms: what an image for each needs, with IPv4, which their usual networks have, and nothing else.
 platform-qemu = ["ipv4", "timer-tsc-deadline", "pci-ecam", "virtio-modern"]
 platform-firecracker = ["ipv4", "timer-tsc-deadline", "pci-ecam", "virtio-modern"]

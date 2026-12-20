@@ -7,6 +7,8 @@
 //!
 //! With `VIRTIO_NET_F_MQ`, the device has up to `max_virtqueue_pairs` receive and transmit queue pairs, of which the driver enables some through the control queue; each pair is a `QueuePair`, for one shard of the network, raising its own MSI-X entry. Which pair the device delivers a frame to is its choice: a tap device sends a flow's frames to the queue that last transmitted on it, or else by a hash of the flow.
 
+#[cfg(doc)]
+use crate::drivers::net::is_virtio_net;
 use crate::drivers::pci::Function;
 use crate::drivers::virtio::pci::{FEATURE_VERSION_1, NO_VECTOR, Transport};
 use crate::drivers::virtio::queue::Queue;
@@ -52,25 +54,10 @@ const GATHER_LIMIT: usize = 14 + 40 + 65_535;
 const LARGE_BUFFERS: u16 = 16;
 const LARGE_SIZE: usize = 66 * 1024;
 /// The most payload a segmented frame carries, which `LARGE_SIZE` has room for after the virtio, Ethernet, IPv4 and longest TCP headers.
-pub const SEGMENTATION_BURST: usize = 65_535 - 20 - 60;
+const SEGMENTATION_BURST: usize = 65_535 - 20 - 60;
 /// Room for a 1514-byte frame and the header, without mergeable receive buffers.
 const BUFFER_SIZE: u32 = 2048;
 const QUEUE_SIZE: u16 = 256;
-
-pub const VENDOR: u16 = 0x1AF4;
-/// A modern device's ID; and that of a transitional device, which offers the legacy interface beside the modern one, or of a legacy device alone, as GCP's virtio-net is, which say what they are in their subsystem ID.
-pub const DEVICE: u16 = 0x1041;
-pub const TRANSITIONAL_DEVICE: u16 = 0x1000;
-const SUBSYSTEM: u16 = 0x2E;
-const SUBSYSTEM_NETWORK: u16 = 1;
-
-/// Whether `function` is a virtio-net device: modern, or transitional or legacy, whose modern interface the driver uses if it has one, and its legacy one otherwise.
-pub fn is_virtio_net(function: &Function) -> bool {
-    function.vendor == VENDOR
-        && (function.device_id == DEVICE
-            || function.device_id == TRANSITIONAL_DEVICE
-                && function.read16(SUBSYSTEM) == SUBSYSTEM_NETWORK)
-}
 
 /// The device: its MAC address and the queue pairs it was set up with.
 pub struct VirtioNet {
@@ -180,7 +167,7 @@ fn enable(
 }
 
 impl VirtioNet {
-    /// Initialize the virtio-net device at `function`, with up to `pairs` queue pairs.
+    /// Initialize the virtio-net device at `function` (see `is_virtio_net`), with up to `pairs` queue pairs.
     pub fn new(function: Function, pairs: usize) -> Result<Self, &'static str> {
         let transport = Transport::new(function)?;
         let wanted = FEATURE_VERSION_1
@@ -398,7 +385,7 @@ impl QueuePair {
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], bool, &mut Transmitter<'_>),
+        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
     ) -> usize {
         let mut count = 0;
         let mut posted = false;
@@ -408,7 +395,7 @@ impl QueuePair {
             };
             let length = (used.length as usize).min(BUFFER_SIZE as usize);
             let buffer = self.receive.buffer(used.index);
-            let mut transmitter = Transmitter {
+            let transmitter = Transmitter {
                 queue: &mut self.transmit,
                 free: &mut self.free,
                 pending: &mut self.pending,
@@ -426,7 +413,7 @@ impl QueuePair {
                 gather.remaining -= 1;
                 if gather.remaining == 0 {
                     if gather.fits {
-                        handle(&gather.frame, gather.verified, &mut transmitter);
+                        handle(&gather.frame, gather.verified, transmitter);
                     }
                     count += 1;
                 }
@@ -442,7 +429,7 @@ impl QueuePair {
                 };
                 if spread <= 1 {
                     // The device-written buffer is not touched by the device again until it is posted below.
-                    handle(frame, verified, &mut transmitter);
+                    handle(frame, verified, transmitter);
                     count += 1;
                 } else {
                     let mut gathered = core::mem::take(&mut self.gathered);
@@ -481,9 +468,9 @@ impl QueuePair {
         }
     }
 
-    /// Whether the device cuts large TCP segments over IPv6 if `ipv6`, or else IPv4 (see `Transmitter::send_segmented`).
-    pub fn segments(&self, ipv6: bool) -> bool {
-        self.segments[usize::from(ipv6)]
+    /// The most payload a TCP segment over IPv6 if `ipv6`, or else IPv4, may carry for the device to cut into segments (see `Transmitter::send_segmented`), if it cuts them.
+    pub fn segmentation(&self, ipv6: bool) -> Option<usize> {
+        self.segments[usize::from(ipv6)].then_some(SEGMENTATION_BURST)
     }
 
     /// Notify the device of frames posted since the last flush.
@@ -569,7 +556,7 @@ impl Transmitter<'_> {
         })
     }
 
-    /// Transmit a TCP segment of up to `SEGMENTATION_BURST` bytes of payload, which the device cuts as `segmentation` says, completing each piece's checksum, into one of the large buffers. Returns `false` if no transmit descriptor or large buffer is free. Only for a device that `QueuePair::segments`.
+    /// Transmit a TCP segment of up to `SEGMENTATION_BURST` bytes of payload, which the device cuts as `segmentation` says, completing each piece's checksum, into one of the large buffers. Returns `false` if no transmit descriptor or large buffer is free. Only for a device whose `QueuePair::segmentation` is some, for the segment's family.
     pub fn send_segmented(
         &mut self,
         segmentation: base_kernel_net::Segmentation,

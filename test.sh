@@ -65,7 +65,7 @@ features_of() {
 	done
 }
 
-# mismatch_check: images built for one platform, booted on another's machine, say what they lack: QEMU's, without the TSC-deadline timer, as on GCP's E2 machines, stops at once; and on i440FX, without an MCFG, finds no PCI devices, and so no network, but runs its program.
+# mismatch_check: images built for one platform, booted on another's machine, say what they lack: QEMU's, without the TSC-deadline timer, as on GCP's E2 machines, stops at once; and on i440FX, without an MCFG, finds no PCI devices, and so no network, but runs its program. And an image without a network driver names the device it has no driver for, with the feature that builds one, and runs on loopback.
 mismatch_check() {
 	local output features="--no-default-features --features platform-qemu"
 	output=$(BASE_KERNEL_CPU_FEATURES=-tsc-deadline BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} $features -p base-kernel-system --example hello 2>&1 </dev/null)
@@ -82,6 +82,15 @@ mismatch_check() {
 		echo "ok   platform-qemu without an MCFG: says it lacks pci-ports, and runs without a network: status $status"
 	else
 		echo "FAIL platform-qemu without an MCFG: status $status, or no message saying what it lacks"
+		tail -10 <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	output=$(BASE_KERNEL_USER_NETWORK= BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} --no-default-features --features ipv4,timer-tsc-deadline,pci-ecam --example network -- 1 2>&1 </dev/null)
+	status=$?
+	if [ "$status" -eq 0 ] && grep -q "a virtio-net device, .*, which this image was built without: its driver is the feature \`virtio-net\`" <<<"$output"; then
+		echo "ok   an image without virtio-net: names the device and its feature, and runs on loopback: status $status"
+	else
+		echo "FAIL an image without virtio-net: status $status, or no message naming the device and its feature"
 		tail -10 <<<"$output" | sed 's/^/     /'
 		failures=$((failures + 1))
 	fi
