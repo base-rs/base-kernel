@@ -3,7 +3,7 @@
 
 //! virtio-net (virtio 1.x, section 5.1), with as many queue pairs as asked for and the device offers.
 //!
-//! The driver posts buffers and returns used ones; it has no protocol knowledge. With `VIRTIO_NET_F_MRG_RXBUF` and `VIRTIO_NET_F_GUEST_TSO4` or `VIRTIO_NET_F_GUEST_TSO6`, the device may deliver a TCP segment over IPv4 or IPv6 of up to about 64 KiB, which the host did not cut, across several receive buffers: the driver gathers them into one frame. With `VIRTIO_NET_F_HOST_TSO4` or `VIRTIO_NET_F_HOST_TSO6`, a transmitted TCP segment over that family may be up to about 64 KiB, which the device cuts into segments of the size its header gives: such frames are written into one of a few large buffers, which a transmit descriptor points at until the device returns it. Every frame is preceded by a 12-byte `virtio_net_hdr`. With `VIRTIO_NET_F_CSUM`, a transmitted frame's header can ask the device to complete its TCP or UDP checksum; with `VIRTIO_NET_F_GUEST_CSUM`, a received frame's header says whether the device verified its checksum, or that it has none yet, coming from the host, which then needs no verifying.
+//! The driver posts buffers and returns used ones; it has no protocol knowledge. With `VIRTIO_NET_F_MRG_RXBUF` and `VIRTIO_NET_F_GUEST_TSO4` or `VIRTIO_NET_F_GUEST_TSO6`, the device may deliver a TCP segment over IPv4 or IPv6 of up to about 64 KiB, which the host did not cut, across several receive buffers: the driver gathers them into one frame. With `VIRTIO_NET_F_HOST_TSO4` or `VIRTIO_NET_F_HOST_TSO6`, a transmitted TCP segment over that family may be up to about 64 KiB, which the device cuts into segments of the size its header gives: such frames are written into one of a few large buffers, which a transmit descriptor points at until the device returns it. Every frame is preceded by a 12-byte `virtio_net_hdr`, or, from a legacy device without `VIRTIO_NET_F_MRG_RXBUF`, a 10-byte one, without its count of buffers. A legacy device, as GCP's is, has the queue sizes it chooses. With `VIRTIO_NET_F_CSUM`, a transmitted frame's header can ask the device to complete its TCP or UDP checksum; with `VIRTIO_NET_F_GUEST_CSUM`, a received frame's header says whether the device verified its checksum, or that it has none yet, coming from the host, which then needs no verifying.
 //!
 //! With `VIRTIO_NET_F_MQ`, the device has up to `max_virtqueue_pairs` receive and transmit queue pairs, of which the driver enables some through the control queue; each pair is a `QueuePair`, for one shard of the network, raising its own MSI-X entry. Which pair the device delivers a frame to is its choice: a tap device sends a flow's frames to the queue that last transmitted on it, or else by a hash of the flow.
 
@@ -12,7 +12,6 @@ use crate::drivers::virtio::pci::{FEATURE_VERSION_1, NO_VECTOR, Transport};
 use crate::drivers::virtio::queue::Queue;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ptr::read_volatile;
 
 /// The device completes transmitted frames' checksums.
 const FEATURE_CHECKSUM: u64 = 1 << 0;
@@ -29,13 +28,17 @@ const FEATURE_GUEST_SEGMENTATION6: u64 = 1 << 8;
 const FEATURE_MERGEABLE: u64 = 1 << 15;
 const FEATURE_CONTROL_QUEUE: u64 = 1 << 17;
 const FEATURE_MULTIQUEUE: u64 = 1 << 22;
+/// A legacy device takes a frame's header and the frame in one descriptor, as the driver posts them; without it, it may expect the header alone in one (virtio 1.x, section 5.1.6.6). A modern device always does.
+const FEATURE_ANY_LAYOUT: u64 = 1 << 27;
 /// In the device configuration: the MAC address, then the status, then the most queue pairs.
-const CONFIG_MAX_QUEUE_PAIRS: u64 = 8;
+const CONFIG_MAX_QUEUE_PAIRS: u16 = 8;
 /// The control command that sets how many queue pairs the device uses (`VIRTIO_NET_CTRL_MQ`, `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`).
 const CONTROL_MULTIQUEUE: u8 = 4;
 const CONTROL_MULTIQUEUE_PAIRS_SET: u8 = 0;
 const CONTROL_OK: u8 = 0;
+/// The header's length: with `VERSION_1` or mergeable buffers; and from a legacy device without them.
 const HEADER_LENGTH: usize = 12;
+const LEGACY_HEADER_LENGTH: usize = 10;
 /// In the header's flags: the checksum is to be completed from `csum_start`, at `csum_offset` (offsets 6 and 8).
 const HEADER_NEEDS_CHECKSUM: u8 = 1;
 /// In a received header's flags: the device verified the checksum.
@@ -55,7 +58,19 @@ const BUFFER_SIZE: u32 = 2048;
 const QUEUE_SIZE: u16 = 256;
 
 pub const VENDOR: u16 = 0x1AF4;
+/// A modern device's ID; and that of a transitional device, which offers the legacy interface beside the modern one, or of a legacy device alone, as GCP's virtio-net is, which say what they are in their subsystem ID.
 pub const DEVICE: u16 = 0x1041;
+pub const TRANSITIONAL_DEVICE: u16 = 0x1000;
+const SUBSYSTEM: u16 = 0x2E;
+const SUBSYSTEM_NETWORK: u16 = 1;
+
+/// Whether `function` is a virtio-net device: modern, or transitional or legacy, whose modern interface the driver uses if it has one, and its legacy one otherwise.
+pub fn is_virtio_net(function: &Function) -> bool {
+    function.vendor == VENDOR
+        && (function.device_id == DEVICE
+            || function.device_id == TRANSITIONAL_DEVICE
+                && function.read16(SUBSYSTEM) == SUBSYSTEM_NETWORK)
+}
 
 /// The device: its MAC address and the queue pairs it was set up with.
 pub struct VirtioNet {
@@ -84,6 +99,8 @@ pub struct QueuePair {
     mergeable: bool,
     gather: Option<Gather>,
     gathered: Vec<u8>,
+    /// The `virtio_net_hdr`'s length.
+    header: usize,
 }
 
 /// A received frame spread across several buffers, gathered so far.
@@ -125,7 +142,7 @@ impl Large {
     }
 }
 
-/// Allocate queue `index` of at most `size` entries, with buffers of `buffer_size` bytes, and enable it, raising MSI-X entry `entry`.
+/// Allocate queue `index` of at most `size` entries, or of a legacy device's own size, with buffers of `buffer_size` bytes, and enable it, raising MSI-X entry `entry`.
 fn enable(
     transport: &Transport,
     index: u16,
@@ -134,17 +151,28 @@ fn enable(
     device_writes: bool,
     entry: u16,
 ) -> Result<Queue, &'static str> {
-    let size = size.min(transport.queue_maximum(index));
+    let maximum = transport.queue_maximum(index);
+    // A legacy device's size is its own, a power of two at most 32768 (virtio 1.x, section 2.7); a modern one's, chosen within its maximum, as a power of two, which the rings' indices wrap by.
+    let size = if transport.is_legacy() {
+        maximum
+    } else {
+        match size.min(maximum) {
+            0 => 0,
+            size => 1 << size.ilog2(),
+        }
+    };
     if size == 0 {
         return Err("the device lacks a queue");
     }
+    if !size.is_power_of_two() || size > 0x8000 {
+        return Err("the device has a queue of a size that is not a power of two up to 32768");
+    }
     let mut queue =
         Queue::new(size, buffer_size, device_writes).ok_or("out of memory for a queue")?;
-    let (descriptors, driver, device) = queue.addresses();
     queue.set_notify(
         transport
-            .enable_queue(index, size, descriptors, driver, device, entry)
-            .ok_or("the device could not assign a queue's interrupt")?,
+            .enable_queue(index, size, queue.addresses(), entry)
+            .ok_or("the device could not assign a queue's interrupt, or reach its rings")?,
     );
     // Receive interrupts only when the waiting owner asks; senders reclaim transmit completions before they send.
     queue.set_interrupts(false);
@@ -154,8 +182,9 @@ fn enable(
 impl VirtioNet {
     /// Initialize the virtio-net device at `function`, with up to `pairs` queue pairs.
     pub fn new(function: Function, pairs: usize) -> Result<Self, &'static str> {
-        let transport = Transport::new(function).ok_or("the device lacks a virtio capability")?;
+        let transport = Transport::new(function)?;
         let wanted = FEATURE_VERSION_1
+            | FEATURE_ANY_LAYOUT
             | FEATURE_MAC
             | FEATURE_CHECKSUM
             | FEATURE_SEGMENTATION
@@ -188,11 +217,19 @@ impl VirtioNet {
                 ],
             )
             .ok_or("feature negotiation failed")?;
+        if transport.is_legacy() {
+            crate::kprintln!(
+                "base-kernel: virtio-net: a legacy device{}",
+                if features & FEATURE_ANY_LAYOUT == 0 {
+                    ", without ANY_LAYOUT: it may not take a frame in the descriptor of its header"
+                } else {
+                    ""
+                }
+            );
+        }
         let mac = if features & FEATURE_MAC != 0 {
-            // SAFETY: The device configuration was mapped by the transport; the MAC address is its first field.
-            core::array::from_fn(|index| unsafe {
-                read_volatile((transport.device_config() + index as u64) as *const u8)
-            })
+            // The MAC address is the device configuration's first field.
+            core::array::from_fn(|index| transport.device_config8(index as u16))
         } else {
             // A locally administered address.
             [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
@@ -200,10 +237,7 @@ impl VirtioNet {
         let multiqueue = features & FEATURE_MULTIQUEUE != 0;
         // The control queue follows every receive and transmit queue the device has.
         let (pairs, control) = if multiqueue {
-            // SAFETY: As above; the most queue pairs is a 16-bit field.
-            let most = unsafe {
-                read_volatile((transport.device_config() + CONFIG_MAX_QUEUE_PAIRS) as *const u16)
-            };
+            let most = transport.device_config16(CONFIG_MAX_QUEUE_PAIRS);
             // The specification allows 1 to 0x8000 pairs; the control queue's index must fit in 16 bits too.
             if !(1..0x8000).contains(&most) {
                 return Err("the device reports an unusable number of queue pairs");
@@ -233,6 +267,13 @@ impl VirtioNet {
         let mut control = control
             .map(|index| enable(&transport, index, 4, 16, false, NO_VECTOR))
             .transpose()?;
+        // A command takes three buffers: its header, data and status.
+        if control
+            .as_ref()
+            .is_some_and(|control| control.buffered() < 3)
+        {
+            return Err("the device's control queue is too small for a command");
+        }
         transport.driver_ok();
         if let Some(control) = &mut control
             && pairs > 1
@@ -247,12 +288,17 @@ impl VirtioNet {
         let transport = Arc::new(transport);
         let segments =
             [FEATURE_SEGMENTATION, FEATURE_SEGMENTATION6].map(|feature| features & feature != 0);
+        let header = if features & (FEATURE_VERSION_1 | FEATURE_MERGEABLE) != 0 {
+            HEADER_LENGTH
+        } else {
+            LEGACY_HEADER_LENGTH
+        };
         let large = queues
             .iter()
             .map(|(_, transmit)| {
                 segments
                     .contains(&true)
-                    .then(|| Large::new(transmit.size))
+                    .then(|| Large::new(transmit.buffered()))
                     .transpose()
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -261,11 +307,11 @@ impl VirtioNet {
             .zip(large)
             .zip(0..)
             .map(|(((mut receive, transmit), large), entry)| {
-                for index in 0..receive.size {
+                for index in 0..receive.buffered() {
                     receive.post(index, 0);
                 }
                 receive.publish();
-                let free = (0..transmit.size).rev().collect();
+                let free = (0..transmit.buffered()).rev().collect();
                 QueuePair {
                     transport: transport.clone(),
                     entry,
@@ -284,6 +330,7 @@ impl VirtioNet {
                     } else {
                         Vec::new()
                     },
+                    header,
                 }
             })
             .collect();
@@ -353,6 +400,7 @@ impl QueuePair {
                 pending: &mut self.pending,
                 checksums: self.checksums,
                 large: self.large.as_mut(),
+                header: self.header,
             };
             if let Some(gather) = &mut self.gather {
                 // The next of a frame's buffers, which the device may publish separately from its first: gathered while the frame fits, and the frame handed up after its last.
@@ -372,7 +420,7 @@ impl QueuePair {
                 // A received checksum is valid, or, from the host itself, left for a device to complete, which no device on the way will.
                 let verified =
                     self.verifies && buffer[0] & (HEADER_NEEDS_CHECKSUM | HEADER_DATA_VALID) != 0;
-                let frame = buffer.get(HEADER_LENGTH..length).unwrap_or(&[]);
+                let frame = buffer.get(self.header..length).unwrap_or(&[]);
                 let spread = if self.mergeable {
                     u16::from_le_bytes([buffer[10], buffer[11]])
                 } else {
@@ -415,6 +463,7 @@ impl QueuePair {
             pending: &mut self.pending,
             checksums: self.checksums,
             large: self.large.as_mut(),
+            header: self.header,
         }
     }
 
@@ -482,6 +531,7 @@ pub struct Transmitter<'a> {
     pending: &'a mut bool,
     checksums: bool,
     large: Option<&'a mut Large>,
+    header: usize,
 }
 
 impl Transmitter<'_> {
@@ -518,7 +568,7 @@ impl Transmitter<'_> {
         let address = large.buffers[usize::from(buffer)];
         // SAFETY: A large buffer not in use, which the device does not touch until it is posted.
         let bytes = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, LARGE_SIZE) };
-        let header = &mut bytes[..HEADER_LENGTH];
+        let header = &mut bytes[..self.header];
         header.fill(0);
         header[0] = HEADER_NEEDS_CHECKSUM;
         header[1] = if segmentation.ipv6 {
@@ -530,12 +580,12 @@ impl Transmitter<'_> {
         header[4..6].copy_from_slice(&(segmentation.size as u16).to_le_bytes());
         header[6..8].copy_from_slice(&(segmentation.start as u16).to_le_bytes());
         header[8..10].copy_from_slice(&(segmentation.offset as u16).to_le_bytes());
-        if let Some(length) = write(&mut bytes[HEADER_LENGTH..]) {
+        if let Some(length) = write(&mut bytes[self.header..]) {
             self.free.pop();
             large.free.pop();
             large.lent[usize::from(index)] = Some(buffer);
             self.queue
-                .post_at(index, address, (HEADER_LENGTH + length) as u32);
+                .post_at(index, address, (self.header + length) as u32);
             *self.pending = true;
         }
         true
@@ -556,11 +606,11 @@ impl Transmitter<'_> {
             return false;
         };
         let buffer = self.queue.buffer(index);
-        buffer[..HEADER_LENGTH].fill(0);
-        header(&mut buffer[..HEADER_LENGTH]);
-        match write(&mut buffer[HEADER_LENGTH..]) {
+        buffer[..self.header].fill(0);
+        header(&mut buffer[..self.header]);
+        match write(&mut buffer[self.header..]) {
             Some(length) => {
-                self.queue.post(index, (HEADER_LENGTH + length) as u32);
+                self.queue.post(index, (self.header + length) as u32);
                 *self.pending = true;
             }
             None => self.free.push(index),

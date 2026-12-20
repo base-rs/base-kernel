@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run]
+# Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-base-kernel`, made if missing), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 70 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`. With `--dry-run`, print the `gcloud` commands, making nothing.
+# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`. With `--dry-run`, print the `gcloud` commands, making nothing.
 #
 # So that nothing runs up a bill: the instance deletes itself after 30 minutes, whatever becomes of this script (`--max-run-duration`); everything made is named `base-kernel-test-…`, and the images and instances labelled `base-kernel-test=true`, so that `--sweep` finds and deletes what a failed run left; and machine types other than e2's small ones need `--any-machine`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" any="" machine=e2-micro
-usage="usage: cloud/gcp.sh [--dry-run] [--keep] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run]"
+dry="" keep="" sweep="" any="" machine=e2-micro bucket=""
+usage="usage: cloud/gcp.sh [--dry-run] [--keep] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
@@ -17,6 +17,11 @@ while [ $# -gt 0 ]; do
 	--machine-type)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		machine="$2"
+		shift
+		;;
+	--bucket)
+		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+		bucket="gs://${2#gs://}"
 		shift
 		;;
 	*) echo "$usage" >&2; exit 2 ;;
@@ -55,7 +60,7 @@ case "$machine" in
 e2-*) disk=(--boot-disk-type=pd-standard --boot-disk-size=10GB) ;;
 esac
 name="base-kernel-test-$(date +%Y%m%d-%H%M%S)"
-bucket="gs://$project-base-kernel"
+bucket=${bucket:-"gs://$project-images"}
 label=base-kernel-test=true
 
 # What a run left behind: instances and images by their label, firewall rules, which have none, and objects by their names.
@@ -113,23 +118,39 @@ cloud gcloud storage cp "$directory/image.tar.gz" "$bucket/$name.tar.gz"
 cloud gcloud compute images create "$name" --source-uri="$bucket/$name.tar.gz" --guest-os-features=UEFI_COMPATIBLE --labels="$label"
 cloud gcloud compute firewall-rules create "$name" --network=default --direction=INGRESS \
 	--allow=icmp,tcp:7,udp:7 --source-ranges="$here/32" --target-tags="$name"
+created=$(date +%s.%N)
 cloud gcloud compute instances create "$name" --zone="$zone" --machine-type="$machine" --image="$name" \
 	"${disk[@]}" \
 	--network-interface=nic-type=VIRTIO_NET --tags="$name" \
 	--no-shielded-secure-boot --labels="$label" \
 	--max-run-duration=30m --instance-termination-action=DELETE
 [ -z "$dry" ] || exit 0
+running=$(date +%s.%N)
+address=$(gcloud compute instances describe "$name" --zone="$zone" --format='get(networkInterfaces[0].accessConfigs[0].natIP)')
+echo "instance $name at $address" >&2
 
+[ -n "$address" ] || { echo "cloud/gcp.sh: the instance has no external address" >&2; exit 1; }
+# How long it takes to answer: pinged every second and a half at most, from when GCE says it runs, for up to five minutes.
+answered=""
+deadline=$((SECONDS + 300))
+while [ "$SECONDS" -lt "$deadline" ]; do
+	if ping -c 1 -W 1 "$address" >/dev/null 2>&1; then
+		answered=$(date +%s.%N)
+		break
+	fi
+	sleep 0.5
+done
 # Its serial output, until the program answers.
 for _ in $(seq 1 60); do
 	gcloud compute instances get-serial-port-output "$name" --zone="$zone" >"$directory/serial.log" 2>/dev/null || true
 	grep -q "answering" "$directory/serial.log" && break
-	sleep 5
+	sleep 2
 done
 grep -a "base-kernel" "$directory/serial.log" >&2 || true
 grep -q "answering" "$directory/serial.log" || { echo "cloud/gcp.sh: the program did not answer" >&2; exit 1; }
-address=$(gcloud compute instances describe "$name" --zone="$zone" --format='get(networkInterfaces[0].accessConfigs[0].natIP)')
-echo "instance $name at $address" >&2
+seconds() { awk -v from="$1" -v to="$2" 'BEGIN { printf "%.1f", to - from }'; }
+echo "cloud/gcp.sh: GCE took $(seconds "$created" "$running") s to say the instance runs; it answered pings $([ -n "$answered" ] && echo "$(seconds "$running" "$answered") s later" || echo "not within five minutes"); $(grep -ao "starting the program, [0-9.]* s after the machine started" "$directory/serial.log" | head -1)" >&2
 ping -c 5 -i 0.5 -W 2 "$address"
 python3 -I bench/udp_echo.py "$address" 200 7 1460
-python3 -I bench/tcp_echo.py "$address"
+# 16 MiB in bulk, each way, so that a run uses little of the free tier's egress.
+python3 -I bench/tcp_echo.py "$address" 7 16

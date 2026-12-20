@@ -210,7 +210,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 cpu.idle.store(BUSY, Ordering::SeqCst);
             }
             None => {
-                apic::set_deadline(deadline.map_or(0, time::tsc_at));
+                apic::set_deadline(deadline);
                 arch::wait_for_interrupt();
                 polled = false;
                 cpu.idle.store(BUSY, Ordering::SeqCst);

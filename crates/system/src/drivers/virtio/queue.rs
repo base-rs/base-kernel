@@ -4,7 +4,10 @@
 //! Split virtqueues (virtio 1.x, section 2.7).
 //!
 //! Each descriptor is paired permanently with one buffer, so posting buffer `i` is writing `i` into the available ring, and the used ring returns `i` with the length the device wrote. Memory is identity-mapped, so buffer addresses are the device's addresses too.
+//!
+//! A queue's rings lie in one region, from a page: the descriptors, then the available ring, and the used ring from the next page, as a legacy device requires (virtio 1.x, section 2.7.2) and a modern one allows.
 
+use crate::arch::outw;
 use crate::memory;
 use core::alloc::Layout;
 use core::ptr::{self, read_volatile, write_volatile};
@@ -32,14 +35,25 @@ pub struct Used {
     pub length: u32,
 }
 
+/// How the device is told of buffers made available: a write to a modern device's notification register, or of the queue's index to a legacy device's port.
+#[derive(Clone, Copy, Debug)]
+pub enum Notify {
+    Memory(u64),
+    Port { port: u16, queue: u16 },
+}
+
+/// The most buffers a queue has, whatever its size.
+pub const MOST_BUFFERS: u16 = 1024;
+
 pub struct Queue {
     pub size: u16,
+    buffered: u16,
     descriptors: *mut Descriptor,
     /// flags, index, ring[size], used_event
     available: *mut u16,
     /// flags, index, then ring[size] of (id: u32, length: u32), avail_event
     used: *mut u16,
-    notify: u64,
+    notify: Notify,
     /// The next available-ring index to publish.
     available_index: u16,
     /// The next used-ring index to consume.
@@ -62,14 +76,24 @@ fn zeroed(size: usize, align: usize) -> Option<*mut u8> {
 }
 
 impl Queue {
-    /// Allocate a queue of `size` entries, each paired with a buffer of `buffer_size` bytes that the device writes if `device_writes`, or reads otherwise.
+    /// Allocate a queue of `size` entries, a power of two, the first `MOST_BUFFERS` of them, or all if fewer, each paired with a buffer of `buffer_size` bytes that the device writes if `device_writes`, or reads otherwise: a legacy device may insist on a ring larger than the driver needs.
     pub fn new(size: u16, buffer_size: u32, device_writes: bool) -> Option<Self> {
+        debug_assert!(size.is_power_of_two());
         let count = usize::from(size);
-        let descriptors = zeroed(16 * count, 4096)?.cast::<Descriptor>();
-        let available = zeroed(6 + 2 * count, 4096)?.cast::<u16>();
-        let used = zeroed(6 + 8 * count, 4096)?.cast::<u16>();
-        let buffers = zeroed(count * buffer_size as usize, 4096)?;
-        for index in 0..count {
+        let buffered = count.min(usize::from(MOST_BUFFERS));
+        let available_offset = 16 * count;
+        let used_offset = (available_offset + 6 + 2 * count).next_multiple_of(4096);
+        let rings = zeroed(used_offset + 6 + 8 * count, 4096)?;
+        // SAFETY: The offsets lie within the region, suitably aligned.
+        let (descriptors, available, used) = unsafe {
+            (
+                rings.cast::<Descriptor>(),
+                rings.add(available_offset).cast::<u16>(),
+                rings.add(used_offset).cast::<u16>(),
+            )
+        };
+        let buffers = zeroed(buffered * buffer_size as usize, 4096)?;
+        for index in 0..buffered {
             // SAFETY: Within the allocations above.
             unsafe {
                 descriptors.add(index).write(Descriptor {
@@ -82,15 +106,21 @@ impl Queue {
         }
         Some(Self {
             size,
+            buffered: buffered as u16,
             descriptors,
             available,
             used,
-            notify: 0,
+            notify: Notify::Memory(0),
             available_index: 0,
             used_index: 0,
             buffers,
             buffer_size,
         })
+    }
+
+    /// How many buffers the queue has: its descriptors from zero, the only ones to post.
+    pub fn buffered(&self) -> u16 {
+        self.buffered
     }
 
     /// The ring addresses for `Transport::enable_queue`: descriptors, driver (available) and device (used).
@@ -121,7 +151,7 @@ impl Queue {
         }
     }
 
-    pub fn set_notify(&mut self, notify: u64) {
+    pub fn set_notify(&mut self, notify: Notify) {
         self.notify = notify;
     }
 
@@ -185,7 +215,10 @@ impl Queue {
         // SAFETY: The used ring's flags field, and the queue's notification register.
         unsafe {
             if read_volatile(self.used) & USED_NO_NOTIFY == 0 {
-                write_volatile(self.notify as *mut u16, 0);
+                match self.notify {
+                    Notify::Memory(address) => write_volatile(address as *mut u16, 0),
+                    Notify::Port { port, queue } => outw(port, queue),
+                }
             }
         }
     }
@@ -206,6 +239,10 @@ impl Queue {
             (read_volatile(entry), read_volatile(entry.add(1)))
         };
         self.used_index = self.used_index.wrapping_add(1);
+        debug_assert!(
+            id < u32::from(self.buffered),
+            "the device returned a buffer not posted"
+        );
         Some(Used {
             index: id as u16,
             length,
