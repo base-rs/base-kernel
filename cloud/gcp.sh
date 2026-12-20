@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, for GCP alone (`platform-gce`, unless BASE_KERNEL_FEATURES gives cargo other arguments), make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`; the instance's serial output, the firmware's and the kernel's, is kept first, as it stands then, in the target directory's `cloud/gcp/INSTANCE.serial.log` (`target/`, unless CARGO_TARGET_DIR moves it), and nothing failing there keeps the rest from being deleted. With `--dry-run`, print the `gcloud` commands, making nothing.
+# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, for GCP alone (`platform-gce`, unless BASE_KERNEL_FEATURES gives cargo other arguments), make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. Everything made, but the bucket, is deleted at the end, unless `--keep`; the instance's serial output, the firmware's and the kernel's, is kept first, as it stands then, or else as it was when the program answered, in the target directory's `cloud/gcp/INSTANCE.serial.log` (`target/`, unless CARGO_TARGET_DIR moves it), and nothing failing there keeps the rest from being deleted. With `--dry-run`, print the `gcloud` commands, making nothing.
 #
 # So that nothing runs up a bill: the instance deletes itself after 30 minutes, whatever becomes of this script (`--max-run-duration`); everything made is named `base-kernel-test-…`, and the images and instances labelled `base-kernel-test=true`, so that `--sweep` finds and deletes what a failed run left; and machine types other than e2's small ones need `--any-machine`.
 set -euo pipefail
@@ -102,13 +102,14 @@ cleanup() {
 			mkdir -p "$logs" &&
 				timeout 60 gcloud compute instances get-serial-port-output "$name" --zone="$zone" >"$log.part" 2>/dev/null &&
 				mv "$log.part" "$log" &&
-				echo "cloud/gcp.sh: serial output in $log" >&2
+				{ echo "cloud/gcp.sh: serial output in $log" >&2 || true; }
 		) || {
 			rm -f "$log.part" 2>/dev/null
 			# Failing that, what the wait for the program read.
-			if cp "$directory/serial.log" "$log" 2>/dev/null; then
+			if cp "$directory/serial.log" "$log.part" 2>/dev/null && mv "$log.part" "$log"; then
 				echo "cloud/gcp.sh: the serial output could not be read at the end; as it was when the program answered, in $log" >&2
 			else
+				rm -f "$log.part" 2>/dev/null
 				echo "cloud/gcp.sh: no serial output kept" >&2
 			fi
 		} || true
