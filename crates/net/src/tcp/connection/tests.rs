@@ -1626,6 +1626,50 @@ fn retransmits_when_the_timer_expires_and_backs_off() {
 }
 
 #[test]
+fn grows_by_a_segment_an_acknowledgment_after_a_timeout() {
+    // A flight of ten segments, the first lost: the timeout sends it again, and the acknowledgment that fills the hole acknowledges all ten. The window grows by a segment, not to the threshold at once, which would send half the flight in one burst.
+    let (mut client, mut server) = pair();
+    client.write([&vec![4; 10 * SEGMENT][..]]).unwrap();
+    let flight = emitted(&mut client, 0);
+    assert_eq!(flight.len(), 10);
+    deliver(&mut server, &flight[1..], 0);
+    emitted(&mut server, 0);
+    let deadline = client.next_deadline().unwrap();
+    client.poll(deadline);
+    assert_eq!(client.congestion_window, SEGMENT);
+    let threshold = client.threshold;
+    assert!(threshold >= 2 * SEGMENT);
+    let again = emitted(&mut client, deadline);
+    assert_eq!(again.len(), 1);
+    deliver(&mut server, &again, deadline);
+    let acknowledgment = emitted(&mut server, deadline + ACK_DELAY);
+    assert_eq!(
+        acknowledgment.last().unwrap().0.acknowledgment,
+        flight.last().unwrap().0.sequence + SEGMENT as u32,
+        "all ten acknowledged at once"
+    );
+    deliver(&mut client, &acknowledgment, deadline + ACK_DELAY);
+    assert_eq!(
+        client.congestion_window,
+        2 * SEGMENT,
+        "a segment, not {threshold}"
+    );
+    // With what was sent before the timeout acknowledged, slow start grows by all an acknowledgment acknowledges again.
+    assert_eq!(client.timed_out_to, None);
+    client.write([&vec![5; 2 * SEGMENT][..]]).unwrap();
+    let more = emitted(&mut client, deadline + ACK_DELAY);
+    assert_eq!(more.len(), 2);
+    deliver(&mut server, &more, deadline + ACK_DELAY);
+    let both = emitted(&mut server, deadline + 2 * ACK_DELAY);
+    deliver(
+        &mut client,
+        &both[both.len() - 1..],
+        deadline + 2 * ACK_DELAY,
+    );
+    assert_eq!(client.congestion_window, 4 * SEGMENT);
+}
+
+#[test]
 fn gives_up_after_too_many_retransmissions() {
     let (mut client, _) = pair();
     client.write([&b"lost"[..]]).unwrap();
@@ -2168,7 +2212,37 @@ fn times_round_trips_and_ignores_retransmitted_segments() {
     );
     // The handshake, at time zero, took no time: the new sample weighs an eighth.
     assert_eq!(client.smoothed, Some(300_000_000 / 8));
-    assert!(client.timeout >= MINIMUM_TIMEOUT && client.timeout < INITIAL_TIMEOUT);
+    assert!(
+        client.timeout >= 300_000_000 / 8 + MINIMUM_VARIATION && client.timeout < INITIAL_TIMEOUT
+    );
+}
+
+#[test]
+fn keeps_the_timeout_clear_of_a_steady_round_trip() {
+    // A path of 220 ms, as to a cloud far away, and one of 100 µs, as in a data center: however steady, the timeout stays the variation's least beyond the round trip, so that an acknowledgment a little late does not time a segment out.
+    for round_trip in [220_000_000, 100_000] {
+        let (mut client, _) = pair();
+        for _ in 0..256 {
+            client.measure(round_trip);
+        }
+        // Steady: the estimates settle within their rounding of the round trip.
+        let smoothed = client.smoothed.unwrap();
+        assert!(
+            smoothed.abs_diff(round_trip) < 8 && client.variation < 8,
+            "{smoothed} {}",
+            client.variation
+        );
+        assert_eq!(client.base_timeout(), smoothed + MINIMUM_VARIATION);
+    }
+    // A varying one: four times its variation, where that is more.
+    let (mut client, _) = pair();
+    client.measure(100_000_000);
+    client.measure(500_000_000);
+    assert!(4 * client.variation > MINIMUM_VARIATION);
+    assert_eq!(
+        client.base_timeout(),
+        client.smoothed.unwrap() + 4 * client.variation
+    );
 }
 
 #[test]
@@ -2351,11 +2425,35 @@ fn grows_the_congestion_window_slowly_past_the_threshold() {
     client.congestion_window = 2 * SEGMENT;
     client.write([&vec![1; 2 * SEGMENT][..]]).unwrap();
     settle(&mut client, &mut server, 0);
+    // Its two segments acknowledged at once, as one delayed acknowledgment does: a segment, for a window's worth of bytes acknowledged, however many acknowledgments.
     assert_eq!(
         client.congestion_window,
-        2 * SEGMENT + SEGMENT / 2,
+        3 * SEGMENT,
         "one segment per window of acknowledgments"
     );
+}
+
+#[test]
+fn grows_in_slow_start_by_all_that_a_stretch_acknowledgment_acknowledges() {
+    // A flight of ten segments, acknowledged in one acknowledgment, as a peer that coalesces segmentation offload's bursts sends: the window doubles, as if each had been acknowledged, rather than growing by a segment.
+    for (threshold, expected) in [(usize::MAX, 20 * SEGMENT), (15 * SEGMENT, 15 * SEGMENT)] {
+        let (mut client, mut server) = pair();
+        client.threshold = threshold;
+        let window = client.congestion_window;
+        assert_eq!(window, 10 * SEGMENT, "the initial window");
+        client.write([&vec![1; window][..]]).unwrap();
+        let flight = emitted(&mut client, 0);
+        assert_eq!(flight.len(), 10);
+        deliver(&mut server, &flight, 0);
+        let acknowledgments = emitted(&mut server, ACK_DELAY);
+        let last = acknowledgments.last().expect("acknowledged").clone();
+        assert_eq!(
+            last.0.acknowledgment,
+            flight.last().unwrap().0.sequence + SEGMENT as u32
+        );
+        deliver(&mut client, &[last], ACK_DELAY);
+        assert_eq!(client.congestion_window, expected, "up to the threshold");
+    }
 }
 
 #[test]
