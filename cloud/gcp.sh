@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]
+# Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--ipv6] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]
 #
 # With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, for GCP alone (`platform-gce`, unless BASE_KERNEL_FEATURES gives cargo other arguments), make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. With `--ipv6`, the instance is on a network of the run's own, with a dual-stack subnet, IPv4 and an external IPv6 range, and a second firewall rule admitting this host's IPv6 address alone, and is checked over IPv6 too, at the address GCE's DHCPv6 leases it; the network, subnet and rule are deleted with the rest. Everything made, but the bucket, is deleted at the end, unless `--keep`; the instance's serial output, the firmware's and the kernel's, is kept first, as it stands then, or else as it was when the program answered, in the target directory's `cloud/gcp/INSTANCE.serial.log` (`target/`, unless CARGO_TARGET_DIR moves it), and nothing failing there keeps the rest from being deleted. With `--dry-run`, print the `gcloud` commands, making nothing.
 #
@@ -64,30 +64,29 @@ name="base-kernel-test-$(date +%Y%m%d-%H%M%S)"
 bucket=${bucket:-"gs://$project-images"}
 label=base-kernel-test=true
 
-# What a run left behind: instances and images by their label, firewall rules, which have none, and objects by their names.
+# What a run left behind: instances and images by their label; firewall rules, the uploaded images' objects, and a dual-stack run's subnets and networks, which have none, by their names. Each kind in turn, though listing or deleting another fails, the objects, which cost, before the networks, which a deletion may leave in use for a while; and, if a deletion failed, saying so, to be run again.
 if [ -n "$sweep" ]; then
-	# Each kind in turn, though listing another fails.
-	{ gcloud compute instances list --filter="labels.base-kernel-test=true" --format="value(name,zone.basename())" || true; } |
-		while read -r instance where; do
-			cloud gcloud compute instances delete "$instance" --zone="$where" --quiet
-		done
+	failed=""
+	while read -r instance where; do
+		cloud gcloud compute instances delete "$instance" --zone="$where" --quiet || failed=yes
+	done < <(gcloud compute instances list --filter="labels.base-kernel-test=true" --format="value(name,zone.basename())" || true)
 	for image in $(gcloud compute images list --no-standard-images --filter="labels.base-kernel-test=true" --format="value(name)" || true); do
-		cloud gcloud compute images delete "$image" --quiet
+		cloud gcloud compute images delete "$image" --quiet || failed=yes
 	done
 	for rule in $(gcloud compute firewall-rules list --filter="name~^base-kernel-test-" --format="value(name)" || true); do
-		cloud gcloud compute firewall-rules delete "$rule" --quiet
+		cloud gcloud compute firewall-rules delete "$rule" --quiet || failed=yes
+	done
+	for object in $(gcloud storage ls "$bucket/base-kernel-test-*" 2>/dev/null || true); do
+		cloud gcloud storage rm "$object" || failed=yes
 	done
 	# A dual-stack run's subnets, and then their networks, once nothing uses them.
-	{ gcloud compute networks subnets list --filter="name~^base-kernel-test-" --format="value(name,region.basename())" || true; } |
-		while read -r subnet where; do
-			cloud gcloud compute networks subnets delete "$subnet" --region="$where" --quiet
-		done
+	while read -r subnet where; do
+		cloud gcloud compute networks subnets delete "$subnet" --region="$where" --quiet || failed=yes
+	done < <(gcloud compute networks subnets list --filter="name~^base-kernel-test-" --format="value(name,region.basename())" || true)
 	for network in $(gcloud compute networks list --filter="name~^base-kernel-test-" --format="value(name)" || true); do
-		cloud gcloud compute networks delete "$network" --quiet
+		cloud gcloud compute networks delete "$network" --quiet || failed=yes
 	done
-	for object in $(gcloud storage ls "$bucket/base-kernel-test-*" 2>/dev/null); do
-		cloud gcloud storage rm "$object"
-	done
+	[ -z "$failed" ] || { echo "cloud/gcp.sh: some deletions failed; run --sweep again once what holds them is gone" >&2; exit 1; }
 	exit 0
 fi
 
@@ -97,7 +96,7 @@ if [ -n "$dry" ]; then
 else
 	here=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
 	if [ -n "$ipv6" ]; then
-		here6=$(curl -6 -fsS https://api64.ipify.org | tr -d '[:space:]')
+		here6=$(curl -6 -fsS https://api64.ipify.org | tr -d '[:space:]' || true)
 		case "$here6" in
 		*:*) ;;
 		*) echo "cloud/gcp.sh: --ipv6 needs this host to reach the internet over IPv6" >&2; exit 2 ;;
