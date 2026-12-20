@@ -448,9 +448,9 @@ else
 fi
 
 dhcp_check
-# As GCP's E2 machines are: without an MCFG (i440FX), so PCI is found through the legacy ports, with a legacy virtio-net device, here without mergeable buffers, for its shorter header, and without the TSC-deadline timer.
-dhcp_check "as on GCE" "legacy configuration ports|virtio-net: a legacy device|runs one-shot" \
-	BASE_KERNEL_FEATURES="--no-default-features --features platform-gce" BASE_KERNEL_MACHINE=pc BASE_KERNEL_VIRTIO=legacy BASE_KERNEL_NET_OPTIONS=mrg_rxbuf=off BASE_KERNEL_CPU_FEATURES=-tsc-deadline
+# As GCP's E2 machines are: without an MCFG (i440FX), so PCI is found through the legacy ports, with a legacy virtio-net device without ANY_LAYOUT, as GCP's, so that each frame's header goes in a descriptor of its own, here without mergeable buffers too, for the shorter header, and received headers in their own descriptors, and without the TSC-deadline timer.
+dhcp_check "as on GCE" "legacy configuration ports|virtio-net: a legacy device, without ANY_LAYOUT|runs one-shot" \
+	BASE_KERNEL_FEATURES="--no-default-features --features platform-gce" BASE_KERNEL_MACHINE=pc BASE_KERNEL_VIRTIO=legacy BASE_KERNEL_NET_OPTIONS=any_layout=off,mrg_rxbuf=off BASE_KERNEL_CPU_FEATURES=-tsc-deadline
 mismatch_check
 stop_check
 lossy_check
