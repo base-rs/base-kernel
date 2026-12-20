@@ -12,6 +12,7 @@ pub(crate) const CONFIGURE_DEVICE_RESOURCES: u32 = 0x2;
 pub(crate) const REGISTER_PAGE_LIST: u32 = 0x3;
 pub(crate) const CREATE_TRANSMIT_QUEUE: u32 = 0x5;
 pub(crate) const CREATE_RECEIVE_QUEUE: u32 = 0x6;
+pub(crate) const VERIFY_DRIVER_COMPATIBILITY: u32 = 0xF;
 
 /// The status of a command the device finished well.
 pub(crate) const PASSED: u32 = 0x1;
@@ -38,6 +39,7 @@ pub(crate) fn name(command: u32) -> &'static str {
         REGISTER_PAGE_LIST => "REGISTER_PAGE_LIST",
         CREATE_TRANSMIT_QUEUE => "CREATE_TX_QUEUE",
         CREATE_RECEIVE_QUEUE => "CREATE_RX_QUEUE",
+        VERIFY_DRIVER_COMPATIBILITY => "VERIFY_DRIVER_COMPATIBILITY",
         _ => "an admin command",
     }
 }
@@ -143,6 +145,23 @@ impl AdminQueue {
                 status,
             }),
         }
+    }
+
+    /// Tell the device what the driver is and can do (Linux's `struct gve_driver_info`, 304 bytes), written into `memory`, a page: Linux's operating system type, there being none other but DPDK's, since it follows Linux's driver; base-kernel's name and version, in place of the kernel's; and its capabilities: GQI's queues with queue page lists, DQO's with raw addressing, and DQO's misses as packet completions with a bit of their tag.
+    pub fn verify_driver<H: Hardware>(
+        &mut self,
+        hardware: &H,
+        memory: &Memory,
+    ) -> Result<(), Error> {
+        const LINUX: u8 = 1;
+        const CAPABILITIES: u64 = (1 << 0) | (1 << 3) | (1 << 4);
+        const LENGTH: u64 = 304;
+        memory.write8(0, LINUX);
+        memory.write64(16, CAPABILITIES);
+        memory.copy_from(48, b"base-kernel");
+        memory.copy_from(176, env!("CARGO_PKG_VERSION").as_bytes());
+        let payload = Payload::new().u64(0, LENGTH).u64(8, memory.address());
+        self.run(hardware, VERIFY_DRIVER_COMPATIBILITY, payload)
     }
 
     /// Have the device write its descriptor into `memory`, a page.

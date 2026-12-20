@@ -130,5 +130,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Description, Error> {
             "the device's receive queues are too small for DQO's batches of buffers",
         ));
     }
+    // DQO's transmit ring frees only as far as the device reports, every 32 descriptors at most often.
+    if !gqi && description.transmit_entries < 64 {
+        return Err(Error::Unusable(
+            "the device's transmit queues are too small for DQO's reports of their progress",
+        ));
+    }
     Ok(description)
 }

@@ -65,6 +65,7 @@ fn sets_up_dqo_queues_without_page_lists() {
     assert_eq!(
         state.commands,
         [
+            VERIFY_DRIVER_COMPATIBILITY,
             DESCRIBE_DEVICE,
             CONFIGURE_DEVICE_RESOURCES,
             CREATE_TRANSMIT_QUEUE,
@@ -85,6 +86,42 @@ fn sets_up_dqo_queues_without_page_lists() {
     for block in 0..4 {
         assert_eq!(state.doorbells[&(INTERRUPT_DOORBELLS + block)], ENABLE);
     }
+}
+
+#[test]
+fn says_its_first_completions() {
+    let model = device();
+    let mut gvnic = started(&model, 1);
+    let pair = &mut gvnic.pairs[0];
+    pair.transmitter().send(|_| Some(60));
+    pair.flush();
+    pair.reclaim();
+    model
+        .state()
+        .deliver_dqo(0, &frame(64, 0), true, false, None);
+    pair.receive(64, |_, _| {});
+    let notes = model.state().notes.clone();
+    assert_eq!(
+        notes[1..],
+        [
+            "queue pair 0's first transmit completion of kind 2: 0x0",
+            "queue pair 0's first receive completion: length 64, error false, end true, buffer 0, checked false",
+        ]
+    );
+}
+
+#[test]
+fn refuses_transmit_queues_too_small_for_its_reports() {
+    let small = Descriptor {
+        transmit_entries: 32,
+        ..descriptor()
+    };
+    assert_eq!(
+        start(Model::new(4, 4, small.bytes()), 0, 5, 1).err(),
+        Some(Error::Unusable(
+            "the device's transmit queues are too small for DQO's reports of their progress"
+        ))
+    );
 }
 
 #[test]
@@ -127,8 +164,10 @@ fn sends_frames_round_its_ring_as_the_device_reads_it() {
         let last = state.sent.last().unwrap();
         assert_eq!(last.frame, sent);
         assert_eq!(last.flags & (1 << 6) != 0, checksummed);
+        // Its buffer, and the ring as far as the device read it, if this frame asked it to say.
+        let reported = usize::from(last.flags >> 7);
         drop(state);
-        assert_eq!(pair.reclaim(), 1);
+        assert_eq!(pair.reclaim(), 1 + reported);
     }
     // A descriptor completion asked for at most every 32 descriptors.
     let reports = model
@@ -157,6 +196,8 @@ fn holds_missed_frames_until_re_injected() {
         pair.flush();
     }
     assert!(sent >= 29, "{sent}");
+    // The ring freed as far as the device has read it, though no buffer.
+    assert!(pair.reclaim() >= 1);
     {
         let mut state = model.state();
         // Tag 0 missed, as a miss, and tag 1, as a packet's completion marked so; then 0 re-injected, 1 completed, and 2 named twice, one of each kind.
@@ -171,13 +212,19 @@ fn holds_missed_frames_until_re_injected() {
         state.complete_transmit(0, PACKET, 1);
         state.complete_transmit(0, PACKET, 2);
         state.complete_transmit(0, REINJECTION, 2);
-        // A tag beyond the pool, a kind the driver lacks, and a descriptor completion, as far as the device has read the ring.
+        // A tag beyond the pool, and a kind the driver lacks.
         state.complete_transmit(0, PACKET, 999);
         state.complete_transmit(0, 7, 0);
-        let read = state.transmit[0].sent as u16;
-        state.complete_transmit(0, DESCRIPTOR, read);
     }
     assert_eq!(pair.reclaim(), 3);
+    {
+        // As far as the device has read the ring; and so far again, which frees no more.
+        let mut state = model.state();
+        let read = state.transmit[0].sent as u16;
+        state.complete_transmit(0, DESCRIPTOR, read);
+        state.complete_transmit(0, DESCRIPTOR, read);
+    }
+    assert!(pair.reclaim() <= 1);
     // A frame not written takes nothing; one written too long is cut to its buffer.
     assert!(pair.transmitter().send(|_| None));
     assert!(pair.transmitter().send(|_| Some(3000)));

@@ -91,6 +91,8 @@ pub trait Hardware {
     fn described(&self, description: &Description) {
         let _ = description;
     }
+    /// Told something worth saying of the device's first moments, such as the first completion of each kind, so that a first run on a machine's gVNIC can be read.
+    fn note(&self, note: core::fmt::Arguments<'_>);
 }
 
 /// Why the device cannot be used.
@@ -296,6 +298,15 @@ fn configure<H: Hardware + Clone>(
 
 /// Ask the device to describe itself, and check that the driver can use it.
 fn describe<H: Hardware>(hardware: &H, admin: &mut AdminQueue) -> Result<Description, Error> {
+    // Tell it first what the driver can do, as Linux does; a device that refuses or lacks it is used still, as E2's served without it.
+    let information = allocate(hardware, PAGE)?;
+    match admin.verify_driver(hardware, &information) {
+        Ok(()) => hardware.note(format_args!("the device took the driver's capabilities")),
+        Err(Error::Failed { status, .. }) => hardware.note(format_args!(
+            "the device refused the driver's capabilities, with status {status:#x}"
+        )),
+        Err(error) => return Err(error),
+    }
     let memory = allocate(hardware, PAGE)?;
     admin.describe_device(hardware, &memory)?;
     let description = description::parse(&memory.read(0, PAGE))?;

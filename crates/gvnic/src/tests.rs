@@ -61,6 +61,7 @@ fn sets_up_queue_pairs_as_linux_does() {
     assert_eq!(
         state.commands,
         [
+            VERIFY_DRIVER_COMPATIBILITY,
             DESCRIBE_DEVICE,
             CONFIGURE_DEVICE_RESOURCES,
             REGISTER_PAGE_LIST,
@@ -104,6 +105,33 @@ fn sets_up_queue_pairs_as_linux_does() {
     for block in 0..4 {
         assert_eq!(state.doorbells[&(INTERRUPT_DOORBELLS + block)], MASK);
     }
+}
+
+#[test]
+fn says_what_it_can_do_and_goes_on_if_refused() {
+    let model = device(Descriptor::default());
+    started(&model, 1);
+    {
+        let state = model.state();
+        let information = &state.driver_info;
+        assert_eq!(information[0], 1);
+        assert_eq!(&information[16..24], &0x19u64.to_be_bytes());
+        assert_eq!(&information[48..59], b"base-kernel");
+        assert_eq!(state.notes, ["the device took the driver's capabilities"]);
+    }
+    let model = device(Descriptor::default());
+    model
+        .state()
+        .failures
+        .insert(admin::VERIFY_DRIVER_COMPATIBILITY, 0xFFFF_FFFE);
+    started(&model, 1);
+    assert_eq!(
+        model.state().notes,
+        ["the device refused the driver's capabilities, with status 0xfffffffe"]
+    );
+    let model = device(Descriptor::default());
+    model.state().hangs = Some(admin::VERIFY_DRIVER_COMPATIBILITY);
+    assert_eq!(start(model, 0, 5, 1).err(), Some(Error::Timeout(0xF)));
 }
 
 #[test]
@@ -399,7 +427,7 @@ fn waits_for_slow_commands() {
     model.state().slowness = 3;
     assert_eq!(started(&model, 1).pairs.len(), 1);
     // Each command but the last waited 3 pauses before the next could finish.
-    assert_eq!(model.state().pauses, 3 * 5);
+    assert_eq!(model.state().pauses, 3 * 6);
 }
 
 #[test]
@@ -506,6 +534,7 @@ fn refuses_options_past_the_descriptor() {
 fn chooses_dqo_with_raw_addressing_first_and_else_gqi_with_queue_page_lists() {
     let with = |options: Vec<(u16, Vec<u8>)>| {
         let model = device(Descriptor {
+            transmit_entries: 64,
             receive_entries: 64,
             options,
             ..Descriptor::default()
@@ -642,6 +671,10 @@ fn says_why_it_cannot_be_used() {
         (
             Error::Timeout(6),
             "the device did not finish CREATE_RX_QUEUE in time",
+        ),
+        (
+            Error::Timeout(0xF),
+            "the device did not finish VERIFY_DRIVER_COMPATIBILITY in time",
         ),
         (
             Error::Timeout(0x99),

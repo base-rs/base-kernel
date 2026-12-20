@@ -121,6 +121,9 @@ pub struct State {
     pub doorbells: BTreeMap<u32, u32>,
     /// Interrupt doorbells' writes, in order.
     pub interrupts: Vec<(u32, u32)>,
+    /// What the driver said of itself, and what it noted.
+    pub driver_info: Vec<u8>,
+    pub notes: Vec<std::string::String>,
     pub sent: Vec<Sent>,
     /// Memory given: its bus address, where it is, its size.
     regions: Vec<(u64, *mut u8, usize)>,
@@ -243,6 +246,10 @@ impl State {
                     let index = self.name(INTERRUPT_DOORBELLS + block);
                     self.write(doorbells + u64::from(block * stride), &index.to_be_bytes());
                 }
+            }
+            admin::VERIFY_DRIVER_COMPATIBILITY => {
+                assert_eq!(self.be64(payload), 304, "the driver information's length");
+                self.driver_info = self.read(self.be64(payload + 8), 304);
             }
             admin::REGISTER_PAGE_LIST => {
                 let list = self.be32(payload);
@@ -674,6 +681,10 @@ impl Hardware for Model {
         state.regions.push((address, pointer, size));
         // SAFETY: Allocated, and freed only when the model is.
         Some(unsafe { Memory::new(pointer, address, size) })
+    }
+
+    fn note(&self, note: core::fmt::Arguments<'_>) {
+        self.0.borrow_mut().notes.push(std::format!("{note}"));
     }
 
     fn pause(&self) {

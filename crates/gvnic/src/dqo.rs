@@ -106,6 +106,8 @@ struct Transmit {
     doorbell: u32,
     pending: bool,
     resources: Memory,
+    /// The kinds of completion seen, a bit each, to say the first of each.
+    seen: u8,
 }
 
 struct Receive {
@@ -123,6 +125,8 @@ struct Receive {
     /// Whether the frame being received spans buffers, and so is dropped to its last.
     dropping: bool,
     resources: Memory,
+    /// Whether a completion has been seen, to say the first.
+    seen: bool,
 }
 
 /// One transmit and receive queue pair, for one shard of the network.
@@ -168,6 +172,7 @@ impl<H: Hardware> QueuePair<H> {
             doorbell: 0,
             pending: false,
             resources: allocate(crate::queue::RESOURCES)?,
+            seen: 0,
         };
         let receive = Receive {
             queue: allocate(receive as usize * BUFFER_DESCRIPTOR)?,
@@ -184,6 +189,7 @@ impl<H: Hardware> QueuePair<H> {
             doorbell: 0,
             dropping: false,
             resources: allocate(crate::queue::RESOURCES)?,
+            seen: false,
         };
         let [transmit_interrupt, receive_interrupt] =
             [placement.transmit_block, placement.receive_block]
@@ -314,6 +320,13 @@ impl<H: Hardware> QueuePair<H> {
             let length = usize::from(entry.read16_le(4) & 0x3FFF);
             let end = entry.read8(8) & (1 << 1) != 0;
             let buffer = entry.read16_le(12);
+            if !core::mem::replace(&mut receive.seen, true) {
+                self.hardware.note(format_args!(
+                    "queue pair {}'s first receive completion: length {length}, error {error}, end {end}, buffer {buffer}, checked {}",
+                    self.placement.index,
+                    entry.read8(8) & (1 << 3) != 0
+                ));
+            }
             receive.completions.advance();
             receive.head = (receive.head + 1) & (receive.size - 1);
             taken += 1;
@@ -363,7 +376,7 @@ impl<H: Hardware> QueuePair<H> {
         }
     }
 
-    /// Take the transmit completions: return completed frames' buffers, holding missed ones until they are re-injected, and free the ring as far as the device has read it. Returns how many buffers were returned.
+    /// Take the transmit completions: return completed frames' buffers, holding missed ones until they are re-injected, and free the ring as far as the device has read it. Returns how many buffers were returned, and one more if the ring was freed, so that a sender waiting for either retries.
     pub fn reclaim(&mut self) -> usize {
         let mut count = 0;
         while self.completed() {
@@ -376,8 +389,19 @@ impl<H: Hardware> QueuePair<H> {
             let kind = (entry.read16_le(0) >> 11) & 0x7;
             let value = entry.read16_le(2);
             transmit.completions.advance();
+            if transmit.seen & (1 << kind) == 0 {
+                transmit.seen |= 1 << kind;
+                self.hardware.note(format_args!(
+                    "queue pair {}'s first transmit completion of kind {kind}: {value:#x}",
+                    self.placement.index
+                ));
+            }
             match kind {
-                DESCRIPTOR_COMPLETION => transmit.head = u32::from(value) & (transmit.size - 1),
+                DESCRIPTOR_COMPLETION => {
+                    let head = u32::from(value) & (transmit.size - 1);
+                    count += usize::from(head != transmit.head);
+                    transmit.head = head;
+                }
                 PACKET_COMPLETION if value & MISS_TAG != 0 => transmit.miss(value & !MISS_TAG),
                 MISS => transmit.miss(value),
                 PACKET_COMPLETION | REINJECTION => count += usize::from(transmit.complete(value)),

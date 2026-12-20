@@ -3,7 +3,7 @@
 
 //! gVNIC, Google Compute Engine's virtual NIC (`base_kernel_gvnic`), on the kernel's PCI, memory and time: its registers and doorbells mapped from its BARs, the memory it reaches from the heap, which is identity-mapped, and its notification blocks' MSI-X entries routed to the shard's owner, both of a queue pair's to the same vector.
 //!
-//! Its queues, DQO's with raw addressing, as machines from C3 on have them, or else GQI's with queue page lists, copy frames into and out of buffers, which GQI's register with the device: they cut no TCP segments; the device completes transmitted checksums, and verifies received ones, which the driver does not yet trust it to, so the stack verifies them.
+//! Its queues, DQO's with raw addressing, as machines from C3 on have them, or else GQI's with queue page lists, copy frames into and out of buffers, which GQI's register with the device: they cut no TCP segments; the device completes transmitted checksums; and, of received ones, DQO's says which it checked, GQI's gives a partial sum, neither of which the driver yet uses, so the stack verifies them.
 //!
 //! At boot, it says what the device said of itself, its options, and each queue pair's doorbells, since a first run on a machine's gVNIC is otherwise hard to read when it fails.
 
@@ -101,6 +101,10 @@ impl Hardware for Bars {
             description.default_queues,
             description.options
         );
+    }
+
+    fn note(&self, note: core::fmt::Arguments<'_>) {
+        kprintln!("base-kernel: gVNIC: {note}");
     }
 
     fn pause(&self) {
