@@ -19,6 +19,8 @@ compile_error!("enable `pci-ecam` or `pci-ports`, or a `platform-…` feature");
     not(any(feature = "virtio-modern", feature = "virtio-legacy"))
 ))]
 compile_error!("`virtio-net` needs `virtio-modern` or `virtio-legacy`, or a `platform-…` feature");
+#[cfg(all(feature = "network-driver", not(feature = "virtio-net")))]
+compile_error!("`network-driver` comes with a driver: enable one, such as `virtio-net`");
 
 extern crate alloc;
 
