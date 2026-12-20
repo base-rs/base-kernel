@@ -164,7 +164,14 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
         } => alloc::format!("{address}/{}", prefix.length()),
         Ipv6::Off => alloc::string::String::from("off"),
     };
-    kprintln!("base-kernel: network {mac}: IPv4 {ipv4}, IPv6 {ipv6}, {queues} queue pairs");
+    let offload = if configuration.offload {
+        ""
+    } else {
+        ", offloads off"
+    };
+    kprintln!(
+        "base-kernel: network {mac}: IPv4 {ipv4}, IPv6 {ipv6}, {queues} queue pairs{offload}"
+    );
     #[cfg(feature = "ipv4")]
     let dhcp = configuration.ipv4 == Ipv4::Dhcp;
     network::init(Some((pairs, mac, configuration)));

@@ -7,6 +7,7 @@
 //! - `ipv6=slaac` (the default), `ipv6=off`, or `ipv6=ADDRESS/LENGTH`, such as `ipv6=2001:db8::5/64`, with `gateway6=ADDRESS` naming a router for a static address. A static address is used beside the link-local address, which neighbor discovery with routers needs, and routers' advertisements are then ignored, as configured by hand.
 //!
 //! - `dns=ADDRESS[,ADDRESS...]` names the DNS servers to ask, of either family, before any that DHCP or routers name: for an interface configured by hand, which learns of none.
+//! - `offload=off` has the device complete no checksums nor cut any TCP segments, the kernel doing both: for a device whose offloads are suspect. `offload=on` is the default.
 //!
 //! So one image serves every setup: a cloud that leases IPv4 addresses, a virtual machine monitor that assigns them, or a network of one family alone. Where a parameter is given more than once, the last is used, as Linux uses it, so that a later one overrides. A value that cannot be parsed is a mistake to be fixed, not guessed at: the interface is then left unconfigured. A router that cannot be parsed is left out, with a warning; one beyond the address's network, or, for IPv6, neither link-local nor in the address's prefix, is used, reached on the link, with a warning, since it is often a typing mistake.
 
@@ -47,6 +48,8 @@ pub struct Parameters {
     pub ipv6: Ipv6,
     /// DNS servers given by hand.
     pub dns: Vec<IpAddr>,
+    /// Whether the device may complete checksums and cut TCP segments, if it can.
+    pub offload: bool,
 }
 
 /// IPv4's configuration unless the parameters say otherwise: by DHCP, or off without IPv4 built in.
@@ -62,6 +65,7 @@ impl Default for Parameters {
             ipv4: DEFAULT_IPV4,
             ipv6: Ipv6::Slaac,
             dns: Vec::new(),
+            offload: true,
         }
     }
 }
@@ -167,7 +171,20 @@ impl Parameters {
                 Err(_) => warnings.push(format!("cannot parse DNS server {text}; leaving it out")),
             }
         }
-        Ok((Self { ipv4, ipv6, dns }, warnings))
+        let offload = match value("offload") {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(text) => return Err(format!("cannot parse offload={text}")),
+        };
+        Ok((
+            Self {
+                ipv4,
+                ipv6,
+                dns,
+                offload,
+            },
+            warnings,
+        ))
     }
 }
 
@@ -195,6 +212,7 @@ mod tests {
                 gateway: None,
             },
             dns: Vec::new(),
+            offload: true,
         }
     }
 
@@ -310,6 +328,17 @@ mod tests {
     }
 
     #[test]
+    fn turns_offloads_off() {
+        assert!(parse(&["offload=on"]).unwrap().0.offload);
+        assert!(!parse(&["offload=off"]).unwrap().0.offload);
+        assert!(parse(&["offload=off", "offload=on"]).unwrap().0.offload);
+        assert_eq!(
+            parse(&["offload=maybe"]),
+            Err("cannot parse offload=maybe".into())
+        );
+    }
+
+    #[test]
     fn turns_families_off() {
         let (parameters, _) = parse(&["ip=off", "ipv6=off"]).unwrap();
         assert_eq!(
@@ -318,6 +347,7 @@ mod tests {
                 ipv4: Ipv4::Off,
                 ipv6: Ipv6::Off,
                 dns: Vec::new(),
+                offload: true,
             }
         );
     }
@@ -388,6 +418,7 @@ mod tests {
                     ipv4: Ipv4::Off,
                     ipv6: Ipv6::Slaac,
                     dns: Vec::new(),
+                    offload: true,
                 },
                 vec![]
             ))

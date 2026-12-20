@@ -23,12 +23,12 @@ mod model;
 #[cfg(test)]
 mod tests;
 
+pub use description::Description;
 pub use memory::Memory;
-pub use queue::{QueuePair, Transmitter};
+pub use queue::{Doorbells, QueuePair, Transmitter};
 
 use admin::AdminQueue;
 use alloc::vec::Vec;
-use description::Description;
 
 /// The PCI identity of a gVNIC device: Google's vendor ID, and gVNIC's.
 pub const VENDOR: u16 = 0x1AE0;
@@ -74,7 +74,9 @@ pub trait Hardware {
     fn write32(&self, offset: usize, value: u32);
     fn write16(&self, offset: usize, value: u16);
     fn write8(&self, offset: usize, value: u8);
-    /// Write BAR 2's doorbell `index`, 4 × `index` bytes in.
+    /// How many doorbells BAR 2 has, 4 bytes each: the device's indices must be below it.
+    fn doorbells(&self) -> u32;
+    /// Write BAR 2's doorbell `index`, 4 × `index` bytes in, which is below `doorbells`.
     fn ring(&self, index: u32, value: u32);
     /// `size` bytes of zeroed memory, whole pages of 4096 bytes, aligned to one, that the device reaches, and nothing else shares; never freed, since the device may reach it until it resets. `None` if there is none.
     fn allocate(&self, size: usize) -> Option<Memory>;
@@ -114,10 +116,10 @@ impl core::fmt::Display for Error {
     }
 }
 
-/// The device, set up: its MAC address, its MTU, whether its link was up, and its queue pairs, one for each shard of the network.
+/// The device, set up: as it described itself, with its MAC address and MTU; its notification blocks; whether its link was up; and its queue pairs, one for each shard of the network.
 pub struct Gvnic<H> {
-    pub mac: [u8; 6],
-    pub mtu: u16,
+    pub description: Description,
+    pub blocks: u16,
     pub link: bool,
     pub pairs: Vec<QueuePair<H>>,
 }
@@ -222,7 +224,8 @@ fn configure<H: Hardware + Clone>(
                 queue::Placement {
                     index,
                     transmit_list: index,
-                    receive_list: limits.transmit_queues + index,
+                    // After every transmit queue's, as many as the blocks allow, as Linux numbers them.
+                    receive_list: limits.transmit_queues.min(u32::from(blocks / 2)) + index,
                     transmit_block: index,
                     receive_block: u32::from(blocks / 2) + index,
                 },
@@ -246,8 +249,8 @@ fn configure<H: Hardware + Clone>(
         pair.create_receive(admin)?;
     }
     Ok(Gvnic {
-        mac: description.mac,
-        mtu: description.mtu,
+        description,
+        blocks,
         link,
         pairs,
     })

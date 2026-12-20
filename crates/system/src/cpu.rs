@@ -27,6 +27,8 @@ pub struct Cpu {
     pub(crate) current: Cell<*const Thread>,
     /// Device vectors raised since the idle loop last looked, one bit per vector from `interrupt::FIRST_DEVICE_VECTOR`; set by the interrupt stubs.
     pub(crate) interrupts: AtomicU64,
+    /// Device vectors raised at least once since they were registered, which the idle loop marks as it looks.
+    pub(crate) interrupted: AtomicU64,
     /// Device vectors that run kernel handlers, which the idle loop acknowledges after running them, rather than their stubs.
     pub(crate) late_eoi: AtomicU64,
     /// The thread to wake, or handler to run, for each device vector.
@@ -57,6 +59,7 @@ pub fn init(apic_ids: Vec<u32>) {
                 idle_stack_pointer: UnsafeCell::new(0),
                 current: Cell::new(core::ptr::null()),
                 interrupts: AtomicU64::new(0),
+                interrupted: AtomicU64::new(0),
                 late_eoi: AtomicU64::new(0),
                 interrupt_threads: Mutex::new([const { None }; crate::interrupt::DEVICE_VECTORS]),
             })

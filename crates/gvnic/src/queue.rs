@@ -63,8 +63,9 @@ struct Transmit {
     /// Descriptors posted, and finished, counting on past the ring's size.
     posted: u32,
     done: u32,
-    /// The device's count of finished descriptors.
+    /// The device's count of finished descriptors, and its index among the counters.
     counter: Memory,
+    counter_index: u32,
     doorbell: u32,
     /// Descriptors posted since the doorbell was last rung.
     pending: bool,
@@ -86,6 +87,27 @@ struct Receive {
     /// Whether the frame being received spans descriptors, and so is dropped to its last.
     dropping: bool,
     resources: Memory,
+}
+
+/// The doorbells a queue pair rings, as the device named them, and its transmit queue's counter: to say at boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Doorbells {
+    pub transmit: u32,
+    pub counter: u32,
+    pub receive: u32,
+    /// The transmit queue's notification block's interrupt doorbell, and the receive queue's.
+    pub interrupts: [u32; 2],
+}
+
+/// A doorbell the device named, checked to be within BAR 2.
+fn doorbell<H: Hardware>(hardware: &H, index: u32) -> Result<u32, Error> {
+    if index < hardware.doorbells() {
+        Ok(index)
+    } else {
+        Err(Error::Unusable(
+            "the device named a doorbell beyond its doorbells' BAR",
+        ))
+    }
 }
 
 /// One transmit and receive queue pair, for one shard of the network.
@@ -127,6 +149,7 @@ impl<H: Hardware> QueuePair<H> {
             done: 0,
             // Its own, until the device names one of `counters` when it creates the queue.
             counter: allocate(4)?,
+            counter_index: 0,
             doorbell: 0,
             pending: false,
             resources: allocate(RESOURCES)?,
@@ -147,8 +170,13 @@ impl<H: Hardware> QueuePair<H> {
         for slot in 0..receive_entries as usize {
             receive.data.write64(slot * DATA_SLOT, (slot * PAGE) as u64);
         }
-        let interrupts = [placement.transmit_block, placement.receive_block]
-            .map(|block| doorbells.read32(block as usize * INTERRUPT_STRIDE));
+        let [transmit_interrupt, receive_interrupt] =
+            [placement.transmit_block, placement.receive_block]
+                .map(|block| doorbells.read32(block as usize * INTERRUPT_STRIDE));
+        let interrupts = [
+            doorbell(&hardware, transmit_interrupt)?,
+            doorbell(&hardware, receive_interrupt)?,
+        ];
         Ok(Self {
             hardware,
             placement,
@@ -199,7 +227,8 @@ impl<H: Hardware> QueuePair<H> {
             ));
         }
         transmit.counter = counters.part(counter as usize * 4, 4);
-        transmit.doorbell = transmit.resources.read32(0);
+        transmit.counter_index = counter;
+        transmit.doorbell = doorbell(&self.hardware, transmit.resources.read32(0))?;
         self.hardware
             .ring(self.interrupts[0], INTERRUPT_MASK.to_be());
         Ok(())
@@ -220,13 +249,23 @@ impl<H: Hardware> QueuePair<H> {
                 block: self.placement.receive_block,
             },
         )?;
-        receive.doorbell = receive.resources.read32(0);
+        receive.doorbell = doorbell(&self.hardware, receive.resources.read32(0))?;
         receive.filled = receive.size;
         self.hardware
             .ring(self.interrupts[1], INTERRUPT_MASK.to_be());
         fence(Ordering::Release);
         self.hardware.ring(receive.doorbell, receive.filled.to_be());
         Ok(())
+    }
+
+    /// The doorbells the pair rings, and its transmit queue's counter.
+    pub fn doorbells(&self) -> Doorbells {
+        Doorbells {
+            transmit: self.transmit.doorbell,
+            counter: self.transmit.counter_index,
+            receive: self.receive.doorbell,
+            interrupts: self.interrupts,
+        }
     }
 
     /// The MSI-X entries the pair raises: its transmit queue's notification block's, and its receive queue's.

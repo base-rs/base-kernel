@@ -86,6 +86,8 @@ pub struct State {
     pub holding: bool,
     /// The bus address memory is given from.
     pub next_address: u64,
+    /// The doorbells BAR 2 has.
+    pub doorbell_count: u32,
 
     // What the driver did.
     pub version: Vec<u8>,
@@ -365,6 +367,7 @@ impl Model {
             state.link = true;
             state.descriptor = descriptor;
             state.next_address = 0x1_0000_0000;
+            state.doorbell_count = 0x400;
         }
         model
     }
@@ -439,8 +442,13 @@ impl Hardware for Model {
         self.0.borrow_mut().version.push(value);
     }
 
+    fn doorbells(&self) -> u32 {
+        self.0.borrow().doorbell_count
+    }
+
     fn ring(&self, index: u32, value: u32) {
         let mut state = self.0.borrow_mut();
+        assert!(index < state.doorbell_count, "a doorbell beyond the BAR");
         let value = u32::from_be(value);
         state.doorbells.insert(index, value);
         if index >= INTERRUPT_DOORBELLS {

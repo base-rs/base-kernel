@@ -4,7 +4,7 @@
 //! The driver against the model of the device: setting it up as Linux's driver does, sending and receiving through its queues, its interrupts, and each way it can fail.
 
 use crate::model::{Descriptor, INTERRUPT_DOORBELLS, Model, RECEIVE_DOORBELLS, TRANSMIT_DOORBELLS};
-use crate::{Error, Gvnic, Memory, POLLS, admin, start};
+use crate::{Doorbells, Error, Gvnic, Memory, POLLS, admin, start};
 use std::vec::Vec;
 use std::{format, vec};
 
@@ -32,13 +32,24 @@ fn frame(length: usize, seed: u8) -> Vec<u8> {
 fn sets_up_queue_pairs_as_linux_does() {
     let model = device(Descriptor::default());
     let gvnic = started(&model, 4);
-    assert_eq!(gvnic.mac, [0x42, 0x01, 0x0a, 0x80, 0x00, 0x02]);
-    assert_eq!(gvnic.mtu, 1460);
+    assert_eq!(gvnic.description.mac, [0x42, 0x01, 0x0a, 0x80, 0x00, 0x02]);
+    assert_eq!(gvnic.description.mtu, 1460);
+    assert!(gvnic.description.options.is_empty());
+    assert_eq!(gvnic.blocks, 4);
     assert!(gvnic.link);
     // Bounded by the notification blocks, half for each kind of queue.
     assert_eq!(gvnic.pairs.len(), 2);
     assert_eq!(gvnic.pairs[0].entries(), [0, 2]);
     assert_eq!(gvnic.pairs[1].entries(), [1, 3]);
+    assert_eq!(
+        gvnic.pairs[1].doorbells(),
+        Doorbells {
+            transmit: TRANSMIT_DOORBELLS + 1,
+            counter: 1,
+            receive: RECEIVE_DOORBELLS + 1,
+            interrupts: [INTERRUPT_DOORBELLS + 1, INTERRUPT_DOORBELLS + 3],
+        }
+    );
     let state = model.state();
     assert_eq!(
         state.version,
@@ -67,13 +78,13 @@ fn sets_up_queue_pairs_as_linux_does() {
         (counters, blocks, stride, first, format),
         (4, 4, 64, 0, GQI_QPL)
     );
-    // Transmit queues' lists by their numbers, receive queues' after the device's transmit queues; pages each of their own.
+    // Transmit queues' lists by their numbers, receive queues' after as many as the blocks allow, as Linux numbers them; pages each of their own.
     assert_eq!(
         state.lists.keys().copied().collect::<Vec<_>>(),
-        [0, 1, 4, 5]
+        [0, 1, 2, 3]
     );
     assert_eq!(state.lists[&0].len(), 4);
-    assert_eq!(state.lists[&4].len(), 8);
+    assert_eq!(state.lists[&2].len(), 8);
     assert!(state.page_sizes.iter().all(|&size| size == 4096));
     for (index, queue) in state.transmit.iter().enumerate() {
         assert_eq!(
@@ -85,7 +96,7 @@ fn sets_up_queue_pairs_as_linux_does() {
         let index = index as u32;
         assert_eq!(
             (queue.index, queue.block, queue.list),
-            (index, 2 + index, 4 + index)
+            (index, 2 + index, 2 + index)
         );
         assert_eq!((queue.size, queue.buffer, queue.filled), (8, 2048, 8));
     }
@@ -503,17 +514,16 @@ fn uses_gqi_with_queue_page_lists_alone() {
         )
     };
     let dqo = Err(Error::Unusable(
-        "the device has DQO's queues, as machines from C3 on do, and not GQI's with queue page lists, which alone the driver has",
-    ));
-    let raw = Err(Error::Unusable(
-        "the device has GQI's queues with raw addressing, and not with queue page lists, which alone the driver has",
+        "the device has DQO's queues alone, as machines from C3 on do, and not GQI's, which alone the driver has",
     ));
     assert_eq!(with(vec![(0x4, vec![0; 8])]), dqo);
     assert_eq!(with(vec![(0x7, vec![0; 8])]), dqo);
-    assert_eq!(with(vec![(0x2, vec![0; 4])]), raw);
-    assert_eq!(with(vec![(0x1, vec![])]), raw);
-    // GQI_QPL named beside another, and options for other things, which are ignored.
-    assert_eq!(with(vec![(0x4, vec![0; 8]), (0x3, vec![0; 4])]), Ok(1));
+    assert_eq!(with(vec![(0x4, vec![0; 8]), (0x7, vec![0; 8])]), dqo);
+    // Any of GQI's formats, as Linux's elder drivers took it, beside DQO's or not; and options for other things, which are ignored.
+    for gqi in [0x1, 0x2, 0x3] {
+        assert_eq!(with(vec![(gqi, vec![0; 4])]), Ok(1));
+        assert_eq!(with(vec![(0x4, vec![0; 8]), (gqi, vec![0; 4])]), Ok(1));
+    }
     assert_eq!(with(vec![(0x8, vec![0; 8])]), Ok(1));
 }
 
@@ -540,6 +550,45 @@ fn refuses_rings_that_are_not_powers_of_two_and_queues_without_pages() {
         described(pages, |_| {}),
         Err(Error::Unusable("the device gives transmit queues no pages"))
     );
+}
+
+#[test]
+fn says_what_options_the_device_offered() {
+    let model = device(Descriptor {
+        options: vec![(0x2, vec![0; 4]), (0x6, vec![0; 8])],
+        ..Descriptor::default()
+    });
+    assert_eq!(started(&model, 1).description.options, [0x2, 0x6]);
+}
+
+#[test]
+fn refuses_a_device_without_counters() {
+    let counters = Descriptor {
+        counters: 0,
+        ..Descriptor::default()
+    };
+    assert_eq!(
+        described(counters, |_| {}),
+        Err(Error::Unusable(
+            "the device has no counters for transmit queues"
+        ))
+    );
+}
+
+#[test]
+fn refuses_doorbells_beyond_their_bar() {
+    // The model's transmit queues' doorbells, its receive queues', and its interrupts', each just beyond.
+    for count in [TRANSMIT_DOORBELLS, RECEIVE_DOORBELLS, INTERRUPT_DOORBELLS] {
+        let model = device(Descriptor::default());
+        model.state().doorbell_count = count;
+        assert_eq!(
+            start(model.clone(), 0, 5, 1).err(),
+            Some(Error::Unusable(
+                "the device named a doorbell beyond its doorbells' BAR"
+            ))
+        );
+        assert!(model.state().reset);
+    }
 }
 
 #[test]
@@ -601,7 +650,7 @@ fn says_where_its_memory_is() {
 }
 
 #[test]
-#[should_panic(expected = "8 bytes at 12 are outside the device's memory of 16")]
+#[should_panic(expected = "8 bytes at 12 are outside the device's memory of 16, or unaligned")]
 fn keeps_within_its_memory() {
     let mut bytes = [0u8; 16];
     // SAFETY: The array outlives the memory's use.

@@ -48,51 +48,58 @@ impl Memory {
         }
     }
 
-    /// Panic unless the `length` bytes at `offset` are within it: an error in the driver's layouts, which size every memory they use.
-    fn check(&self, offset: usize, length: usize) {
+    /// Panic unless the `length` bytes at `offset` are within it, and aligned to `alignment`: an error in the driver's layouts, which size every memory they use, and place every integer at its own alignment.
+    fn check_aligned(&self, offset: usize, length: usize, alignment: usize) {
         assert!(
             offset
                 .checked_add(length)
-                .is_some_and(|end| end <= self.size),
-            "{length} bytes at {offset} are outside the device's memory of {}",
+                .is_some_and(|end| end <= self.size)
+                && (self.pointer as usize + offset).is_multiple_of(alignment),
+            "{length} bytes at {offset} are outside the device's memory of {}, or unaligned",
             self.size
         );
     }
 
-    fn read_bytes<const N: usize>(&self, offset: usize) -> [u8; N] {
-        self.check(offset, N);
-        // SAFETY: Within the memory, as checked; volatile, since the device writes it.
-        unsafe { core::ptr::read_volatile(self.pointer.add(offset).cast::<[u8; N]>()) }
+    fn check(&self, offset: usize, length: usize) {
+        self.check_aligned(offset, length, 1);
     }
 
-    fn write_bytes<const N: usize>(&self, offset: usize, bytes: [u8; N]) {
-        self.check(offset, N);
-        // SAFETY: Within the memory, as checked; volatile, since the device reads it.
-        unsafe { core::ptr::write_volatile(self.pointer.add(offset).cast::<[u8; N]>(), bytes) }
+    /// The integer at `offset`, read in one access, volatile, since the device writes it.
+    fn load<T: Copy>(&self, offset: usize) -> T {
+        self.check_aligned(offset, size_of::<T>(), align_of::<T>());
+        // SAFETY: Within the memory, and aligned, as checked.
+        unsafe { core::ptr::read_volatile(self.pointer.add(offset).cast::<T>()) }
+    }
+
+    /// Write the integer at `offset` in one access, volatile, since the device reads it.
+    fn store<T: Copy>(&self, offset: usize, value: T) {
+        self.check_aligned(offset, size_of::<T>(), align_of::<T>());
+        // SAFETY: Within the memory, and aligned, as checked.
+        unsafe { core::ptr::write_volatile(self.pointer.add(offset).cast::<T>(), value) }
     }
 
     pub(crate) fn read16(&self, offset: usize) -> u16 {
-        u16::from_be_bytes(self.read_bytes(offset))
+        u16::from_be(self.load(offset))
     }
 
     pub(crate) fn read32(&self, offset: usize) -> u32 {
-        u32::from_be_bytes(self.read_bytes(offset))
+        u32::from_be(self.load(offset))
     }
 
     pub(crate) fn write8(&self, offset: usize, value: u8) {
-        self.write_bytes(offset, [value]);
+        self.store(offset, value);
     }
 
     pub(crate) fn write16(&self, offset: usize, value: u16) {
-        self.write_bytes(offset, value.to_be_bytes());
+        self.store(offset, value.to_be());
     }
 
     pub(crate) fn write32(&self, offset: usize, value: u32) {
-        self.write_bytes(offset, value.to_be_bytes());
+        self.store(offset, value.to_be());
     }
 
     pub(crate) fn write64(&self, offset: usize, value: u64) {
-        self.write_bytes(offset, value.to_be_bytes());
+        self.store(offset, value.to_be());
     }
 
     /// A copy of the `length` bytes at `offset`.

@@ -3,7 +3,9 @@
 
 //! gVNIC, Google Compute Engine's virtual NIC (`base_kernel_gvnic`), on the kernel's PCI, memory and time: its registers and doorbells mapped from its BARs, the memory it reaches from the heap, which is identity-mapped, and its notification blocks' MSI-X entries routed to the shard's owner, both of a queue pair's to the same vector.
 //!
-//! Its queues, GQI's with queue page lists, copy frames into and out of pages registered with the device: they neither cut TCP segments nor say which received checksums need no verifying; the device completes transmitted ones.
+//! Its queues, GQI's with queue page lists, copy frames into and out of pages registered with the device: they cut no TCP segments; the device completes transmitted checksums, and gives each received frame a partial sum of its own, which Linux's driver uses, but never says one is verified, so the stack verifies them.
+//!
+//! At boot, it says what the device said of itself, its options, and each queue pair's doorbells, since a first run on a machine's gVNIC is otherwise hard to read when it fails.
 
 use crate::drivers::pci::{Function, Msix};
 use crate::{kprintln, memory, time};
@@ -58,6 +60,10 @@ impl Hardware for Bars {
             // SAFETY: A register within the mapped BAR.
             unsafe { write_volatile(address as *mut u8, value) };
         }
+    }
+
+    fn doorbells(&self) -> u32 {
+        u32::try_from(self.doorbells_size / 4).unwrap_or(u32::MAX)
     }
 
     fn ring(&self, index: u32, value: u32) {
@@ -119,13 +125,37 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
     };
     // The revision, in the configuration space's byte 8, says how the admin queue is given.
     let revision = function.read8(0x08);
+    kprintln!(
+        "base-kernel: gVNIC: revision {revision}, {} MSI-X entries, registers {registers:#x} ({registers_size} bytes), doorbells {doorbells:#x} ({doorbells_size} bytes)",
+        msix.entries()
+    );
     let device = gvnic::start(bars, revision, msix.entries(), pairs)
         .map_err(|error| alloc::format!("{error}"))?;
+    let description = &device.description;
     kprintln!(
-        "base-kernel: gVNIC: revision {revision}, GQI's queues with queue page lists, MTU {}, link {}",
-        device.mtu,
-        if device.link { "up" } else { "down" }
+        "base-kernel: gVNIC: GQI's queues with queue page lists; MTU {}, link {}; rings of {} and {} descriptors, {} transmit pages, {} counters, {} registered pages, {} queues by default; options {:x?}; {} notification blocks",
+        description.mtu,
+        if device.link { "up" } else { "down" },
+        description.transmit_entries,
+        description.receive_entries,
+        description.transmit_pages,
+        description.counters,
+        description.registered_pages,
+        description.default_queues,
+        description.options,
+        device.blocks
     );
+    for (index, pair) in device.pairs.iter().enumerate() {
+        let doorbells = pair.doorbells();
+        kprintln!(
+            "base-kernel: gVNIC: queue pair {index}: MSI-X entries {:?}, doorbells {:#x} (transmit), {:#x} (receive), {:#x?} (interrupts), counter {}",
+            pair.entries(),
+            doorbells.transmit,
+            doorbells.receive,
+            doorbells.interrupts,
+            doorbells.counter
+        );
+    }
     let pairs = device
         .pairs
         .into_iter()
@@ -135,7 +165,7 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
         })
         .collect();
     Ok(Gvnic {
-        mac: device.mac,
+        mac: device.description.mac,
         pairs,
     })
 }

@@ -1,9 +1,10 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The device's descriptor, which `DESCRIBE_DEVICE` has it write (Linux's `struct gve_device_descriptor`): 40 bytes, big-endian, then its options, each an 8-byte header, its ID, its length and the features it requires, then that many bytes. Options name the queue formats the device has besides GQI_QPL, which it has when it names none.
+//! The device's descriptor, which `DESCRIBE_DEVICE` has it write (Linux's `struct gve_device_descriptor`): 40 bytes, big-endian, then its options, each an 8-byte header, its ID, its length and the features it requires, then that many bytes. Options name the queue formats the device has; GQI with queue page lists (GQI_QPL), which the driver uses, is the one Linux uses when the device names no other, and the driver uses it with any of GQI's, as Linux's elder drivers and others did, refusing only a device with DQO's queues alone.
 
 use crate::{Error, PAGE};
+use alloc::vec::Vec;
 
 /// The descriptor's length before its options.
 const LENGTH: usize = 40;
@@ -16,8 +17,8 @@ const DQO_RDA: u16 = 0x4;
 const DQO_QPL: u16 = 0x7;
 
 /// The device, as the driver uses it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Description {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Description {
     /// The most pages all queue page lists together may have.
     pub registered_pages: u64,
     /// Each transmit and receive queue's descriptors, powers of two.
@@ -31,6 +32,8 @@ pub(crate) struct Description {
     /// The pages of each transmit queue's page list.
     pub transmit_pages: u16,
     pub mac: [u8; 6],
+    /// The IDs of the options it gave, to say what it offered.
+    pub options: Vec<u16>,
 }
 
 /// The big-endian integer at `offset` of `bytes`, which the caller has checked are long enough.
@@ -48,6 +51,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Description, Error> {
     }
     let bytes = &bytes[..total];
     let mut offered = [false; 5];
+    let mut options = Vec::new();
     let mut offset = LENGTH;
     for _ in 0..be16(bytes, 30) {
         let length = bytes
@@ -57,22 +61,22 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Description, Error> {
             .ok_or(Error::Unusable(
                 "the device's options run past its descriptor",
             ))?;
+        let id = be16(bytes, offset);
+        options.push(id);
         let format = [RAW_ADDRESSING, GQI_RDA, GQI_QPL, DQO_RDA, DQO_QPL]
             .iter()
-            .position(|&id| id == be16(bytes, offset));
+            .position(|&format| format == id);
         if let Some(format) = format {
             offered[format] = true;
         }
         offset += 8 + length;
     }
-    // GQI_QPL, named, or the only format of a device that names none.
+    // GQI_QPL, with any of GQI's formats, or none named; not with DQO's alone.
     let [raw, gqi_rda, gqi_qpl, dqo_rda, dqo_qpl] = offered;
-    if !gqi_qpl && (raw || gqi_rda || dqo_rda || dqo_qpl) {
-        return Err(Error::Unusable(if dqo_rda || dqo_qpl {
-            "the device has DQO's queues, as machines from C3 on do, and not GQI's with queue page lists, which alone the driver has"
-        } else {
-            "the device has GQI's queues with raw addressing, and not with queue page lists, which alone the driver has"
-        }));
+    if (dqo_rda || dqo_qpl) && !(raw || gqi_rda || gqi_qpl) {
+        return Err(Error::Unusable(
+            "the device has DQO's queues alone, as machines from C3 on do, and not GQI's, which alone the driver has",
+        ));
     }
     let description = Description {
         registered_pages: u64::from_be_bytes(bytes[0..8].try_into().expect("8 bytes")),
@@ -87,6 +91,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Description, Error> {
         counters: be16(bytes, 18),
         transmit_pages: be16(bytes, 20),
         mac: bytes[24..30].try_into().expect("6 bytes"),
+        options,
     };
     // Rings' indices wrap at their size; and a transmit queue needs pages for its frames.
     let ring = |size: u16| size >= 2 && size.is_power_of_two();
@@ -97,6 +102,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Description, Error> {
     }
     if description.transmit_pages == 0 {
         return Err(Error::Unusable("the device gives transmit queues no pages"));
+    }
+    if description.counters == 0 {
+        return Err(Error::Unusable(
+            "the device has no counters for transmit queues",
+        ));
     }
     Ok(description)
 }
