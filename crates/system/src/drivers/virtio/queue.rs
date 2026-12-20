@@ -60,6 +60,8 @@ pub struct Queue {
     used_index: u16,
     buffers: *mut u8,
     buffer_size: u32,
+    /// With a header split from its frame (`split_header`), the header's length.
+    split: Option<u32>,
 }
 
 // SAFETY: The queue's memory is owned by the queue and the device; the queue is used by one thread at a time.
@@ -115,7 +117,62 @@ impl Queue {
             used_index: 0,
             buffers,
             buffer_size,
+            split: None,
         })
+    }
+
+    /// Give each buffer's first `header` bytes, its `virtio_net_hdr`, a descriptor of their own, as a legacy device without `ANY_LAYOUT` needs (virtio 1.x, section 5.1.6.6): buffer `k`'s header is descriptor `2k`, chained to `2k + 1`, the rest of it, so that a buffer stays one piece of memory, written as before, and the queue has half as many. Before any buffer is posted.
+    pub fn split_header(&mut self, header: u32) {
+        debug_assert!(
+            self.split.is_none() && self.available_index == 0,
+            "a queue's headers are split once, before any buffer is posted"
+        );
+        // Whether the device writes the buffers, as the first descriptor, which every queue has, says.
+        // SAFETY: Within the descriptor table.
+        let flags = unsafe { (*self.descriptors).flags } & DESCRIPTOR_WRITE;
+        self.buffered = self.buffered.min(self.size / 2);
+        self.split = Some(header);
+        for index in 0..self.buffered {
+            let address = self.buffer_address(index);
+            // SAFETY: Both descriptors lie within the table, which the device reads only once a buffer is posted.
+            unsafe {
+                let (head, rest) = self.pair(index);
+                head.write(Descriptor {
+                    address,
+                    length: header,
+                    flags: flags | DESCRIPTOR_NEXT,
+                    next: 2 * index + 1,
+                });
+                rest.write(Descriptor {
+                    address: address + u64::from(header),
+                    length: self.buffer_size - header,
+                    flags,
+                    next: 0,
+                });
+            }
+        }
+    }
+
+    /// Buffer `index`'s address.
+    fn buffer_address(&self, index: u16) -> u64 {
+        self.buffers as u64 + u64::from(index) * u64::from(self.buffer_size)
+    }
+
+    /// The descriptors of buffer `index`: with its header split, the header's and the rest's; otherwise, its one, twice.
+    fn pair(&self, index: u16) -> (*mut Descriptor, *mut Descriptor) {
+        // SAFETY: Within the descriptor table, for a buffer the queue has.
+        unsafe {
+            match self.split {
+                Some(_) => (
+                    self.descriptors.add(2 * usize::from(index)),
+                    self.descriptors.add(2 * usize::from(index) + 1),
+                ),
+                None => {
+                    let descriptor = self.descriptors.add(usize::from(index));
+                    (descriptor, descriptor)
+                }
+            }
+        }
     }
 
     /// How many buffers the queue has: its descriptors from zero, the only ones to post.
@@ -169,38 +226,42 @@ impl Queue {
 
     /// Give the device `length` bytes at `address` in place of buffer `index`, for a frame too large for it, until `restore`. Takes effect at the next `publish`.
     pub fn post_at(&mut self, index: u16, address: u64, length: u32) {
-        // SAFETY: Within the descriptor table; the device reads the descriptor only once it is posted.
-        unsafe {
-            write_volatile(
-                &raw mut (*self.descriptors.add(usize::from(index))).address,
-                address,
-            )
-        };
+        self.point(index, address);
         self.post(index, length);
     }
 
-    /// Point descriptor `index` at its own buffer again, after `post_at`, once the device has returned it.
+    /// Point buffer `index`'s descriptors at its own memory again, after `post_at`, once the device has returned it.
     pub fn restore(&mut self, index: u16) {
-        let address = self.buffers as u64 + u64::from(index) * u64::from(self.buffer_size);
-        // SAFETY: As for `post_at`; the device has returned the descriptor.
-        unsafe {
-            write_volatile(
-                &raw mut (*self.descriptors.add(usize::from(index))).address,
-                address,
-            )
-        };
+        self.point(index, self.buffer_address(index));
     }
 
-    /// Give buffer `index` to the device, `length` bytes of it for the device to read (ignored for device-written buffers). Takes effect at the next `publish`.
+    /// Point buffer `index`'s descriptors at `address`: its header's at it, and the rest's after the header.
+    fn point(&mut self, index: u16, address: u64) {
+        let (head, rest) = self.pair(index);
+        // SAFETY: Within the descriptor table; the device reads the descriptors only once they are posted, or after it has returned them.
+        unsafe {
+            write_volatile(&raw mut (*head).address, address);
+            if let Some(header) = self.split {
+                write_volatile(&raw mut (*rest).address, address + u64::from(header));
+            }
+        }
+    }
+
+    /// Give buffer `index` to the device, `length` bytes of it, its header's included, for the device to read (ignored for device-written buffers). Takes effect at the next `publish`.
     pub fn post(&mut self, index: u16, length: u32) {
+        let (_, rest) = self.pair(index);
+        let (first, header) = match self.split {
+            Some(header) => (2 * index, header),
+            None => (index, 0),
+        };
         // SAFETY: Within the rings; the device reads these entries only after `publish`.
         unsafe {
-            let descriptor = self.descriptors.add(usize::from(index));
-            if (*descriptor).flags & DESCRIPTOR_WRITE == 0 {
-                write_volatile(&raw mut (*descriptor).length, length);
+            if (*rest).flags & DESCRIPTOR_WRITE == 0 {
+                debug_assert!(length >= header, "a frame posted without its header");
+                write_volatile(&raw mut (*rest).length, length - header);
             }
             let slot = usize::from(self.available_index % self.size);
-            write_volatile(self.available.add(2 + slot), index);
+            write_volatile(self.available.add(2 + slot), first);
         }
         self.available_index = self.available_index.wrapping_add(1);
     }
@@ -239,6 +300,8 @@ impl Queue {
             (read_volatile(entry), read_volatile(entry.add(1)))
         };
         self.used_index = self.used_index.wrapping_add(1);
+        // A split chain's first descriptor, `2k`, names its buffer, `k`.
+        let id = if self.split.is_some() { id / 2 } else { id };
         debug_assert!(
             id < u32::from(self.buffered),
             "the device returned a buffer not posted"

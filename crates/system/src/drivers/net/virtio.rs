@@ -217,11 +217,13 @@ impl VirtioNet {
                 ],
             )
             .ok_or("feature negotiation failed")?;
+        // A legacy device without `ANY_LAYOUT` takes each frame's header in a descriptor of its own: transmitted frames', and received ones' unless mergeable buffers put the header in a frame's first, as they do for every device.
+        let split = transport.is_legacy() && features & FEATURE_ANY_LAYOUT == 0;
         if transport.is_legacy() {
             crate::kprintln!(
                 "base-kernel: virtio-net: a legacy device{}",
-                if features & FEATURE_ANY_LAYOUT == 0 {
-                    ", without ANY_LAYOUT: it may not take a frame in the descriptor of its header"
+                if split {
+                    ", without ANY_LAYOUT: each frame's header goes in a descriptor of its own"
                 } else {
                     ""
                 }
@@ -250,10 +252,15 @@ impl VirtioNet {
         } else {
             (1, None)
         };
+        let header = if features & (FEATURE_VERSION_1 | FEATURE_MERGEABLE) != 0 {
+            HEADER_LENGTH
+        } else {
+            LEGACY_HEADER_LENGTH
+        };
         let mut queues = Vec::with_capacity(usize::from(pairs));
         for pair in 0..pairs {
-            let receive = enable(&transport, 2 * pair, QUEUE_SIZE, BUFFER_SIZE, true, pair)?;
-            let transmit = enable(
+            let mut receive = enable(&transport, 2 * pair, QUEUE_SIZE, BUFFER_SIZE, true, pair)?;
+            let mut transmit = enable(
                 &transport,
                 2 * pair + 1,
                 QUEUE_SIZE,
@@ -261,6 +268,18 @@ impl VirtioNet {
                 false,
                 pair,
             )?;
+            if split {
+                // Two descriptors a buffer: a queue of one has room for none.
+                if receive.size < 2 || transmit.size < 2 {
+                    return Err(
+                        "the device's queues are too small for a frame's header to have a descriptor of its own",
+                    );
+                }
+                transmit.split_header(header as u32);
+                if features & FEATURE_MERGEABLE == 0 {
+                    receive.split_header(header as u32);
+                }
+            }
             queues.push((receive, transmit));
         }
         // Commands are written into three 16-byte buffers, their header, data and status, polled for and not interrupted for.
@@ -288,11 +307,6 @@ impl VirtioNet {
         let transport = Arc::new(transport);
         let segments =
             [FEATURE_SEGMENTATION, FEATURE_SEGMENTATION6].map(|feature| features & feature != 0);
-        let header = if features & (FEATURE_VERSION_1 | FEATURE_MERGEABLE) != 0 {
-            HEADER_LENGTH
-        } else {
-            LEGACY_HEADER_LENGTH
-        };
         let large = queues
             .iter()
             .map(|(_, transmit)| {
