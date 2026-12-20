@@ -86,8 +86,9 @@ pub struct State {
     pub holding: bool,
     /// The bus address memory is given from.
     pub next_address: u64,
-    /// The doorbells BAR 2 has.
+    /// The doorbells BAR 2 has; and a doorbell the device names as one beyond them instead.
     pub doorbell_count: u32,
+    pub wild_doorbell: Option<u32>,
 
     // What the driver did.
     pub version: Vec<u8>,
@@ -232,7 +233,7 @@ impl State {
                     self.read(payload + 32, 1)[0],
                 ));
                 for block in 0..blocks {
-                    let index = INTERRUPT_DOORBELLS + block;
+                    let index = self.name(INTERRUPT_DOORBELLS + block);
                     self.write(doorbells + u64::from(block * stride), &index.to_be_bytes());
                 }
             }
@@ -262,7 +263,10 @@ impl State {
                     sent: 0,
                 };
                 self.at(queue.ring, usize::from(queue.size) * 16);
-                self.write(resources, &(TRANSMIT_DOORBELLS + index).to_be_bytes());
+                self.write(
+                    resources,
+                    &self.name(TRANSMIT_DOORBELLS + index).to_be_bytes(),
+                );
                 self.write(resources + 4, &(index + self.counter_offset).to_be_bytes());
                 self.transmit.push(queue);
             }
@@ -283,10 +287,22 @@ impl State {
                 };
                 self.at(queue.descriptors, usize::from(queue.size) * 64);
                 self.at(queue.data, usize::from(queue.size) * 8);
-                self.write(resources, &(RECEIVE_DOORBELLS + index).to_be_bytes());
+                self.write(
+                    resources,
+                    &self.name(RECEIVE_DOORBELLS + index).to_be_bytes(),
+                );
                 self.receive.push(queue);
             }
             _ => unreachable!("an admin command the model lacks: {opcode:#x}"),
+        }
+    }
+
+    /// Doorbell `index`, as the device names it: beyond the BAR, if it is the wild one.
+    fn name(&self, index: u32) -> u32 {
+        if self.wild_doorbell == Some(index) {
+            self.doorbell_count
+        } else {
+            index
         }
     }
 

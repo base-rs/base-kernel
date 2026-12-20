@@ -577,10 +577,15 @@ fn refuses_a_device_without_counters() {
 
 #[test]
 fn refuses_doorbells_beyond_their_bar() {
-    // The model's transmit queues' doorbells, its receive queues', and its interrupts', each just beyond.
-    for count in [TRANSMIT_DOORBELLS, RECEIVE_DOORBELLS, INTERRUPT_DOORBELLS] {
+    // The first pair's transmit queue's doorbell, its receive queue's, and its blocks' interrupts', each named beyond.
+    for wild in [
+        TRANSMIT_DOORBELLS,
+        RECEIVE_DOORBELLS,
+        INTERRUPT_DOORBELLS,
+        INTERRUPT_DOORBELLS + 2,
+    ] {
         let model = device(Descriptor::default());
-        model.state().doorbell_count = count;
+        model.state().wild_doorbell = Some(wild);
         assert_eq!(
             start(model.clone(), 0, 5, 1).err(),
             Some(Error::Unusable(
