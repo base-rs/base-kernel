@@ -89,6 +89,21 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
 const PCI_CLASS: u16 = 0x0B;
 const PCI_CLASS_NETWORK: u8 = 0x02;
 
+/// Nanoseconds, shown as seconds to the millisecond.
+struct Seconds(u64);
+
+impl core::fmt::Display for Seconds {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let milliseconds = self.0 / 1_000_000;
+        write!(
+            formatter,
+            "{}.{:03} s",
+            milliseconds / 1_000,
+            milliseconds % 1_000
+        )
+    }
+}
+
 #[cfg(feature = "ipv4")]
 /// How long boot waits for DHCP's first lease before starting the program, which may then find itself without an address until one is granted.
 const DHCP_WAIT: u64 = 10_000_000_000;
@@ -213,6 +228,12 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
         time::init().unwrap_or_else(|message| fail(message));
         tls::init();
     }
+    // When the kernel was entered, as nearly as the clock, just set up, can say: the firmware's and loader's share of booting.
+    let entered = time::monotonic_nanoseconds();
+    kprintln!(
+        "base-kernel: entered {} after the machine started",
+        Seconds(entered)
+    );
     arch::gdt::init().unwrap_or_else(|message| fail(message));
     arch::apic::disable_legacy_pic();
     arch::apic::init().unwrap_or_else(|message| fail(message));
@@ -282,12 +303,12 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
         }
     }
 
-    // When the program starts, by kvmclock, which counts from when the machine was made, so that the firmware's and loader's time is counted too, as a cloud's boot time is.
-    let started = time::monotonic_nanoseconds() / 1_000_000;
+    // When the program starts, by kvmclock, which counts from when the machine was made, so that the firmware's and loader's time is counted too, as a cloud's boot time is; and the kernel's share, with the wait for a lease.
+    let started = time::monotonic_nanoseconds();
     kprintln!(
-        "base-kernel: starting the program, {}.{:03} s after the machine started",
-        started / 1_000,
-        started % 1_000
+        "base-kernel: starting the program, {} after the machine started, {} after the kernel was entered",
+        Seconds(started),
+        Seconds(started.saturating_sub(entered))
     );
     // SAFETY: The standard library's entry runs `main` and never returns.
     unsafe { runtime_entry(argc, argv, env) }

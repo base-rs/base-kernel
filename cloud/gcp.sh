@@ -149,7 +149,7 @@ done
 grep -a "base-kernel" "$directory/serial.log" >&2 || true
 grep -q "answering" "$directory/serial.log" || { echo "cloud/gcp.sh: the program did not answer" >&2; exit 1; }
 seconds() { awk -v from="$1" -v to="$2" 'BEGIN { printf "%.1f", to - from }'; }
-echo "cloud/gcp.sh: GCE took $(seconds "$created" "$running") s to say the instance runs; it answered pings $([ -n "$answered" ] && echo "$(seconds "$running" "$answered") s later" || echo "not within five minutes"); $(grep -ao "starting the program, [0-9.]* s after the machine started" "$directory/serial.log" | head -1)" >&2
+echo "cloud/gcp.sh: GCE took $(seconds "$created" "$running") s to say the instance runs; it answered pings $([ -n "$answered" ] && echo "$(seconds "$running" "$answered") s later" || echo "not within five minutes"); $(grep -ao "starting the program, [0-9.]* s after the machine started, [0-9.]* s after the kernel was entered" "$directory/serial.log" | head -1)" >&2
 ping -c 5 -i 0.5 -W 2 "$address"
 python3 -I bench/udp_echo.py "$address" 200 7 1460
 # 16 MiB in bulk, each way, so that a run uses little of the free tier's egress.
