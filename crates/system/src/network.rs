@@ -26,7 +26,7 @@ use base_kernel_net::slaac::Configuration;
 use base_kernel_net::tcp::Owner;
 use base_kernel_net::{FrameSink, Interface, Stack, Steering};
 use core::net::IpAddr;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Waker;
 use spin::{Mutex, MutexGuard, Once};
 
@@ -40,6 +40,9 @@ pub const UDP: usize = 0;
 pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
 /// Frames a shard received for another, and handed on.
 pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the device may complete checksums and cut TCP segments (`offload=`), as set up.
+static OFFLOAD: AtomicBool = AtomicBool::new(true);
 
 /// The lease DHCP holds for the interface, if it configures it, as the other shards have it: with the number of the change that brought it, which shard 0 numbers in order as it makes them, so that a change handed on late cannot undo a later one.
 #[cfg(feature = "ipv4")]
@@ -99,11 +102,15 @@ pub fn lease() -> Option<Lease> {
 
 /// One shard of the network: a stack, and the device queue pair it receives from and transmits on.
 pub struct Shard {
+    /// Its number, among the shards.
+    index: usize,
     stack: Stack,
     device: Option<QueuePair>,
     registration: Option<Registration>,
     /// The thread that polls the queue pair, to wake when the stack's timers need it sooner.
     owner: Option<Arc<Thread>>,
+    /// Whether the queue pair's first interrupt has been said.
+    interrupted: bool,
     /// Senders waiting for room in the transmit queue.
     transmit_waiters: Vec<Waker>,
     /// Tasks made ready, to wake once the lock is released.
@@ -123,7 +130,11 @@ fn shard(
     let mut stack = Stack::new(interface);
     stack.set_shard(index, count);
     for ipv6 in [false, true] {
-        if let Some(burst) = device.as_ref().and_then(|device| device.segmentation(ipv6)) {
+        if let Some(burst) = device
+            .as_ref()
+            .and_then(|device| device.segmentation(ipv6))
+            .filter(|_| OFFLOAD.load(Ordering::Relaxed))
+        {
             stack.set_segmentation(burst, ipv6);
         }
     }
@@ -132,10 +143,12 @@ fn shard(
     stack.seed_ephemeral_ports(random());
     stack.seed_tcp([random(), random(), random()]);
     Mutex::new(Shard {
+        index,
         stack,
         device,
         registration: None,
         owner: None,
+        interrupted: false,
         transmit_waiters: Vec::new(),
         woken: Vec::new(),
     })
@@ -158,7 +171,9 @@ impl FrameSink for Sink<'_, '_> {
         write: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> bool {
         match &mut self.0 {
-            Some(transmitter) if transmitter.completes_checksums() => {
+            Some(transmitter)
+                if OFFLOAD.load(Ordering::Relaxed) && transmitter.completes_checksums() =>
+            {
                 transmitter.send_checksummed(start, offset, write)
             }
             _ => self.send(|frame| {
@@ -189,6 +204,7 @@ pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
     SHARDS.call_once(|| match device {
         Some((pairs, mac, parameters)) if !pairs.is_empty() => {
             GIVEN_DNS.call_once(|| parameters.dns.clone());
+            OFFLOAD.store(parameters.offload, Ordering::Relaxed);
             let count = pairs.len();
             let (address, gateway) = match parameters.ipv4 {
                 Ipv4::Static { address, gateway } => (address, gateway),
@@ -608,7 +624,10 @@ impl Shard {
         if stack.is_blocked() {
             stack.retry_blocked(now, &mut Sink(Some(&mut device.transmitter())));
         }
+        // With offloads off, the device is not trusted to have verified checksums either.
+        let offload = OFFLOAD.load(Ordering::Relaxed);
         let received = device.receive(BATCH, |frame, verified, mut transmitter| {
+            let verified = verified && offload;
             let steering = stack.steer(frame);
             if matches!(steering, Steering::Here | Steering::Everywhere) {
                 let sink = &mut Sink(Some(&mut transmitter));
@@ -639,8 +658,20 @@ impl Shard {
         })
     }
 
-    /// For the owner, after it wakes: stop interrupts while it polls.
+    /// For the owner, after it wakes: stop interrupts while it polls; and say the queue pair's first interrupt, once, which a device whose interrupts never arrive never has, its owner woken by its timers alone.
     pub fn finish_wait(&mut self) {
+        if !self.interrupted
+            && self
+                .registration
+                .as_ref()
+                .is_some_and(Registration::has_interrupted)
+        {
+            self.interrupted = true;
+            kprintln!(
+                "base-kernel: network: shard {}'s first interrupt",
+                self.index
+            );
+        }
         if let Some(device) = &mut self.device {
             device.disable_receive_interrupts();
             if self.transmit_waiters.is_empty() {

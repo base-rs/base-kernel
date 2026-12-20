@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--ipv6] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]
+# Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--ipv6] [--gvnic] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, for GCP alone (`platform-gce`, unless BASE_KERNEL_FEATURES gives cargo other arguments), make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. With `--ipv6`, the instance is on a network of the run's own, with a dual-stack subnet, IPv4 and an external IPv6 range, and a second firewall rule admitting this host's IPv6 address alone, and is checked over IPv6 too, at the address GCE's DHCPv6 leases it; the network, subnet and rule are deleted with the rest. Everything made, but the bucket, is deleted at the end, unless `--keep`; the instance's serial output, the firmware's and the kernel's, is kept first, as it stands then, or else as it was when the program answered, in the target directory's `cloud/gcp/INSTANCE.serial.log` (`target/`, unless CARGO_TARGET_DIR moves it), and nothing failing there keeps the rest from being deleted. With `--dry-run`, print the `gcloud` commands, making nothing.
+# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, for GCP alone (`platform-gce`, unless BASE_KERNEL_FEATURES gives cargo other arguments), make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. With `--ipv6`, the instance is on a network of the run's own, with a dual-stack subnet, IPv4 and an external IPv6 range, and a second firewall rule admitting this host's IPv6 address alone, and is checked over IPv6 too, at the address GCE's DHCPv6 leases it; the network, subnet and rule are deleted with the rest. With `--gvnic`, the image says it supports gVNIC, and the instance has it, Google's own NIC, instead of virtio-net. Everything made, but the bucket, is deleted at the end, unless `--keep`; the instance's serial output, the firmware's and the kernel's, is kept first, as it stands then, or else as it was when the program answered, in the target directory's `cloud/gcp/INSTANCE.serial.log` (`target/`, unless CARGO_TARGET_DIR moves it), and nothing failing there keeps the rest from being deleted. With `--dry-run`, print the `gcloud` commands, making nothing.
 #
 # So that nothing runs up a bill: the instance deletes itself after 30 minutes, whatever becomes of this script (`--max-run-duration`); everything made is named `base-kernel-test-…`, and the images and instances labelled `base-kernel-test=true`, so that `--sweep` finds and deletes what a failed run left; and machine types other than e2's small ones need `--any-machine`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" any="" ipv6="" machine=e2-micro bucket="" created=""
-usage="usage: cloud/gcp.sh [--dry-run] [--keep] [--ipv6] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]"
+dry="" keep="" sweep="" any="" ipv6="" gvnic="" machine=e2-micro bucket="" created=""
+usage="usage: cloud/gcp.sh [--dry-run] [--keep] [--ipv6] [--gvnic] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
@@ -15,6 +15,7 @@ while [ $# -gt 0 ]; do
 	--sweep) sweep=yes ;;
 	--any-machine) any=yes ;;
 	--ipv6) ipv6=yes ;;
+	--gvnic) gvnic=yes ;;
 	--machine-type)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		machine="$2"
@@ -23,6 +24,8 @@ while [ $# -gt 0 ]; do
 	--bucket)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		bucket="gs://${2#gs://}"
+		# As the bucket's objects are named under it: without a trailing slash.
+		bucket="${bucket%/}"
 		shift
 		;;
 	*) echo "$usage" >&2; exit 2 ;;
@@ -89,7 +92,8 @@ if [ -n "$sweep" ]; then
 	objects=""
 	if missing=$(gcloud storage buckets describe "$bucket" --format="value(name)" 2>&1 >/dev/null); then
 		list objects gcloud storage ls "$bucket"
-		objects=$(grep -E "^$bucket/base-kernel-test-" <<<"$objects" || true)
+		# The run's objects, and not a folder of the name, which `storage rm` would not delete.
+		objects=$(grep -E "^$bucket/base-kernel-test-" <<<"$objects" | grep -v '/$' || true)
 	elif ! grep -q "not found: 404" <<<"$missing"; then
 		echo "cloud/gcp.sh: could not read the bucket $bucket: $missing" >&2
 		failed=yes
@@ -188,13 +192,18 @@ echo "image: $(du -h "$directory/image.tar.gz" | cut -f1) packed, of $(du -h --a
 [ -z "$dry" ] && gcloud storage buckets describe "$bucket" >/dev/null 2>&1 ||
 	cloud gcloud storage buckets create "$bucket" --location="$region" --uniform-bucket-level-access
 cloud gcloud storage cp "$directory/image.tar.gz" "$bucket/$name.tar.gz"
-cloud gcloud compute images create "$name" --source-uri="$bucket/$name.tar.gz" --guest-os-features=UEFI_COMPATIBLE --labels="$label"
+# With --gvnic, an image that says it supports gVNIC, as an instance with it needs, and the instance's NIC.
+features=UEFI_COMPATIBLE nic=VIRTIO_NET
+if [ -n "$gvnic" ]; then
+	features=UEFI_COMPATIBLE,GVNIC nic=GVNIC
+fi
+cloud gcloud compute images create "$name" --source-uri="$bucket/$name.tar.gz" --guest-os-features="$features" --labels="$label"
 # The default network, IPv4's alone; or, with --ipv6, a network of the run's own, whose subnet has an external IPv6 range too, as GCP's dual-stack subnets do, which GCE's DHCPv6 leases from.
 network=default
-interface=nic-type=VIRTIO_NET
+interface="nic-type=$nic"
 if [ -n "$ipv6" ]; then
 	network="$name"
-	interface="nic-type=VIRTIO_NET,subnet=$name,stack-type=IPV4_IPV6,ipv6-network-tier=PREMIUM"
+	interface="nic-type=$nic,subnet=$name,stack-type=IPV4_IPV6,ipv6-network-tier=PREMIUM"
 	cloud gcloud compute networks create "$name" --subnet-mode=custom
 	cloud gcloud compute networks subnets create "$name" --network="$name" --region="$region" \
 		--range=10.128.0.0/20 --stack-type=IPV4_IPV6 --ipv6-access-type=EXTERNAL

@@ -48,6 +48,8 @@ fn allocate(index: usize, target: Target) -> Option<Registration> {
     if matches!(target, Target::Run(_)) {
         cpu.late_eoi.fetch_or(1 << slot, Ordering::Release);
     }
+    // Cleared before the vector is used, so that its first interrupt is not forgotten.
+    cpu.interrupted.fetch_and(!(1 << slot), Ordering::Relaxed);
     threads[slot] = Some(target);
     Some(Registration {
         cpu: index,
@@ -55,6 +57,13 @@ fn allocate(index: usize, target: Target) -> Option<Registration> {
         vector: FIRST_DEVICE_VECTOR + slot as u8,
         apic_id: cpu.apic_id,
     })
+}
+
+impl Registration {
+    /// Whether the vector has been raised since it was registered: so that a device's first interrupt can be said, and a device that never interrupts told from a slow one.
+    pub fn has_interrupted(&self) -> bool {
+        cpu::all()[self.cpu].interrupted.load(Ordering::Relaxed) & (1 << self.slot) != 0
+    }
 }
 
 impl Drop for Registration {
@@ -71,6 +80,7 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
     if pending == 0 {
         return false;
     }
+    cpu.interrupted.fetch_or(pending, Ordering::Relaxed);
     // The vectors whose stubs left them in service: one acknowledgement each.
     let late = pending & cpu.late_eoi.load(Ordering::Acquire);
     let (mut threads, mut handlers) = (Vec::new(), Vec::new());

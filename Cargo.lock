@@ -238,6 +238,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-kernel-gvnic"
+version = "0.1.0"
+
+[[package]]
 name = "base-kernel-image"
 version = "0.1.0"
 dependencies = [
@@ -252,6 +256,7 @@ version = "0.1.0"
 name = "base-kernel-system"
 version = "0.1.0"
 dependencies = [
+ "base-kernel-gvnic",
  "base-kernel-net",
  "hermit-abi",
  "spin",

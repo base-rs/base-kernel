@@ -1,0 +1,228 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! The admin queue, which configures the device (Linux's `gve_adminq.c`): a page of 64 commands of 64 bytes, each a big-endian opcode, a status the device writes, and up to 56 bytes of what the command takes. The driver writes a command at its count of those it made, rings the admin queue's doorbell with that count, and polls the device's count of those it finished, one command at a time.
+
+use crate::memory::Memory;
+use crate::{ADMIN_QUEUE_DOORBELL, ADMIN_QUEUE_EVENTS, Error, Hardware, PAGE, POLLS};
+use core::sync::atomic::{Ordering, fence};
+
+pub(crate) const DESCRIBE_DEVICE: u32 = 0x1;
+pub(crate) const CONFIGURE_DEVICE_RESOURCES: u32 = 0x2;
+pub(crate) const REGISTER_PAGE_LIST: u32 = 0x3;
+pub(crate) const CREATE_TRANSMIT_QUEUE: u32 = 0x5;
+pub(crate) const CREATE_RECEIVE_QUEUE: u32 = 0x6;
+
+/// The status of a command the device finished well.
+pub(crate) const PASSED: u32 = 0x1;
+
+/// The commands the queue holds, and the size of each.
+const COMMANDS: u32 = 64;
+const COMMAND: usize = 64;
+
+/// The version of the device descriptor asked for.
+const DESCRIPTOR_VERSION: u32 = 1;
+
+/// The queue format the driver uses: GQI with queue page lists.
+pub(crate) const GQI_QPL: u8 = 2;
+
+/// The receive buffers' size: room for a frame of 1514 bytes and GQI's 2 bytes before it, half a page.
+pub(crate) const RECEIVE_BUFFER: u16 = 2048;
+
+/// A command's name, for messages.
+pub(crate) fn name(command: u32) -> &'static str {
+    match command {
+        DESCRIBE_DEVICE => "DESCRIBE_DEVICE",
+        CONFIGURE_DEVICE_RESOURCES => "CONFIGURE_DEVICE_RESOURCES",
+        REGISTER_PAGE_LIST => "REGISTER_PAGE_LIST",
+        CREATE_TRANSMIT_QUEUE => "CREATE_TX_QUEUE",
+        CREATE_RECEIVE_QUEUE => "CREATE_RX_QUEUE",
+        _ => "an admin command",
+    }
+}
+
+/// What a command takes, written big-endian at offsets into it.
+struct Payload([u8; COMMAND - 8]);
+
+impl Payload {
+    fn new() -> Self {
+        Self([0; COMMAND - 8])
+    }
+
+    fn put<const N: usize>(mut self, offset: usize, bytes: [u8; N]) -> Self {
+        self.0[offset..offset + N].copy_from_slice(&bytes);
+        self
+    }
+
+    fn u8(self, offset: usize, value: u8) -> Self {
+        self.put(offset, [value])
+    }
+
+    fn u16(self, offset: usize, value: u16) -> Self {
+        self.put(offset, value.to_be_bytes())
+    }
+
+    fn u32(self, offset: usize, value: u32) -> Self {
+        self.put(offset, value.to_be_bytes())
+    }
+
+    fn u64(self, offset: usize, value: u64) -> Self {
+        self.put(offset, value.to_be_bytes())
+    }
+}
+
+/// A transmit queue to create: its number, its resources' and ring's addresses, its ring's size, its queue page list, and its notification block.
+pub(crate) struct TransmitQueue {
+    pub index: u32,
+    pub resources: u64,
+    pub ring: u64,
+    pub size: u16,
+    pub list: u32,
+    pub block: u32,
+}
+
+/// A receive queue to create: as a transmit queue, with its descriptor ring and its data ring.
+pub(crate) struct ReceiveQueue {
+    pub index: u32,
+    pub resources: u64,
+    pub descriptors: u64,
+    pub data: u64,
+    pub size: u16,
+    pub list: u32,
+    pub block: u32,
+}
+
+pub(crate) struct AdminQueue {
+    memory: Memory,
+    /// The commands made, which the doorbell is rung with.
+    made: u32,
+}
+
+impl AdminQueue {
+    pub fn new(memory: Memory) -> Self {
+        Self { memory, made: 0 }
+    }
+
+    /// Run the command `opcode`, which takes `payload`, waiting for the device to finish it.
+    fn run<H: Hardware>(
+        &mut self,
+        hardware: &H,
+        opcode: u32,
+        payload: Payload,
+    ) -> Result<(), Error> {
+        let slot = self
+            .memory
+            .part((self.made % COMMANDS) as usize * COMMAND, COMMAND);
+        slot.write32(0, opcode);
+        slot.write32(4, 0);
+        slot.copy_from(8, &payload.0);
+        self.made = self.made.wrapping_add(1);
+        // The command, and what it points at, before the device is told of it.
+        fence(Ordering::Release);
+        hardware.write32(ADMIN_QUEUE_DOORBELL, self.made.to_be());
+        let mut polls = 0;
+        while u32::from_be(hardware.read32(ADMIN_QUEUE_EVENTS)) != self.made {
+            if polls == POLLS {
+                return Err(Error::Timeout(opcode));
+            }
+            polls += 1;
+            hardware.pause();
+        }
+        // What the device wrote, after it said it finished.
+        fence(Ordering::Acquire);
+        match slot.read32(4) {
+            PASSED => Ok(()),
+            status => Err(Error::Failed {
+                command: opcode,
+                status,
+            }),
+        }
+    }
+
+    /// Have the device write its descriptor into `memory`, a page.
+    pub fn describe_device<H: Hardware>(
+        &mut self,
+        hardware: &H,
+        memory: &Memory,
+    ) -> Result<(), Error> {
+        let payload = Payload::new()
+            .u64(0, memory.address())
+            .u32(8, DESCRIPTOR_VERSION)
+            .u32(12, PAGE as u32);
+        self.run(hardware, DESCRIBE_DEVICE, payload)
+    }
+
+    /// Give the device its `count` counters, and the interrupt doorbells of its `blocks` notification blocks, for GQI's queues with queue page lists.
+    pub fn configure_resources<H: Hardware>(
+        &mut self,
+        hardware: &H,
+        counters: &Memory,
+        count: u16,
+        doorbells: &Memory,
+        blocks: u16,
+    ) -> Result<(), Error> {
+        let payload = Payload::new()
+            .u64(0, counters.address())
+            .u64(8, doorbells.address())
+            .u32(16, u32::from(count))
+            .u32(20, u32::from(blocks))
+            .u32(24, crate::queue::INTERRUPT_STRIDE as u32)
+            // The notification blocks raise MSI-X entries from 0, the device's management entry after them.
+            .u32(28, 0)
+            .u8(32, GQI_QPL);
+        self.run(hardware, CONFIGURE_DEVICE_RESOURCES, payload)
+    }
+
+    /// Register queue page list `list`: the pages of `pages`, whose addresses `addresses` has room to list.
+    pub fn register_pages<H: Hardware>(
+        &mut self,
+        hardware: &H,
+        list: u32,
+        pages: &Memory,
+        addresses: &Memory,
+    ) -> Result<(), Error> {
+        let count = pages.size() / PAGE;
+        for page in 0..count {
+            addresses.write64(page * 8, pages.address() + (page * PAGE) as u64);
+        }
+        let payload = Payload::new()
+            .u32(0, list)
+            .u32(4, count as u32)
+            .u64(8, addresses.address())
+            .u64(16, PAGE as u64);
+        self.run(hardware, REGISTER_PAGE_LIST, payload)
+    }
+
+    pub fn create_transmit_queue<H: Hardware>(
+        &mut self,
+        hardware: &H,
+        queue: &TransmitQueue,
+    ) -> Result<(), Error> {
+        let payload = Payload::new()
+            .u32(0, queue.index)
+            .u64(8, queue.resources)
+            .u64(16, queue.ring)
+            .u32(24, queue.list)
+            .u32(28, queue.block)
+            .u16(40, queue.size);
+        self.run(hardware, CREATE_TRANSMIT_QUEUE, payload)
+    }
+
+    pub fn create_receive_queue<H: Hardware>(
+        &mut self,
+        hardware: &H,
+        queue: &ReceiveQueue,
+    ) -> Result<(), Error> {
+        let payload = Payload::new()
+            .u32(0, queue.index)
+            .u32(4, queue.index)
+            .u32(12, queue.block)
+            .u64(16, queue.resources)
+            .u64(24, queue.descriptors)
+            .u64(32, queue.data)
+            .u32(40, queue.list)
+            .u16(44, queue.size)
+            .u16(46, RECEIVE_BUFFER);
+        self.run(hardware, CREATE_RECEIVE_QUEUE, payload)
+    }
+}

@@ -1,0 +1,300 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! gVNIC, Google's virtual NIC, as Google Compute Engine's machines have it: configured through its admin queue (`admin`), and with GQI queues and queue page lists (GQI_QPL, `queue`), which its second-generation machines, such as E2 and N2, use. Not yet DQO's queues, which later machines, such as C3, use alone.
+//!
+//! Independent of the kernel, so that it builds and tests on the host, against a model of the device, there being no emulator of gVNIC: the kernel gives it the device's registers and doorbells, memory the device reaches, and a pause between polls (`Hardware`). Google publishes no specification of the device; this follows Linux's driver (`drivers/net/ethernet/google/gve`), its structures and its order of operations.
+//!
+//! The device has three memory BARs: its registers (BAR 0), big-endian; its MSI-X table (BAR 1); and its doorbells (BAR 2), 32 bits each, the queues' and the interrupts', which it says the indices of. Its admin queue's commands and GQI's descriptors are big-endian too.
+
+#![no_std]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+mod admin;
+mod description;
+mod memory;
+mod queue;
+
+#[cfg(test)]
+mod model;
+#[cfg(test)]
+mod tests;
+
+pub use description::Description;
+pub use memory::Memory;
+pub use queue::{Doorbells, QueuePair, Transmitter};
+
+use admin::AdminQueue;
+use alloc::vec::Vec;
+
+/// The PCI identity of a gVNIC device: Google's vendor ID, and gVNIC's.
+pub const VENDOR: u16 = 0x1AE0;
+pub const DEVICE: u16 = 0x0042;
+
+/// BAR 0's registers (Linux's `struct gve_registers`), and BAR 2, the doorbells.
+pub const REGISTERS_BAR: u8 = 0;
+pub const DOORBELLS_BAR: u8 = 2;
+const DEVICE_STATUS: usize = 0x00;
+const DRIVER_STATUS: usize = 0x04;
+const MAX_TRANSMIT_QUEUES: usize = 0x08;
+const MAX_RECEIVE_QUEUES: usize = 0x0C;
+/// The admin queue's page number, for a device of revision 0; writing 0 resets the device, which reads it back as 0 once it has.
+const ADMIN_QUEUE_PAGE: usize = 0x10;
+const ADMIN_QUEUE_DOORBELL: usize = 0x14;
+const ADMIN_QUEUE_EVENTS: usize = 0x18;
+/// A byte at a time, the driver's name and version.
+const DRIVER_VERSION: usize = 0x1F;
+/// The admin queue's address and length, for a device of revision 1 or later, which `DRIVER_STATUS` then starts and resets.
+const ADMIN_QUEUE_BASE_HIGH: usize = 0x20;
+const ADMIN_QUEUE_BASE_LOW: usize = 0x24;
+const ADMIN_QUEUE_LENGTH: usize = 0x28;
+
+/// In `DEVICE_STATUS`: the link is up; and, from a device of revision 1 or later, it has reset.
+const DEVICE_LINK_UP: u32 = 1 << 2;
+const DEVICE_IS_RESET: u32 = 1 << 4;
+/// In `DRIVER_STATUS`: run the admin queue; reset.
+const DRIVER_RUN: u32 = 1 << 0;
+const DRIVER_RESET: u32 = 1 << 1;
+
+/// The page size of the device's memory, as it reaches it.
+const PAGE: usize = 4096;
+
+/// How many pauses to wait for the device: an admin command, or a reset. About 2 s, at `Hardware::pause`'s 10 µs, as Linux's 100 polls 20 ms apart.
+pub(crate) const POLLS: u32 = 200_000;
+
+/// What the driver needs of the machine: the device's registers and doorbells, memory the device reaches, and a pause between polls.
+///
+/// Registers and doorbells are read and written as memory holds them: the driver gives and takes their bytes, big-endian, in a native integer, which an implementation reads and writes as is, volatile.
+pub trait Hardware {
+    /// BAR 0's 32-bit register at `offset`.
+    fn read32(&self, offset: usize) -> u32;
+    fn write32(&self, offset: usize, value: u32);
+    fn write16(&self, offset: usize, value: u16);
+    fn write8(&self, offset: usize, value: u8);
+    /// How many doorbells BAR 2 has, 4 bytes each: the device's indices must be below it.
+    fn doorbells(&self) -> u32;
+    /// Write BAR 2's doorbell `index`, 4 × `index` bytes in, which is below `doorbells`.
+    fn ring(&self, index: u32, value: u32);
+    /// `size` bytes of zeroed memory, whole pages of 4096 bytes, aligned to one, that the device reaches, and nothing else shares; never freed, since the device may reach it until it resets. `None` if there is none.
+    fn allocate(&self, size: usize) -> Option<Memory>;
+    /// Wait about 10 µs, between polls of the device.
+    fn pause(&self);
+    /// Told what the device said of itself, as soon as it has, so that a setup failing after can still be read: by default, nothing.
+    fn described(&self, description: &Description) {
+        let _ = description;
+    }
+}
+
+/// Why the device cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// Memory for the device ran out.
+    NoMemory,
+    /// The device did not finish the admin command with this opcode in time.
+    Timeout(u32),
+    /// The device failed the admin command with this opcode, with this status.
+    Failed { command: u32, status: u32 },
+    /// The device is not one the driver can use, as it says why.
+    Unusable(&'static str),
+    /// The device named a doorbell at this index, beyond the BAR's doorbells, of which there are this many.
+    Doorbell { index: u32, limit: u32 },
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Error::NoMemory => formatter.write_str("out of memory for the device"),
+            Error::Timeout(command) => write!(
+                formatter,
+                "the device did not finish {} in time",
+                admin::name(command)
+            ),
+            Error::Failed { command, status } => write!(
+                formatter,
+                "the device failed {}, with status {status:#x}",
+                admin::name(command)
+            ),
+            Error::Unusable(reason) => formatter.write_str(reason),
+            Error::Doorbell { index, limit } => write!(
+                formatter,
+                "the device named doorbell {index:#x}, beyond its BAR's {limit:#x}"
+            ),
+        }
+    }
+}
+
+/// The device, set up: as it described itself, with its MAC address and MTU; its notification blocks; whether its link was up; and its queue pairs, one for each shard of the network.
+pub struct Gvnic<H> {
+    pub description: Description,
+    pub blocks: u16,
+    pub link: bool,
+    pub pairs: Vec<QueuePair<H>>,
+}
+
+/// The device at `hardware`, of PCI revision `revision`, with an MSI-X table of `entries`: set up with up to `pairs` queue pairs, as far as it has them. A device that fails once its admin queue runs is reset, so that it reaches no memory after.
+pub fn start<H: Hardware + Clone>(
+    hardware: H,
+    revision: u8,
+    entries: u16,
+    pairs: usize,
+) -> Result<Gvnic<H>, Error> {
+    // Notification blocks, which each raise their own MSI-X entry: an even number of them, half for transmit queues, half for receive ones, the device's management entry after them (Linux's `gve_alloc_notify_blocks`).
+    let blocks = entries.saturating_sub(1) & !1;
+    if blocks == 0 {
+        return Err(Error::Unusable(
+            "the device has too few MSI-X entries for a queue pair",
+        ));
+    }
+    let transmit_queues = u32::from_be(hardware.read32(MAX_TRANSMIT_QUEUES));
+    let receive_queues = u32::from_be(hardware.read32(MAX_RECEIVE_QUEUES));
+    for byte in concat!("GVE-base-kernel-", env!("CARGO_PKG_VERSION"), "\n").bytes() {
+        hardware.write8(DRIVER_VERSION, byte);
+    }
+    let memory = allocate(&hardware, PAGE)?;
+    if revision == 0 {
+        // A page number of 32 bits: the queue must be below 16 TiB.
+        let page = u32::try_from(memory.address() / PAGE as u64)
+            .map_err(|_| Error::Unusable("the admin queue is out of the device's reach"))?;
+        hardware.write32(ADMIN_QUEUE_PAGE, page.to_be());
+    } else {
+        hardware.write16(ADMIN_QUEUE_LENGTH, (PAGE as u16).to_be());
+        hardware.write32(
+            ADMIN_QUEUE_BASE_HIGH,
+            ((memory.address() >> 32) as u32).to_be(),
+        );
+        hardware.write32(ADMIN_QUEUE_BASE_LOW, (memory.address() as u32).to_be());
+        hardware.write32(DRIVER_STATUS, DRIVER_RUN.to_be());
+    }
+    let mut admin = AdminQueue::new(memory);
+    let limits = Limits {
+        transmit_queues,
+        receive_queues,
+        blocks,
+        pairs,
+    };
+    configure(&hardware, &mut admin, limits).inspect_err(|_| reset(&hardware, revision))
+}
+
+/// What bounds the queue pairs: the device's queues of each kind, its notification blocks, and how many the kernel asks for.
+#[derive(Clone, Copy)]
+struct Limits {
+    transmit_queues: u32,
+    receive_queues: u32,
+    blocks: u16,
+    pairs: usize,
+}
+
+/// Describe the device, give it its resources, and create its queue pairs.
+fn configure<H: Hardware + Clone>(
+    hardware: &H,
+    admin: &mut AdminQueue,
+    limits: Limits,
+) -> Result<Gvnic<H>, Error> {
+    let description = describe(hardware, admin)?;
+    let blocks = limits.blocks;
+    // Each pair's transmit queue's pages, and its receive queue's, one for each of its descriptors, within the most the device registers.
+    let pages = u64::from(description.transmit_pages) + u64::from(description.receive_entries);
+    let pairs = [
+        limits.pairs.max(1) as u64,
+        u64::from(limits.transmit_queues),
+        u64::from(limits.receive_queues),
+        u64::from(blocks / 2),
+        match description.default_queues {
+            0 => u64::MAX,
+            queues => u64::from(queues),
+        },
+        description.registered_pages / pages,
+    ]
+    .into_iter()
+    .fold(u64::MAX, u64::min) as u32;
+    if pairs == 0 {
+        return Err(Error::Unusable(
+            "the device has room for no queue pair: no queues, or too few pages",
+        ));
+    }
+    // The device's counters, which transmit queues count completions in, and each notification block's interrupt doorbell, which it writes the index of into a cache line of its own (Linux's `struct gve_irq_db`).
+    let counters = allocate(hardware, usize::from(description.counters) * 4)?;
+    let doorbells = allocate(hardware, usize::from(blocks) * queue::INTERRUPT_STRIDE)?;
+    admin.configure_resources(
+        hardware,
+        &counters,
+        description.counters,
+        &doorbells,
+        blocks,
+    )?;
+    let link = u32::from_be(hardware.read32(DEVICE_STATUS)) & DEVICE_LINK_UP != 0;
+    let mut pairs = (0..pairs)
+        .map(|index| {
+            QueuePair::allocate(
+                hardware.clone(),
+                &description,
+                queue::Placement {
+                    index,
+                    transmit_list: index,
+                    // After every transmit queue's, as many as the blocks allow, as Linux numbers them.
+                    receive_list: limits.transmit_queues.min(u32::from(blocks / 2)) + index,
+                    transmit_block: index,
+                    receive_block: u32::from(blocks / 2) + index,
+                },
+                &doorbells,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // As Linux does: every transmit queue's page list, then every receive queue's, then the transmit queues, then the receive queues. One list of the pages' addresses, with room for either queue's, serves for each, the device reading it only while it registers it.
+    let most =
+        usize::from(description.transmit_pages).max(usize::from(description.receive_entries));
+    let addresses = allocate(hardware, most * 8)?;
+    for receive in [false, true] {
+        for pair in &pairs {
+            pair.register(admin, &addresses, receive)?;
+        }
+    }
+    for pair in &mut pairs {
+        pair.create_transmit(admin, &counters, description.counters)?;
+    }
+    for pair in &mut pairs {
+        pair.create_receive(admin)?;
+    }
+    Ok(Gvnic {
+        description,
+        blocks,
+        link,
+        pairs,
+    })
+}
+
+/// Ask the device to describe itself, and check that the driver can use it.
+fn describe<H: Hardware>(hardware: &H, admin: &mut AdminQueue) -> Result<Description, Error> {
+    let memory = allocate(hardware, PAGE)?;
+    admin.describe_device(hardware, &memory)?;
+    let description = description::parse(&memory.read(0, PAGE))?;
+    hardware.described(&description);
+    Ok(description)
+}
+
+/// At least `size` bytes of the device's memory, in whole pages.
+pub(crate) fn allocate<H: Hardware>(hardware: &H, size: usize) -> Result<Memory, Error> {
+    hardware
+        .allocate(size.next_multiple_of(PAGE))
+        .ok_or(Error::NoMemory)
+}
+
+/// Reset the device, so that it reaches no memory after, waiting for it to say it has; if it does not in time, there is nothing more to do.
+fn reset<H: Hardware>(hardware: &H, revision: u8) {
+    let done = if revision == 0 {
+        hardware.write32(ADMIN_QUEUE_PAGE, 0);
+        |hardware: &H| hardware.read32(ADMIN_QUEUE_PAGE) == 0
+    } else {
+        hardware.write32(DRIVER_STATUS, DRIVER_RESET.to_be());
+        |hardware: &H| u32::from_be(hardware.read32(DEVICE_STATUS)) & DEVICE_IS_RESET != 0
+    };
+    for _ in 0..POLLS {
+        if done(hardware) {
+            return;
+        }
+        hardware.pause();
+    }
+}
