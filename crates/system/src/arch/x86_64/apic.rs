@@ -35,13 +35,19 @@ const CALIBRATION: u64 = 10_000_000;
 /// The one-shot timer's ticks per nanosecond, a 32.32 fixed-point number, once the boot CPU has measured it; zero with the TSC-deadline timer.
 static TICKS_PER_NANOSECOND: AtomicU64 = AtomicU64::new(0);
 
-/// Enable this CPU's x2APIC with its timer: in TSC-deadline mode, or else one-shot, its rate measured on the first CPU to start, the boot CPU, once the clock runs.
+/// Enable this CPU's x2APIC with its timer: in TSC-deadline mode, if the CPU offers it and the image has it (`timer-tsc-deadline`), or else one-shot (`timer-apic-oneshot`), its rate measured on the first CPU to start, the boot CPU, once the clock runs.
 pub fn init() -> Result<(), &'static str> {
     let features = cpuid(1, 0).ecx;
     if features & (1 << 21) == 0 {
         return Err("the CPU lacks an x2APIC");
     }
-    let deadline = features & (1 << 24) != 0;
+    let offered = features & (1 << 24) != 0;
+    let deadline = offered && cfg!(feature = "timer-tsc-deadline");
+    if !deadline && !cfg!(feature = "timer-apic-oneshot") {
+        return Err(
+            "the CPU lacks the TSC-deadline timer, and this image was built without `timer-apic-oneshot`",
+        );
+    }
     // SAFETY: Enabling the x2APIC and programming its timer and spurious vector affect only interrupt delivery, which the idle loop expects.
     unsafe {
         wrmsr(
@@ -106,8 +112,13 @@ unsafe fn calibrate() {
     let (ticks, elapsed) = (first - last, (end - start).max(1));
     let rate = ((u128::from(ticks) << 32) / u128::from(elapsed)).max(1);
     TICKS_PER_NANOSECOND.store(rate as u64, Ordering::Relaxed);
+    let reason = if cpuid(1, 0).ecx & (1 << 24) == 0 {
+        "the CPU lacks the TSC-deadline timer"
+    } else {
+        "this image was built without `timer-tsc-deadline`"
+    };
     crate::kprintln!(
-        "base-kernel: the CPU lacks the TSC-deadline timer; the local APIC's timer runs one-shot, at {} MHz",
+        "base-kernel: {reason}; the local APIC's timer runs one-shot, at {} MHz",
         ticks * 1_000 / elapsed
     );
 }
@@ -132,7 +143,7 @@ pub fn end_of_interrupt() {
 /// Interrupt this CPU when the monotonic clock reaches `deadline`, in nanoseconds, never before; `None` disarms the timer. The one-shot timer, armed for at most its counter's range, may wake the CPU earlier, which then arms it again.
 pub fn set_deadline(deadline: Option<u64>) {
     let rate = TICKS_PER_NANOSECOND.load(Ordering::Relaxed);
-    if rate == 0 {
+    if cfg!(feature = "timer-tsc-deadline") && rate == 0 {
         // SAFETY: Arming the timer only delivers `TIMER_VECTOR`.
         unsafe { wrmsr(IA32_TSC_DEADLINE, deadline.map_or(0, time::tsc_at)) };
         return;

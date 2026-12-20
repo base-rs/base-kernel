@@ -141,9 +141,27 @@ fn modern(function: &Function) -> Option<Registers> {
 impl Transport {
     /// Locate a virtio device's registers, modern or else legacy, and its MSI-X table, and map them.
     pub fn new(function: Function) -> Result<Self, &'static str> {
-        let registers = modern(&function)
-            .or_else(|| function.io_bar(0).map(|base| Registers::Legacy { base }))
-            .ok_or("the device has neither a modern virtio interface nor a legacy one")?;
+        // The modern interface, if the device has it and the image does (`virtio-modern`), or else the legacy one (`virtio-legacy`).
+        let registers = if cfg!(feature = "virtio-modern")
+            && let Some(registers) = modern(&function)
+        {
+            registers
+        } else if cfg!(feature = "virtio-legacy")
+            && let Some(base) = function.io_bar(0)
+        {
+            Registers::Legacy { base }
+        } else if !cfg!(feature = "virtio-legacy") && function.io_bar(0).is_some() {
+            return Err("the device is legacy, and this image was built without `virtio-legacy`");
+        } else if !cfg!(feature = "virtio-modern")
+            && function
+                .capabilities(pci::CAPABILITY_VENDOR)
+                .next()
+                .is_some()
+        {
+            return Err("the device is modern, and this image was built without `virtio-modern`");
+        } else {
+            return Err("the device has neither a modern virtio interface nor a legacy one");
+        };
         let msix = function
             .capabilities(pci::CAPABILITY_MSIX)
             .next()

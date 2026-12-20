@@ -10,9 +10,26 @@ readme = "readme.md"
 include = ["src/**", "Cargo.toml", "readme.md", "license.md"]
 
 [features]
-default = ["ipv4"]
+# IPv4, and every capability, so that an image runs on any platform; a platform's image builds only what it needs with `--no-default-features --features platform-…`, and an image for any platform without IPv4 with `--no-default-features --features all-platforms`.
+default = ["ipv4", "all-platforms"]
+all-platforms = ["timer-tsc-deadline", "timer-apic-oneshot", "pci-ecam", "pci-ports", "virtio-modern", "virtio-legacy"]
 # IPv4, with ARP, ICMP and DHCP (see `base-kernel-net`).
 ipv4 = ["base-kernel-net/ipv4"]
+# The local APIC's timer: in TSC-deadline mode, where the CPU offers it; and one-shot, calibrated at boot, which works on any CPU, for those that do not, as GCP's E2 machines. At least one.
+timer-tsc-deadline = []
+timer-apic-oneshot = []
+# PCI's configuration space: memory-mapped (ECAM), where ACPI's MCFG says it is; and through the legacy ports, 0xCF8 and 0xCFC, which every x86 machine with PCI has, and machines without an MCFG need, as GCP's. At least one.
+pci-ecam = []
+pci-ports = []
+# virtio's PCI transports: the modern one (virtio 1.x), and the legacy one, which GCP's virtio-net offers alone. At least one.
+virtio-modern = []
+virtio-legacy = []
+# Platforms: what an image for each needs, with IPv4, which their usual networks have, and nothing else.
+platform-qemu = ["ipv4", "timer-tsc-deadline", "pci-ecam", "virtio-modern"]
+platform-firecracker = ["ipv4", "timer-tsc-deadline", "pci-ecam", "virtio-modern"]
+platform-cloud-hypervisor = ["ipv4", "timer-tsc-deadline", "pci-ecam", "virtio-modern"]
+# GCP as its E2 machines have shown it: no TSC-deadline timer, no MCFG, and a legacy virtio-net; the TSC-deadline timer for machines that have it.
+platform-gce = ["ipv4", "timer-tsc-deadline", "timer-apic-oneshot", "pci-ports", "virtio-legacy"]
 
 [dependencies]
 base-kernel-net = { path = "../net", version = "0.1.0", default-features = false }

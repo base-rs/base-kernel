@@ -68,7 +68,12 @@ jobs:
           # Room for udp_send's burst in the host's receiving socket.
           sudo sysctl -w net.core.rmem_max=4194304
       - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked -- -D warnings
-      - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features -- -D warnings
+      - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features all-platforms -- -D warnings
+      - name: Check each platform's image, built for it alone
+        run: |
+          for platform in qemu firecracker cloud-hypervisor gce; do
+            cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features "platform-$platform" -- -D warnings
+          done
       - run: cargo clippy --target x86_64-unknown-uefi --package base-kernel-boot --locked -- -D warnings
       - name: Boot the examples and check their results
         run: ./test.sh --release

@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # Look names up by DNS against a server on Linux, without privileges: unshare -rn bench/dns.sh [--release] [advertised|ipv6-only]
 #
-# Inside a user and network namespace, run a DNS server for a small zone (bench/dns_server.py) on a tap device, and boot the `resolve` example on it, which looks up names through `(Literals, Dns)`. By default, the image is given both families' addresses and the servers by hand (`dns=10.81.0.9,10.81.0.1`); with `advertised`, IPv4 is off and the server that answers is the one a router advertises (bench/advertise.py, `2001:db8:2::53`); with `ipv6-only`, the image is built without IPv4 and given the servers' IPv6 addresses. In each, the first server is an address on the link that no host has, so that every lookup waits out its timeout before asking the next. Then check what each name resolved to: both families, IPv6's first, since the image has a global IPv6 address, or IPv6's alone without IPv4; through an alias; a name with IPv4's address alone; a name that does not exist; that the name looked up twice was asked of the server once; and that a lookup cancelled while it waits on the silent server ends as cancelled.
+# Inside a user and network namespace, run a DNS server for a small zone (bench/dns_server.py) on a tap device, and boot the `resolve` example on it, which looks up names through `(Literals, Dns)`. By default, the image is given both families' addresses and the servers by hand (`dns=10.81.0.9,10.81.0.1`); with `advertised`, IPv4 is off and the server that answers is the one a router advertises (bench/advertise.py, `2001:db8:2::53`); with `ipv6-only`, the image is built without IPv4 and given the servers' IPv6 addresses. In each, the first server is an address on the link that no host has, so that every lookup waits out its timeout before asking the next. Then check what each name resolved to: both families, IPv6's first, since the image has a global IPv6 address, or IPv6's alone without IPv4; through an alias; a name with IPv4's address alone; a name that does not exist; that the name looked up twice was asked of the server once; and that a lookup cancelled while it waits on the silent server ends as cancelled. BASE_KERNEL_FEATURES adds cargo's arguments for the image, such as a platform's features.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile=""
 mode=given
-features=""
+# Cargo's arguments for the image: BASE_KERNEL_FEATURES's, such as a platform's features; for ipv6-only, every platform's capabilities without IPv4, unless BASE_KERNEL_FEATURES gives others, which must leave IPv4 out too, as a platform's profile, which has IPv4, cannot.
+features="${BASE_KERNEL_FEATURES:-}"
 for argument in "$@"; do
 	case "$argument" in
 	--release) profile=--release ;;
 	advertised) mode=advertised ;;
-	ipv6-only) mode=ipv6-only features=--no-default-features ;;
+	ipv6-only) mode=ipv6-only features="${BASE_KERNEL_FEATURES:---no-default-features --features all-platforms}" ;;
 	*) echo "usage: bench/dns.sh [--release] [advertised|ipv6-only]" >&2; exit 2 ;;
 	esac
 done

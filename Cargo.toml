@@ -20,9 +20,22 @@ manifest = "bake/Cargo.toml"
 reviewers = ["base-rs/maintainers"]
 
 [features]
-default = ["ipv4"]
+# IPv4, and every capability of the kernel's, so that an image runs on any platform; a platform's image builds only what it needs with `--no-default-features --features platform-…` (see `base-kernel-system`), and an image for any platform without IPv4 with `--no-default-features --features all-platforms`.
+default = ["ipv4", "all-platforms"]
+all-platforms = ["base-kernel-system/all-platforms"]
 # IPv4, with ARP, ICMP and DHCP; without it, an image handles IPv6 alone, refusing IPv4's addresses (see `base-kernel-net`).
 ipv4 = ["base-kernel-net/ipv4", "base-kernel-system/ipv4"]
+timer-tsc-deadline = ["base-kernel-system/timer-tsc-deadline"]
+timer-apic-oneshot = ["base-kernel-system/timer-apic-oneshot"]
+pci-ecam = ["base-kernel-system/pci-ecam"]
+pci-ports = ["base-kernel-system/pci-ports"]
+virtio-modern = ["base-kernel-system/virtio-modern"]
+virtio-legacy = ["base-kernel-system/virtio-legacy"]
+# Platforms, as `base-kernel-system` defines them.
+platform-qemu = ["ipv4", "base-kernel-system/platform-qemu"]
+platform-firecracker = ["ipv4", "base-kernel-system/platform-firecracker"]
+platform-cloud-hypervisor = ["ipv4", "base-kernel-system/platform-cloud-hypervisor"]
+platform-gce = ["ipv4", "base-kernel-system/platform-gce"]
 
 [dependencies]
 # The portable-native branch of base-scheduler, until the selector split, which builds Native without its readiness selector, is released.

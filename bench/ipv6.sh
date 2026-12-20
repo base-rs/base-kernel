@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # Configure IPv6 against Linux, without privileges: unshare -rn bench/ipv6.sh [--release] [fixed|ipv6-only]
 #
-# Inside a user and network namespace, boot the `network` example on a tap device of its own, on four CPUs, so that neighbor discovery crosses shards. By default, advertise a prefix to it as a router would (bench/advertise.py), and wait for it to take an address in the prefix; with `fixed`, boot it with IPv4 off and an IPv6 address and router given by hand instead (`ip=off ipv6=2001:db8:1::5/64 gateway6=2001:db8:1::1`), and check that IPv4 goes unanswered; with `ipv6-only`, the same with an image built without IPv4 (`--no-default-features`), and no `ip=`. Then ping it at its address and its link-local address, and echo UDP and TCP through its dual-stack sockets over IPv6, and, unless it is off, over IPv4.
+# Inside a user and network namespace, boot the `network` example on a tap device of its own, on four CPUs, so that neighbor discovery crosses shards. By default, advertise a prefix to it as a router would (bench/advertise.py), and wait for it to take an address in the prefix; with `fixed`, boot it with IPv4 off and an IPv6 address and router given by hand instead (`ip=off ipv6=2001:db8:1::5/64 gateway6=2001:db8:1::1`), and check that IPv4 goes unanswered; with `ipv6-only`, the same with an image built without IPv4 (`--no-default-features --features all-platforms`), and no `ip=`. Then ping it at its address and its link-local address, and echo UDP and TCP through its dual-stack sockets over IPv6, and, unless it is off, over IPv4. BASE_KERNEL_FEATURES adds cargo's arguments for the image, such as a platform's features.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile=""
 mode=autoconfigured
-features=""
+# Cargo's arguments for the image: BASE_KERNEL_FEATURES's, such as a platform's features; for ipv6-only, every platform's capabilities without IPv4, unless BASE_KERNEL_FEATURES gives others, which must leave IPv4 out too, as a platform's profile, which has IPv4, cannot.
+features="${BASE_KERNEL_FEATURES:-}"
 for argument in "$@"; do
 	case "$argument" in
 	--release) profile=--release ;;
 	fixed) mode=fixed ;;
-	ipv6-only) mode=fixed features=--no-default-features ;;
+	ipv6-only) mode=fixed features="${BASE_KERNEL_FEATURES:---no-default-features --features all-platforms}" ;;
 	*) echo "usage: bench/ipv6.sh [--release] [fixed|ipv6-only]" >&2; exit 2 ;;
 	esac
 done
