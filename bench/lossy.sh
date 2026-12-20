@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Echo TCP through a lossy path to Linux, without privileges: unshare -rn bench/lossy.sh [--release]
 #
-# Inside a user and network namespace, boot the `network` example on a tap device of its own; once it answers, delay the frames sent to it by 5 ms and lose 1% of them (netem), and lose 1% of the frames it sends (an ingress drop); then echo 16 MiB through it, which must come back intact. Prints how long that took, and Linux's TCP counters for the namespace, which count this test's connection alone. Set LOSSY_SEED to choose netem's losses.
+# Inside a user and network namespace, boot the `network` example on a tap device of its own; once it answers, delay the frames sent to it by 5 ms and lose 1% of them (netem), and lose 1% of the frames it sends (an ingress drop); then echo 16 MiB through it, which must come back intact. Prints how long that took, and Linux's TCP counters for the namespace, which count this test's connection alone. Set LOSSY_SEED to choose netem's losses, and BASE_KERNEL_FEATURES to add cargo's arguments for the image.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile="${1:-}"
 tap=bklossy0
+# Cargo's arguments for the image, such as a platform's features, from BASE_KERNEL_FEATURES.
+features="${BASE_KERNEL_FEATURES:-}"
 ip link set lo up
 # Firecracker's device has one queue pair, and opens a tap device of one queue.
 queues=multi_queue
@@ -16,7 +18,7 @@ ip link set "$tap" up
 log=$(mktemp)
 # A session of its own, so that QEMU stops with the rest when the echo is done.
 BASE_KERNEL_CPUS=2 BASE_KERNEL_TAP="$tap" BASE_KERNEL_PARAMETERS="ip=10.79.0.2/24" \
-	setsid cargo boot -q $profile --example network -- 300 >"$log" 2>&1 &
+	setsid cargo boot -q $profile $features --example network -- 300 >"$log" 2>&1 &
 vm=$!
 stop() {
 	kill -TERM -- -"$vm" 2>/dev/null || true

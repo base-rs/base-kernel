@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! `KernelSelector` in an image built without IPv4 (`--no-default-features`): IPv4's sockets and IPv4-mapped addresses are refused as unsupported, and IPv6 works over loopback. In an image with IPv4, this target is empty; `test.sh` boots it without.
+//! `KernelSelector` in an image built without IPv4 (`--no-default-features --features all-platforms`): IPv4's sockets and IPv4-mapped addresses are refused as unsupported, and IPv6 works over loopback. In an image with IPv4, this target is empty; `test.sh` boots it without.
 
 #![cfg(all(target_os = "hermit", not(feature = "ipv4")))]
 

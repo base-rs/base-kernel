@@ -278,7 +278,9 @@ fn ports_present() -> bool {
 pub fn functions() -> Vec<Function> {
     let mut functions = Vec::new();
     let segments = acpi::pci_segments();
-    for segment in &segments {
+    // The ECAM, if ACPI describes one and the image reaches it so (`pci-ecam`).
+    let ecam = !segments.is_empty() && cfg!(feature = "pci-ecam");
+    for segment in segments.iter().filter(|_| ecam) {
         // On QEMU the configuration space lies below 4 GiB; elsewhere, map it before reading.
         let size = (u64::from(segment.last_bus) + 1) << 20;
         if crate::memory::map_device(segment.base, size).is_err() {
@@ -291,12 +293,26 @@ pub fn functions() -> Vec<Function> {
             0,
         );
     }
-    // Without an MCFG, the legacy ports, from bus 0, if there are any: the address port keeps its enable bit only where it is.
-    if segments.is_empty() && ports_present() {
+    if ecam {
+        return functions;
+    }
+    // Otherwise the legacy ports, from bus 0, if the image has them (`pci-ports`) and the machine does: the address port keeps its enable bit only where it is.
+    let reason = if segments.is_empty() {
+        "without an MCFG"
+    } else {
+        "this image being built without `pci-ecam`"
+    };
+    if !cfg!(feature = "pci-ports") {
         crate::kprintln!(
-            "base-kernel: PCI through the legacy configuration ports, without an MCFG"
+            "base-kernel: no PCI devices: {reason}, and without `pci-ports`, there is no way to reach them"
         );
+    } else if ports_present() {
+        crate::kprintln!("base-kernel: PCI through the legacy configuration ports, {reason}");
         scan_bus(Space::Ports, 0, &mut functions, 0);
+    } else if !segments.is_empty() {
+        crate::kprintln!(
+            "base-kernel: no PCI devices: {reason}, and the machine has no legacy configuration ports"
+        );
     }
     functions
 }

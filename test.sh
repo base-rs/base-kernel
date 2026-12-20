@@ -55,15 +55,48 @@ network_check() {
 	rm -f "$log"
 }
 
+# features_of VARIABLE=VALUE...: the value of BASE_KERNEL_FEATURES among the assignments, cargo's arguments for the image, such as a platform's features.
+features_of() {
+	local assignment
+	for assignment in "$@"; do
+		case "$assignment" in
+		BASE_KERNEL_FEATURES=*) printf '%s\n' "${assignment#*=}" ;;
+		esac
+	done
+}
+
+# mismatch_check: images built for one platform, booted on another's machine, say what they lack: QEMU's, without the TSC-deadline timer, as on GCP's E2 machines, stops at once; and on i440FX, without an MCFG, finds no PCI devices, and so no network, but runs its program.
+mismatch_check() {
+	local output features="--no-default-features --features platform-qemu"
+	output=$(BASE_KERNEL_CPU_FEATURES=-tsc-deadline BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} $features -p base-kernel-system --example hello 2>&1 </dev/null)
+	if grep -q "the CPU lacks the TSC-deadline timer, and this image was built without \`timer-apic-oneshot\`" <<<"$output"; then
+		echo "ok   platform-qemu without the TSC-deadline timer: says it lacks timer-apic-oneshot"
+	else
+		echo "FAIL platform-qemu without the TSC-deadline timer: no message saying what it lacks"
+		tail -10 <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	output=$(BASE_KERNEL_MACHINE=pc BASE_KERNEL_USER_NETWORK= BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} $features --example network -- 1 2>&1 </dev/null)
+	local status=$?
+	if [ "$status" -eq 0 ] && grep -q "no PCI devices: without an MCFG, and without \`pci-ports\`" <<<"$output"; then
+		echo "ok   platform-qemu without an MCFG: says it lacks pci-ports, and runs without a network: status $status"
+	else
+		echo "FAIL platform-qemu without an MCFG: status $status, or no message saying what it lacks"
+		tail -10 <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+}
+
 # dhcp_check [NAME LINES VARIABLE=VALUE...]: boot the `network` example on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port; with NAME, on the machine the variables make for `run.sh`, its log having each of LINES, patterns separated by `|`, so that the check shows the machine is as asked.
 dhcp_check() {
 	local name="${1:+ ($1)}" lines="${2:-}"
 	shift $(($# > 1 ? 2 : $#))
-	local log port
+	local log port features
+	features=$(features_of "$@")
 	log=$(mktemp)
 	port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 	env "$@" BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:$port-:7" \
-		timeout 120 cargo boot -q ${PROFILE:-} --example network -- 10 >"$log" 2>&1 &
+		timeout 120 cargo boot -q ${PROFILE:-} $features --example network -- 10 >"$log" 2>&1 &
 	local vm=$!
 	for _ in $(seq 1 600); do
 		grep -q "answering" "$log" && break
@@ -273,10 +306,11 @@ gce_check() {
 platform_check() {
 	local name="$1" queues="$2"
 	shift 2
-	local output
+	local output features
+	features=$(features_of "$@")
 	for example in "0 hello" "70 overflow"; do
 		local expected="${example%% *}" program="${example#* }"
-		output=$(env "$@" BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} -p base-kernel-system --example "$program" 2>&1 </dev/null)
+		output=$(env "$@" BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} $features -p base-kernel-system --example "$program" 2>&1 </dev/null)
 		local actual=$?
 		if [ "$actual" -eq "$expected" ]; then
 			echo "ok   $name: $program on 2 CPUs: status $actual"
@@ -313,7 +347,8 @@ monitor_check() {
 	# Firecracker's device has one queue pair, and its harnesses' tap devices one queue.
 	local queues=multi_queue
 	[ "$vmm" != firecracker ] || queues=""
-	platform_check "$name" "$queues" BASE_KERNEL_VMM="$vmm" "$variable=$binary"
+	# Built for the monitor alone, as its platform's feature says.
+	platform_check "$name" "$queues" BASE_KERNEL_VMM="$vmm" "$variable=$binary" BASE_KERNEL_FEATURES="--no-default-features --features platform-$vmm"
 }
 
 # ovmf_found: whether OVMF's code and variables are where run.sh looks.
@@ -335,7 +370,7 @@ uefi_check() {
 		echo "skip UEFI: no OVMF firmware (BASE_KERNEL_OVMF_CODE, BASE_KERNEL_OVMF_VARS)"
 		return
 	fi
-	platform_check UEFI multi_queue BASE_KERNEL_BOOT=uefi
+	platform_check UEFI multi_queue BASE_KERNEL_BOOT=uefi BASE_KERNEL_FEATURES="--no-default-features --features platform-qemu"
 }
 
 # image_check: make a disk image of `hello` (crates/image), and check its partition with `fsck.fat`, where it is found, as firmware and other tools would read it.
@@ -365,6 +400,8 @@ image_check() {
 }
 
 PROFILE="${1:-}"
+# Each check says which image it builds; one given from outside would build some of them differently from the rest.
+unset BASE_KERNEL_FEATURES
 TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
 ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
 HOST_ADDRESS="${BASE_KERNEL_TEST_HOST_ADDRESS:-10.77.0.1}"
@@ -403,17 +440,18 @@ for cpus in 2 4; do
 done
 
 # The selector in an image built without IPv4.
-if BASE_KERNEL_CPUS=2 timeout 300 cargo test -q ${PROFILE:-} --target x86_64-unknown-hermit --no-default-features --test ipv6_only 2>&1 | grep -q "test result: ok. 1 passed"; then
+if BASE_KERNEL_CPUS=2 timeout 300 cargo test -q ${PROFILE:-} --target x86_64-unknown-hermit --no-default-features --features all-platforms --test ipv6_only 2>&1 | grep -q "test result: ok. 1 passed"; then
 	echo "ok   without IPv4: its sockets and mapped addresses refused, IPv6 served"
 else
-	echo "FAIL without IPv4 (BASE_KERNEL_CPUS=2 cargo test ${PROFILE:-} --target x86_64-unknown-hermit --no-default-features --test ipv6_only)"
+	echo "FAIL without IPv4 (BASE_KERNEL_CPUS=2 cargo test ${PROFILE:-} --target x86_64-unknown-hermit --no-default-features --features all-platforms --test ipv6_only)"
 	failures=$((failures + 1))
 fi
 
 dhcp_check
 # As GCP's E2 machines are: without an MCFG (i440FX), so PCI is found through the legacy ports, with a legacy virtio-net device, here without mergeable buffers, for its shorter header, and without the TSC-deadline timer.
 dhcp_check "as on GCE" "legacy configuration ports|virtio-net: a legacy device|runs one-shot" \
-	BASE_KERNEL_MACHINE=pc BASE_KERNEL_VIRTIO=legacy BASE_KERNEL_NET_OPTIONS=mrg_rxbuf=off BASE_KERNEL_CPU_FEATURES=-tsc-deadline
+	BASE_KERNEL_FEATURES="--no-default-features --features platform-gce" BASE_KERNEL_MACHINE=pc BASE_KERNEL_VIRTIO=legacy BASE_KERNEL_NET_OPTIONS=mrg_rxbuf=off BASE_KERNEL_CPU_FEATURES=-tsc-deadline
+mismatch_check
 stop_check
 lossy_check
 ipv6_check

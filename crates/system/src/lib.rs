@@ -9,6 +9,14 @@
 #![cfg(target_os = "hermit")]
 #![no_std]
 
+// A platform's image needs a way to time, to reach PCI, and to drive virtio's devices: at least one of each (see `Cargo.toml`).
+#[cfg(not(any(feature = "timer-tsc-deadline", feature = "timer-apic-oneshot")))]
+compile_error!("enable `timer-tsc-deadline` or `timer-apic-oneshot`, or a `platform-…` feature");
+#[cfg(not(any(feature = "pci-ecam", feature = "pci-ports")))]
+compile_error!("enable `pci-ecam` or `pci-ports`, or a `platform-…` feature");
+#[cfg(not(any(feature = "virtio-modern", feature = "virtio-legacy")))]
+compile_error!("enable `virtio-modern` or `virtio-legacy`, or a `platform-…` feature");
+
 extern crate alloc;
 
 pub mod abi;
