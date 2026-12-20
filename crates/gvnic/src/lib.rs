@@ -15,17 +15,22 @@ extern crate std;
 
 mod admin;
 mod description;
+mod dqo;
 mod memory;
+mod pair;
 mod queue;
 
 #[cfg(test)]
 mod model;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_dqo;
 
-pub use description::Description;
+pub use description::{Description, Format};
 pub use memory::Memory;
-pub use queue::{Doorbells, QueuePair, Transmitter};
+pub use pair::{QueuePair, Transmitter};
+pub use queue::Doorbells;
 
 use admin::AdminQueue;
 use alloc::vec::Vec;
@@ -195,8 +200,14 @@ fn configure<H: Hardware + Clone>(
 ) -> Result<Gvnic<H>, Error> {
     let description = describe(hardware, admin)?;
     let blocks = limits.blocks;
-    // Each pair's transmit queue's pages, and its receive queue's, one for each of its descriptors, within the most the device registers.
+    let gqi = description.format == Format::Gqi;
+    // For GQI, each pair's transmit queue's pages, and its receive queue's, one for each of its descriptors, within the most the device registers; DQO registers none.
     let pages = u64::from(description.transmit_pages) + u64::from(description.receive_entries);
+    let registered = if gqi {
+        description.registered_pages / pages
+    } else {
+        u64::MAX
+    };
     let pairs = [
         limits.pairs.max(1) as u64,
         u64::from(limits.transmit_queues),
@@ -206,7 +217,7 @@ fn configure<H: Hardware + Clone>(
             0 => u64::MAX,
             queues => u64::from(queues),
         },
-        description.registered_pages / pages,
+        registered,
     ]
     .into_iter()
     .fold(u64::MAX, u64::min) as u32;
@@ -215,8 +226,8 @@ fn configure<H: Hardware + Clone>(
             "the device has room for no queue pair: no queues, or too few pages",
         ));
     }
-    // The device's counters, which transmit queues count completions in, and each notification block's interrupt doorbell, which it writes the index of into a cache line of its own (Linux's `struct gve_irq_db`).
-    let counters = allocate(hardware, usize::from(description.counters) * 4)?;
+    // The device's counters, which GQI's transmit queues count completions in, a page at least, and each notification block's interrupt doorbell, which it writes the index of into a cache line of its own (Linux's `struct gve_irq_db`).
+    let counters = allocate(hardware, (usize::from(description.counters) * 4).max(4))?;
     let doorbells = allocate(hardware, usize::from(blocks) * queue::INTERRUPT_STRIDE)?;
     admin.configure_resources(
         hardware,
@@ -224,34 +235,51 @@ fn configure<H: Hardware + Clone>(
         description.counters,
         &doorbells,
         blocks,
+        if gqi { admin::GQI_QPL } else { admin::DQO_RDA },
     )?;
     let link = u32::from_be(hardware.read32(DEVICE_STATUS)) & DEVICE_LINK_UP != 0;
-    let mut pairs = (0..pairs)
-        .map(|index| {
-            QueuePair::allocate(
-                hardware.clone(),
-                &description,
-                queue::Placement {
-                    index,
-                    transmit_list: index,
-                    // After every transmit queue's, as many as the blocks allow, as Linux numbers them.
-                    receive_list: limits.transmit_queues.min(u32::from(blocks / 2)) + index,
-                    transmit_block: index,
-                    receive_block: u32::from(blocks / 2) + index,
-                },
-                &doorbells,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    // As Linux does: every transmit queue's page list, then every receive queue's, then the transmit queues, then the receive queues. One list of the pages' addresses, with room for either queue's, serves for each, the device reading it only while it registers it.
-    let most =
-        usize::from(description.transmit_pages).max(usize::from(description.receive_entries));
-    let addresses = allocate(hardware, most * 8)?;
-    for receive in [false, true] {
-        for pair in &pairs {
-            pair.register(admin, &addresses, receive)?;
+    let placement = |index| queue::Placement {
+        index,
+        transmit_list: index,
+        // After every transmit queue's, as many as the blocks allow, as Linux numbers them.
+        receive_list: limits.transmit_queues.min(u32::from(blocks / 2)) + index,
+        transmit_block: index,
+        receive_block: u32::from(blocks / 2) + index,
+    };
+    let mut pairs = if gqi {
+        let pairs = (0..pairs)
+            .map(|index| {
+                queue::QueuePair::allocate(
+                    hardware.clone(),
+                    &description,
+                    placement(index),
+                    &doorbells,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // As Linux does: every transmit queue's page list, then every receive queue's; then the transmit queues, then the receive queues. One list of the pages' addresses, with room for either queue's, serves for each, the device reading it only while it registers it.
+        let most =
+            usize::from(description.transmit_pages).max(usize::from(description.receive_entries));
+        let addresses = allocate(hardware, most * 8)?;
+        for receive in [false, true] {
+            for pair in &pairs {
+                pair.register(admin, &addresses, receive)?;
+            }
         }
-    }
+        pairs.into_iter().map(QueuePair::Gqi).collect::<Vec<_>>()
+    } else {
+        (0..pairs)
+            .map(|index| {
+                dqo::QueuePair::allocate(
+                    hardware.clone(),
+                    &description,
+                    placement(index),
+                    &doorbells,
+                )
+                .map(QueuePair::Dqo)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
     for pair in &mut pairs {
         pair.create_transmit(admin, &counters, description.counters)?;
     }

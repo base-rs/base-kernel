@@ -4,7 +4,7 @@
 //! The driver against the model of the device: setting it up as Linux's driver does, sending and receiving through its queues, its interrupts, and each way it can fail.
 
 use crate::model::{Descriptor, INTERRUPT_DOORBELLS, Model, RECEIVE_DOORBELLS, TRANSMIT_DOORBELLS};
-use crate::{Doorbells, Error, Gvnic, Memory, POLLS, admin, start};
+use crate::{Doorbells, Error, Format, Gvnic, Memory, POLLS, admin, start};
 use std::vec::Vec;
 use std::{format, vec};
 
@@ -503,28 +503,37 @@ fn refuses_options_past_the_descriptor() {
 }
 
 #[test]
-fn uses_gqi_with_queue_page_lists_alone() {
+fn chooses_dqo_with_raw_addressing_first_and_else_gqi_with_queue_page_lists() {
     let with = |options: Vec<(u16, Vec<u8>)>| {
-        described(
-            Descriptor {
-                options,
-                ..Descriptor::default()
-            },
-            |_| {},
-        )
+        let model = device(Descriptor {
+            receive_entries: 64,
+            options,
+            ..Descriptor::default()
+        });
+        start(model, 0, 5, 1).map(|gvnic| gvnic.description.format)
     };
-    let dqo = Err(Error::Unusable(
-        "the device has DQO's queues alone, as machines from C3 on do, and not GQI's, which alone the driver has",
-    ));
-    assert_eq!(with(vec![(0x4, vec![0; 8])]), dqo);
-    assert_eq!(with(vec![(0x7, vec![0; 8])]), dqo);
-    assert_eq!(with(vec![(0x4, vec![0; 8]), (0x7, vec![0; 8])]), dqo);
-    // Any of GQI's formats, as Linux's elder drivers took it, beside DQO's or not; and options for other things, which are ignored.
+    // DQO with raw addressing, beside GQI's or not.
+    assert_eq!(with(vec![(0x4, vec![0; 8])]), Ok(Format::Dqo));
+    assert_eq!(
+        with(vec![(0x3, vec![0; 4]), (0x4, vec![0; 8])]),
+        Ok(Format::Dqo)
+    );
+    // DQO with queue page lists, alone, the driver lacks.
+    assert_eq!(
+        with(vec![(0x7, vec![0; 8])]),
+        Err(Error::Unusable(
+            "the device has DQO's queues with queue page lists alone, which the driver lacks"
+        ))
+    );
+    // Any of GQI's formats, as Linux's elder drivers took it, beside DQO's with queue page lists or not; and options for other things, which are ignored.
     for gqi in [0x1, 0x2, 0x3] {
-        assert_eq!(with(vec![(gqi, vec![0; 4])]), Ok(1));
-        assert_eq!(with(vec![(0x4, vec![0; 8]), (gqi, vec![0; 4])]), Ok(1));
+        assert_eq!(with(vec![(gqi, vec![0; 4])]), Ok(Format::Gqi));
+        assert_eq!(
+            with(vec![(0x7, vec![0; 8]), (gqi, vec![0; 4])]),
+            Ok(Format::Gqi)
+        );
     }
-    assert_eq!(with(vec![(0x8, vec![0; 8])]), Ok(1));
+    assert_eq!(with(vec![(0x8, vec![0; 8])]), Ok(Format::Gqi));
 }
 
 #[test]

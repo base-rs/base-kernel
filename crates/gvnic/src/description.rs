@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The device's descriptor, which `DESCRIBE_DEVICE` has it write (Linux's `struct gve_device_descriptor`): 40 bytes, big-endian, then its options, each an 8-byte header, its ID, its length and the features it requires, then that many bytes. Options name the queue formats the device has; GQI with queue page lists (GQI_QPL), which the driver uses, is the one Linux uses when the device names no other, and the driver uses it with any of GQI's, as Linux's elder drivers and others did, refusing only a device with DQO's queues alone.
+//! The device's descriptor, which `DESCRIBE_DEVICE` has it write (Linux's `struct gve_device_descriptor`): 40 bytes, big-endian, then its options, each an 8-byte header, its ID, its length and the features it requires, then that many bytes. Options name the queue formats the device has. The driver uses DQO's with raw addressing (DQO_RDA), if the device names them, as Linux does first, and machines from C3 on have alone; or else GQI's with queue page lists (GQI_QPL), the one Linux uses when the device names no other, with any of GQI's, as Linux's elder drivers and others did; and refuses a device with DQO's queues with queue page lists alone.
 
 use crate::{Error, PAGE};
 use alloc::vec::Vec;
@@ -16,9 +16,20 @@ const GQI_QPL: u16 = 0x3;
 const DQO_RDA: u16 = 0x4;
 const DQO_QPL: u16 = 0x7;
 
+/// The queue formats the driver has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// GQI's, with queue page lists.
+    Gqi,
+    /// DQO's, with raw addressing.
+    Dqo,
+}
+
 /// The device, as the driver uses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Description {
+    /// The queue format the driver uses.
+    pub format: Format,
     /// The most pages all queue page lists together may have.
     pub registered_pages: u64,
     /// Each transmit and receive queue's descriptors, powers of two.
@@ -71,20 +82,26 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Description, Error> {
         }
         offset += 8 + length;
     }
-    // GQI_QPL, with any of GQI's formats, or none named; not with DQO's alone.
+    // DQO_RDA, named; or else GQI_QPL, with any of GQI's formats, or none named; not DQO with queue page lists alone.
     let [raw, gqi_rda, gqi_qpl, dqo_rda, dqo_qpl] = offered;
-    if (dqo_rda || dqo_qpl) && !(raw || gqi_rda || gqi_qpl) {
+    let format = if dqo_rda {
+        Format::Dqo
+    } else if dqo_qpl && !(raw || gqi_rda || gqi_qpl) {
         return Err(Error::Unusable(
-            "the device has DQO's queues alone, as machines from C3 on do, and not GQI's, which alone the driver has",
+            "the device has DQO's queues with queue page lists alone, which the driver lacks",
         ));
-    }
+    } else {
+        Format::Gqi
+    };
+    let gqi = format == Format::Gqi;
     let description = Description {
+        format,
         registered_pages: u64::from_be_bytes(bytes[0..8].try_into().expect("8 bytes")),
         transmit_entries: be16(bytes, 10),
-        // No more receive descriptors than the pages a receive queue's list may have, if the device says (Linux's `rx_data_slot_cnt`).
+        // For GQI, no more receive descriptors than the pages a receive queue's list may have, if the device says (Linux's `rx_data_slot_cnt`).
         receive_entries: match be16(bytes, 22) {
-            0 => be16(bytes, 12),
-            pages => be16(bytes, 12).min(pages),
+            pages if gqi && pages > 0 => be16(bytes, 12).min(pages),
+            _ => be16(bytes, 12),
         },
         default_queues: be16(bytes, 14),
         mtu: be16(bytes, 16),
@@ -93,19 +110,24 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Description, Error> {
         mac: bytes[24..30].try_into().expect("6 bytes"),
         options,
     };
-    // Rings' indices wrap at their size; and a transmit queue needs pages for its frames.
+    // Rings' indices wrap at their size; GQI's transmit queues need pages for their frames, and counters to count them in; and DQO's receive queues room for two batches of buffers, of which the device sees them.
     let ring = |size: u16| size >= 2 && size.is_power_of_two();
     if !ring(description.transmit_entries) || !ring(description.receive_entries) {
         return Err(Error::Unusable(
             "the device's rings are not powers of two of 2 or more",
         ));
     }
-    if description.transmit_pages == 0 {
+    if gqi && description.transmit_pages == 0 {
         return Err(Error::Unusable("the device gives transmit queues no pages"));
     }
-    if description.counters == 0 {
+    if gqi && description.counters == 0 {
         return Err(Error::Unusable(
             "the device has no counters for transmit queues",
+        ));
+    }
+    if !gqi && description.receive_entries < 64 {
+        return Err(Error::Unusable(
+            "the device's receive queues are too small for DQO's batches of buffers",
         ));
     }
     Ok(description)

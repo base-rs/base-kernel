@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Memory the device reaches, shared with it: read and written volatile, its integers big-endian, within its bounds.
+//! Memory the device reaches, shared with it: read and written volatile, within its bounds, its integers big-endian, as GQI's and the admin queue's are, or little-endian, as DQO's are.
 
 use alloc::vec::Vec;
 
@@ -76,6 +76,22 @@ impl Memory {
         self.check_aligned(offset, size_of::<T>(), align_of::<T>());
         // SAFETY: Within the memory, and aligned, as checked.
         unsafe { core::ptr::write_volatile(self.pointer.add(offset).cast::<T>(), value) }
+    }
+
+    pub(crate) fn read8(&self, offset: usize) -> u8 {
+        self.load(offset)
+    }
+
+    pub(crate) fn read16_le(&self, offset: usize) -> u16 {
+        u16::from_le(self.load(offset))
+    }
+
+    pub(crate) fn write16_le(&self, offset: usize, value: u16) {
+        self.store(offset, value.to_le());
+    }
+
+    pub(crate) fn write64_le(&self, offset: usize, value: u64) {
+        self.store(offset, value.to_le());
     }
 
     pub(crate) fn read16(&self, offset: usize) -> u16 {

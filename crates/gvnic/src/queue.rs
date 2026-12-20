@@ -26,7 +26,7 @@ const TRANSMIT_DESCRIPTOR: usize = 16;
 const RECEIVE_DESCRIPTOR: usize = 64;
 const DATA_SLOT: usize = 8;
 /// What the device writes of each queue it creates: its doorbell's index, and, for a transmit queue, its counter's.
-const RESOURCES: usize = 64;
+pub(crate) const RESOURCES: usize = 64;
 
 /// A transmit descriptor's type, a packet's first, in its high 4 bits; and its flag asking the device to complete the checksum of TCP or UDP.
 const PACKET: u8 = 0x00;
@@ -100,7 +100,7 @@ pub struct Doorbells {
 }
 
 /// A doorbell the device named, checked to be within BAR 2.
-fn doorbell<H: Hardware>(hardware: &H, index: u32) -> Result<u32, Error> {
+pub(crate) fn doorbell<H: Hardware>(hardware: &H, index: u32) -> Result<u32, Error> {
     let limit = hardware.doorbells();
     if index < limit {
         Ok(index)
@@ -217,6 +217,8 @@ impl<H: Hardware> QueuePair<H> {
                 size: transmit.size as u16,
                 list: self.placement.transmit_list,
                 block: self.placement.transmit_block,
+                completions: 0,
+                completions_size: 0,
             },
         )?;
         let counter = transmit.resources.read32(4);
@@ -246,6 +248,7 @@ impl<H: Hardware> QueuePair<H> {
                 size: receive.size as u16,
                 list: self.placement.receive_list,
                 block: self.placement.receive_block,
+                buffers: 0,
             },
         )?;
         receive.doorbell = doorbell(&self.hardware, receive.resources.read32(0))?;
@@ -398,11 +401,6 @@ impl<H: Hardware> QueuePair<H> {
 }
 
 impl Transmitter<'_> {
-    /// Whether the device completes checksums (see `send_checksummed`): it does.
-    pub fn completes_checksums(&self) -> bool {
-        true
-    }
-
     /// Transmit a frame as `send` does, asking the device to complete the checksum of the TCP or UDP segment `start` bytes in, at `offset` bytes into it, where `write` left the sum of its pseudo-header.
     pub fn send_checksummed(
         &mut self,

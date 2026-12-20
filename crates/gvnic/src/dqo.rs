@@ -1,0 +1,490 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! DQO's queues with raw addressing (DQO_RDA), which machines from C3 on use alone (Linux's `gve_tx_dqo.c` and `gve_rx_dqo.c`): each queue a ring of descriptors the driver writes and a completion queue the device does, little-endian, the driver's buffers named by their addresses, in memory of its own, and not registered with the device.
+//!
+//! A transmitted frame is copied into one of a pool of buffers of 2048 bytes, its completion tag the buffer's number, and posted as a general context descriptor, which Linux writes before every frame, and a packet descriptor; the doorbell is rung with the ring's tail. The device completes each frame by its tag, and, for a descriptor that asks it to, which the driver does at most every 32 descriptors, says how far it has read the ring, which frees it to there. A frame the device misses completes, and keeps its buffer until the device completes its re-injection. The pool is small enough that the completion queue, of the ring's size, never overruns, as Linux reckons it.
+//!
+//! The receive queue is a buffer queue, which the driver posts buffers to by their numbers, and a completion queue, which the device answers with each frame's buffer, in any order. The driver rings the buffer queue's doorbell each time its tail reaches a multiple of 32, as Linux does, below which the device may starve.
+//!
+//! A completion queue's entry is the driver's when its generation bit differs from the driver's, which flips each time the queue wraps, from 0. Each queue raises its notification block's MSI-X entry, which masks itself when it fires; the driver enables it through its interrupt doorbell when it would wait.
+
+use crate::admin::{AdminQueue, ReceiveQueue, TransmitQueue};
+use crate::description::Description;
+use crate::memory::Memory;
+use crate::queue::{Doorbells, Placement, doorbell};
+use crate::{Error, Hardware, allocate};
+use alloc::vec::Vec;
+use core::sync::atomic::{Ordering, fence};
+
+/// The page list a queue with raw addressing names: none.
+pub(crate) const RAW_ADDRESSING: u32 = 0xFFFF_FFFF;
+
+/// A transmit descriptor's size, a transmit completion's, a receive buffer descriptor's, and a receive completion's.
+const DESCRIPTOR: usize = 16;
+const TRANSMIT_COMPLETION: usize = 8;
+const BUFFER_DESCRIPTOR: usize = 32;
+const RECEIVE_COMPLETION: usize = 32;
+
+/// In a transmit descriptor's byte 8: its type, a packet's or a general context's; the packet's end; its checksum to complete; and a descriptor completion asked for.
+const PACKET: u8 = 0x0C;
+const CONTEXT: u8 = 0x04;
+const END_OF_PACKET: u8 = 1 << 5;
+const CHECKSUM: u8 = 1 << 6;
+const REPORT: u8 = 1 << 7;
+/// The fewest descriptors between those asking for a descriptor completion; and those kept free between the ring's tail and its head.
+const REPORT_INTERVAL: u32 = 32;
+const GAP: u32 = 4;
+
+/// A transmit completion's types: a frame missed, completed, re-injected; and a descriptor's. A frame's completion with this bit in its tag is a miss.
+const MISS: u16 = 1;
+const PACKET_COMPLETION: u16 = 2;
+const REINJECTION: u16 = 3;
+const DESCRIPTOR_COMPLETION: u16 = 4;
+const MISS_TAG: u16 = 1 << 15;
+
+/// A buffer's size, transmitted or received.
+pub const BUFFER: usize = 2048;
+/// The buffer queue's doorbell is rung as its tail reaches a multiple of this.
+const BATCH: u32 = 32;
+
+/// Written to an interrupt doorbell: enable it, its interval unchanged; and, at first, enabled, its interval none.
+const ENABLE: u32 = 1 << 0;
+const NO_UPDATE: u32 = 3 << 3;
+
+/// A transmit buffer: free, in flight, or missed by the device, which is to re-inject it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tag {
+    Free,
+    Sent,
+    Missed,
+}
+
+/// A completion queue's next entry, and the generation bit an entry the driver has yet to take has.
+struct Completions {
+    memory: Memory,
+    size: u32,
+    head: u32,
+    generation: u16,
+}
+
+impl Completions {
+    fn new(memory: Memory, size: u32) -> Self {
+        Self {
+            memory,
+            size,
+            head: 0,
+            generation: 0,
+        }
+    }
+
+    /// Whether the entry at the head, of `entry` bytes, with its generation bit at `bit` of its 16 bits at `offset`, is the driver's.
+    fn ready(&self, entry: usize, offset: usize, bit: u16) -> bool {
+        let word = self.memory.read16_le(self.head as usize * entry + offset);
+        (word >> bit) & 1 != self.generation
+    }
+
+    fn advance(&mut self) {
+        self.head = (self.head + 1) & (self.size - 1);
+        if self.head == 0 {
+            self.generation ^= 1;
+        }
+    }
+}
+
+struct Transmit {
+    ring: Memory,
+    size: u32,
+    /// The next descriptor, the device's read so far, and the last that asked for a descriptor completion.
+    tail: u32,
+    head: u32,
+    reported: u32,
+    completions: Completions,
+    buffers: Memory,
+    free: Vec<u16>,
+    tags: Vec<Tag>,
+    doorbell: u32,
+    pending: bool,
+    resources: Memory,
+}
+
+struct Receive {
+    queue: Memory,
+    size: u32,
+    /// The buffer queue's next descriptor, and the first the device has yet to complete.
+    tail: u32,
+    head: u32,
+    completions: Completions,
+    buffers: Memory,
+    /// Buffers not posted, and whether each is.
+    free: Vec<u16>,
+    posted: Vec<bool>,
+    doorbell: u32,
+    /// Whether the frame being received spans buffers, and so is dropped to its last.
+    dropping: bool,
+    resources: Memory,
+}
+
+/// One transmit and receive queue pair, for one shard of the network.
+pub struct QueuePair<H> {
+    hardware: H,
+    placement: Placement,
+    transmit: Transmit,
+    receive: Receive,
+    interrupts: [u32; 2],
+}
+
+/// Writes frames to a transmit queue; the device is told of them at `QueuePair::flush`.
+pub struct Transmitter<'a> {
+    transmit: &'a mut Transmit,
+}
+
+impl<H: Hardware> QueuePair<H> {
+    /// Allocate the pair's memory, for the device as `description` describes it, at `placement`; its interrupt doorbells are among `doorbells`.
+    pub(crate) fn allocate(
+        hardware: H,
+        description: &Description,
+        placement: Placement,
+        doorbells: &Memory,
+    ) -> Result<Self, Error> {
+        let allocate = |size| allocate(&hardware, size);
+        let transmit = u32::from(description.transmit_entries);
+        let receive = u32::from(description.receive_entries);
+        // Frames in flight, each at most two completions, a miss and its re-injection, beside a descriptor completion every 32 descriptors, within the completion queue of the ring's size.
+        let pool = ((transmit - transmit / REPORT_INTERVAL) / 2).max(1) as u16;
+        let transmit = Transmit {
+            ring: allocate(transmit as usize * DESCRIPTOR)?,
+            size: transmit,
+            tail: 0,
+            head: 0,
+            reported: 0,
+            completions: Completions::new(
+                allocate(transmit as usize * TRANSMIT_COMPLETION)?,
+                transmit,
+            ),
+            buffers: allocate(usize::from(pool) * BUFFER)?,
+            free: (0..pool).rev().collect(),
+            tags: alloc::vec![Tag::Free; usize::from(pool)],
+            doorbell: 0,
+            pending: false,
+            resources: allocate(crate::queue::RESOURCES)?,
+        };
+        let receive = Receive {
+            queue: allocate(receive as usize * BUFFER_DESCRIPTOR)?,
+            size: receive,
+            tail: 0,
+            head: 0,
+            completions: Completions::new(
+                allocate(receive as usize * RECEIVE_COMPLETION)?,
+                receive,
+            ),
+            buffers: allocate(receive as usize * BUFFER)?,
+            free: (0..receive as u16).rev().collect(),
+            posted: alloc::vec![false; receive as usize],
+            doorbell: 0,
+            dropping: false,
+            resources: allocate(crate::queue::RESOURCES)?,
+        };
+        let [transmit_interrupt, receive_interrupt] =
+            [placement.transmit_block, placement.receive_block]
+                .map(|block| doorbells.read32(block as usize * crate::queue::INTERRUPT_STRIDE));
+        let interrupts = [
+            doorbell(&hardware, transmit_interrupt)?,
+            doorbell(&hardware, receive_interrupt)?,
+        ];
+        Ok(Self {
+            hardware,
+            placement,
+            transmit,
+            receive,
+            interrupts,
+        })
+    }
+
+    /// Create the transmit queue, taking its doorbell from what the device says of it.
+    pub(crate) fn create_transmit(&mut self, admin: &mut AdminQueue) -> Result<(), Error> {
+        let transmit = &mut self.transmit;
+        admin.create_transmit_queue(
+            &self.hardware,
+            &TransmitQueue {
+                index: self.placement.index,
+                resources: transmit.resources.address(),
+                ring: transmit.ring.address(),
+                size: transmit.size as u16,
+                list: RAW_ADDRESSING,
+                block: self.placement.transmit_block,
+                completions: transmit.completions.memory.address(),
+                completions_size: transmit.size as u16,
+            },
+        )?;
+        transmit.doorbell = doorbell(&self.hardware, transmit.resources.read32(0))?;
+        self.hardware.ring(self.interrupts[0], ENABLE.to_le());
+        Ok(())
+    }
+
+    /// Create the receive queue, taking its doorbell from what the device says of it, and post its buffers.
+    pub(crate) fn create_receive(&mut self, admin: &mut AdminQueue) -> Result<(), Error> {
+        let receive = &mut self.receive;
+        admin.create_receive_queue(
+            &self.hardware,
+            &ReceiveQueue {
+                index: self.placement.index,
+                resources: receive.resources.address(),
+                descriptors: receive.completions.memory.address(),
+                data: receive.queue.address(),
+                size: receive.size as u16,
+                list: RAW_ADDRESSING,
+                block: self.placement.receive_block,
+                buffers: receive.size as u16,
+            },
+        )?;
+        receive.doorbell = doorbell(&self.hardware, receive.resources.read32(0))?;
+        self.hardware.ring(self.interrupts[1], ENABLE.to_le());
+        self.post();
+        Ok(())
+    }
+
+    /// Post every free buffer the buffer queue has room for, ringing its doorbell as its tail reaches each multiple of 32.
+    fn post(&mut self) {
+        let receive = &mut self.receive;
+        let mask = receive.size - 1;
+        while receive.tail.wrapping_sub(receive.head) & mask < mask
+            && let Some(buffer) = receive.free.pop()
+        {
+            let descriptor = receive
+                .queue
+                .part(receive.tail as usize * BUFFER_DESCRIPTOR, BUFFER_DESCRIPTOR);
+            descriptor.write16_le(0, buffer);
+            descriptor.write64_le(
+                8,
+                receive.buffers.address() + u64::from(buffer) * BUFFER as u64,
+            );
+            descriptor.write64_le(16, 0);
+            receive.posted[usize::from(buffer)] = true;
+            receive.tail = (receive.tail + 1) & mask;
+            if receive.tail.is_multiple_of(BATCH) {
+                // The descriptors before the device is told of them.
+                fence(Ordering::Release);
+                self.hardware.ring(receive.doorbell, receive.tail.to_le());
+            }
+        }
+    }
+
+    /// The MSI-X entries the pair raises: its transmit queue's notification block's, and its receive queue's.
+    pub fn entries(&self) -> [u16; 2] {
+        [self.placement.transmit_block, self.placement.receive_block].map(|block| block as u16)
+    }
+
+    /// The doorbells the pair rings; DQO's queues count in no counter.
+    pub fn doorbells(&self) -> Doorbells {
+        Doorbells {
+            transmit: self.transmit.doorbell,
+            counter: 0,
+            receive: self.receive.doorbell,
+            interrupts: self.interrupts,
+        }
+    }
+
+    /// Whether the receive completion queue has an entry for the driver: its generation bit, bit 14 of its 16 bits at byte 4.
+    fn received(&self) -> bool {
+        self.receive.completions.ready(RECEIVE_COMPLETION, 4, 14)
+    }
+
+    /// Whether the transmit completion queue has one: bit 15 of its first 16 bits.
+    fn completed(&self) -> bool {
+        self.transmit.completions.ready(TRANSMIT_COMPLETION, 0, 15)
+    }
+
+    /// Hand up to `limit` received frames to `handle`, with a transmitter for any answers, and post their buffers again. A frame with an error, spanning buffers, or naming a buffer not posted, is dropped. Returns how many completions were taken.
+    pub fn receive(
+        &mut self,
+        limit: usize,
+        mut handle: impl FnMut(&[u8], Transmitter<'_>),
+    ) -> usize {
+        let mut taken = 0;
+        while taken < limit && self.received() {
+            // What the device wrote, after the completion that says it has.
+            fence(Ordering::Acquire);
+            let receive = &mut self.receive;
+            let entry = receive.completions.memory.part(
+                receive.completions.head as usize * RECEIVE_COMPLETION,
+                RECEIVE_COMPLETION,
+            );
+            let error = entry.read8(1) & (1 << 2) != 0;
+            let length = usize::from(entry.read16_le(4) & 0x3FFF);
+            let end = entry.read8(8) & (1 << 1) != 0;
+            let buffer = entry.read16_le(12);
+            receive.completions.advance();
+            receive.head = (receive.head + 1) & (receive.size - 1);
+            taken += 1;
+            let Some(posted) = receive
+                .posted
+                .get_mut(usize::from(buffer))
+                .filter(|posted| **posted)
+            else {
+                continue;
+            };
+            *posted = false;
+            let whole = !receive.dropping && end && !error && length <= BUFFER;
+            receive.dropping = !end;
+            if whole {
+                let buffers = receive.buffers;
+                // SAFETY: The device does not write the buffer until the driver posts it again, below.
+                let frame = unsafe { buffers.slice(usize::from(buffer) * BUFFER, length) };
+                handle(
+                    frame,
+                    Transmitter {
+                        transmit: &mut self.transmit,
+                    },
+                );
+            }
+            self.receive.free.push(buffer);
+        }
+        if taken > 0 {
+            self.post();
+        }
+        taken
+    }
+
+    /// A transmitter, for frames that are not answers to received ones.
+    pub fn transmitter(&mut self) -> Transmitter<'_> {
+        Transmitter {
+            transmit: &mut self.transmit,
+        }
+    }
+
+    /// Tell the device of frames written since the last flush.
+    pub fn flush(&mut self) {
+        let transmit = &mut self.transmit;
+        if core::mem::take(&mut transmit.pending) {
+            // The frames and their descriptors before the device is told of them.
+            fence(Ordering::Release);
+            self.hardware.ring(transmit.doorbell, transmit.tail.to_le());
+        }
+    }
+
+    /// Take the transmit completions: return completed frames' buffers, holding missed ones until they are re-injected, and free the ring as far as the device has read it. Returns how many buffers were returned.
+    pub fn reclaim(&mut self) -> usize {
+        let mut count = 0;
+        while self.completed() {
+            fence(Ordering::Acquire);
+            let transmit = &mut self.transmit;
+            let entry = transmit.completions.memory.part(
+                transmit.completions.head as usize * TRANSMIT_COMPLETION,
+                TRANSMIT_COMPLETION,
+            );
+            let kind = (entry.read16_le(0) >> 11) & 0x7;
+            let value = entry.read16_le(2);
+            transmit.completions.advance();
+            match kind {
+                DESCRIPTOR_COMPLETION => transmit.head = u32::from(value) & (transmit.size - 1),
+                PACKET_COMPLETION if value & MISS_TAG != 0 => transmit.miss(value & !MISS_TAG),
+                MISS => transmit.miss(value),
+                PACKET_COMPLETION | REINJECTION => count += usize::from(transmit.complete(value)),
+                _ => {}
+            }
+        }
+        count
+    }
+
+    /// Enable the notification block's interrupt at `which`, 0 for the transmit queue's and 1 for the receive queue's; and return `false` if `ready` says what it would announce is already here, so that the caller must not wait.
+    fn enable(&self, which: usize, ready: impl Fn(&Self) -> bool) -> bool {
+        self.hardware
+            .ring(self.interrupts[which], (ENABLE | NO_UPDATE).to_le());
+        // Whatever arrived before the interrupt was enabled, after it was.
+        fence(Ordering::SeqCst);
+        !ready(self)
+    }
+
+    /// Ask for an interrupt when frames arrive. Returns `false` if frames arrived already, so the caller must not wait; the interrupt may fire anyway, and wake it for nothing.
+    pub fn enable_receive_interrupts(&mut self) -> bool {
+        self.enable(1, Self::received)
+    }
+
+    /// Nothing to do: the interrupt masked itself when it fired, or is enabled to no harm.
+    pub fn disable_receive_interrupts(&mut self) {}
+
+    /// Ask for an interrupt when transmitted frames complete, for senders waiting for room. Returns `false` if some have already.
+    pub fn enable_transmit_interrupts(&mut self) -> bool {
+        self.enable(0, Self::completed)
+    }
+
+    pub fn disable_transmit_interrupts(&mut self) {}
+}
+
+impl Transmit {
+    /// The frame of buffer `tag` missed: its buffer kept until it is re-injected.
+    fn miss(&mut self, tag: u16) {
+        if let Some(state) = self.tags.get_mut(usize::from(tag))
+            && *state == Tag::Sent
+        {
+            *state = Tag::Missed;
+        }
+    }
+
+    /// The frame of buffer `tag` completed: its buffer returned, if it was in flight. Returns whether it was.
+    fn complete(&mut self, tag: u16) -> bool {
+        match self.tags.get_mut(usize::from(tag)) {
+            Some(state) if *state != Tag::Free => {
+                *state = Tag::Free;
+                self.free.push(tag);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Transmitter<'_> {
+    /// Transmit the frame that `write` writes into the buffer it is given, of `BUFFER` bytes, returning its length, asking the device to complete its TCP or UDP checksum if `checksum`; `write` returning `None` sends nothing. Returns `false` if the queue has no room.
+    pub(crate) fn post(
+        &mut self,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+        checksum: bool,
+    ) -> bool {
+        let transmit = &mut *self.transmit;
+        let mask = transmit.size - 1;
+        // Room for the frame's two descriptors, and the gap.
+        let room = mask - (transmit.tail.wrapping_sub(transmit.head) & mask);
+        if room < 2 + GAP {
+            return false;
+        }
+        let Some(&tag) = transmit.free.last() else {
+            return false;
+        };
+        let offset = usize::from(tag) * BUFFER;
+        // SAFETY: A buffer no frame in flight has, which the device does not read until it is posted.
+        let buffer = unsafe { transmit.buffers.slice_mut(offset, BUFFER) };
+        let Some(length) = write(buffer) else {
+            return true;
+        };
+        let length = length.min(BUFFER);
+        transmit.free.pop();
+        transmit.tags[usize::from(tag)] = Tag::Sent;
+        // The general context descriptor, all zeros but its type, as Linux writes it before every frame.
+        let context = transmit
+            .ring
+            .part(transmit.tail as usize * DESCRIPTOR, DESCRIPTOR);
+        context.write64_le(0, 0);
+        context.write64_le(8, u64::from(CONTEXT));
+        transmit.tail = (transmit.tail + 1) & mask;
+        let last = transmit.tail;
+        let descriptor = transmit.ring.part(last as usize * DESCRIPTOR, DESCRIPTOR);
+        descriptor.write64_le(0, transmit.buffers.address() + offset as u64);
+        // A descriptor completion asked for at most every 32 descriptors.
+        let report = if last.wrapping_sub(transmit.reported) & mask >= REPORT_INTERVAL {
+            transmit.reported = last;
+            REPORT
+        } else {
+            0
+        };
+        let flags = PACKET | END_OF_PACKET | if checksum { CHECKSUM } else { 0 } | report;
+        descriptor.write64_le(
+            8,
+            u64::from(flags) | u64::from(tag) << 32 | (length as u64 & 0x3FFF) << 48,
+        );
+        transmit.tail = (transmit.tail + 1) & mask;
+        transmit.pending = true;
+        true
+    }
+}
