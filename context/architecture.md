@@ -401,6 +401,19 @@ A run's rounds then still differed by as much as twice, for a lone connection, a
 
 Its two rounds' throughputs agree within 3% in every test, which they had not before, though ping, and bulk's p99, vary more: a lone connection's exchanges are 17% faster than Linux's, with a median 7 µs shorter; 64 connections' 6% faster; bulk over one connection 15%; and bulk over 8, and HTTP, level, where the client's 16 Gbps bounds all three in bulk, about 1,950 MB/s, and its load generators probably bound HTTP. The servers' own limits are still beyond what this client shows. Linux's median ping here falls between our two rounds', so ping no longer suggests a cost of each packet on its side, as it seemed to before: only the lone connection's 7 µs remain to explain, the moderation of gVNIC's interrupts by Linux's driver being one hypothesis still, to be tried with it off. Each instance's physical host, which GCE gives one under a placement policy, is kept beside the results, to show how near they were.
 
+So that the servers can be compared where the client bounds them, each CPU now counts the time its idle loop waits for work, polling or halted (`cpu::idle_nanoseconds`), and the bench example answers `GET /cpu` on its HTTP port with it, or, on Linux, with `/proc/stat`'s idle and I/O-waiting time, which also counts its idle polling as idle; the client asks before and after each measurement, which gives the server's busy CPUs through it, and its CPU time a request. A run in us-central1-b, whose zone a had no c3-standard-4 to place beside the client:
+
+| Test | base-kernel, round 1 | Linux, round 2 | base-kernel, round 3 |
+|---|---|---|---|
+| ping, 200 10 ms apart | p50 64 µs | 61 µs | 64 µs |
+| echo, 1 connection, 64 B | 27,085 requests/s, p50 37 µs; 0.20 CPUs, 7.6 µs a request | 23,418, 43 µs; 0.21, 8.9 µs | 27,504, 37 µs; 0.12, 4.4 µs |
+| echo, 64 connections, 64 B | 483,156, 129 µs; 3.01 CPUs, 6.2 µs | 463,435, 135 µs; 3.49, 7.5 µs | 481,276, 131 µs; 2.98, 6.2 µs |
+| echo, 1 connection, 64 KiB | 589 MB/s, 109 µs; 0.46 CPUs, 51 µs | 471 MB/s, 141 µs; 0.37, 51 µs | 594 MB/s, 108 µs; 0.35, 39 µs |
+| echo, 8 connections, 64 KiB | 1,941 MB/s, 232 µs; 1.60 CPUs, 54 µs | 1,948 MB/s, 234 µs; 1.91, 64 µs | 1,953 MB/s, 229 µs; 1.65, 55 µs |
+| HTTP, 64 connections | 481,386 requests/s, 128 µs; 3.18 CPUs, 6.6 µs | 471,890, 132 µs; 3.35, 7.1 µs | 481,525, 128 µs; 3.20, 6.6 µs |
+
+Where the client bounds both, our kernel does the same work with less of the CPU: 18% less a request with 64 connections, 7% less for HTTP, and 15% less a byte in bulk over 8 connections, which segmentation offload sends; with 64 connections it kept 1 of its 4 CPUs free, where Linux kept half of one. A lone connection's figures, at a fifth of a CPU or less, are too small to compare by: their differences between our rounds are as large as those from Linux's. Where Linux's kernel spends its time, as against ours, is still to be found, as is how far each goes before its CPUs are all busy, which this client cannot show.
+
 ## Testing
 
 - `base-kernel-net` on the host: unit tests per protocol, recorded packet traces replayed through the TCP state machine, and fuzzing of every parser.
