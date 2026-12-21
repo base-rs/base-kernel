@@ -121,6 +121,9 @@ pub struct State {
     pub doorbells: BTreeMap<u32, u32>,
     /// Interrupt doorbells' writes, in order.
     pub interrupts: Vec<(u32, u32)>,
+    /// What a DQO receive completion says of its checksums, in its byte 8, and of IPv6 extension headers, in its byte 1.
+    pub receive_status: u8,
+    pub receive_extensions: bool,
     /// What the driver said of itself, and what it noted.
     pub driver_info: Vec<u8>,
     pub notes: Vec<std::string::String>,
@@ -453,9 +456,9 @@ impl State {
         let receive = &self.receive[queue];
         let mut entry = std::vec![0u8; 32];
         entry[0] = 1;
-        entry[1] = u8::from(error) << 2;
+        entry[1] = u8::from(error) << 2 | u8::from(self.receive_extensions) << 1;
         entry[4..6].copy_from_slice(&length.to_le_bytes());
-        entry[8] = u8::from(end) << 1;
+        entry[8] = u8::from(end) << 1 | self.receive_status;
         entry[12..14].copy_from_slice(&buffer.to_le_bytes());
         self.complete(
             receive.descriptors,

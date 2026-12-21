@@ -58,18 +58,18 @@ impl<H: Hardware> QueuePair<H> {
         each!(self, pair => pair.doorbells())
     }
 
-    /// Hand up to `limit` received frames to `handle`, with a transmitter for any answers. Returns how many descriptors or completions were taken.
+    /// Hand up to `limit` received frames to `handle`, with whether their checksums need no verifying, which GQI's device never says, and a transmitter for any answers. Returns how many descriptors or completions were taken.
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], Transmitter<'_>),
+        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
     ) -> usize {
         match self {
             Self::Gqi(pair) => pair.receive(limit, |frame, transmitter| {
-                handle(frame, Transmitter::Gqi(transmitter))
+                handle(frame, false, Transmitter::Gqi(transmitter))
             }),
-            Self::Dqo(pair) => pair.receive(limit, |frame, transmitter| {
-                handle(frame, Transmitter::Dqo(transmitter))
+            Self::Dqo(pair) => pair.receive(limit, |frame, verified, transmitter| {
+                handle(frame, verified, Transmitter::Dqo(transmitter))
             }),
         }
     }

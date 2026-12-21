@@ -5,6 +5,8 @@
 //!
 //! A transmitted frame is copied into one of a pool of buffers of 2048 bytes, its completion tag the buffer's number, and posted as a general context descriptor, which Linux writes before every frame, and a packet descriptor; the doorbell is rung with the ring's tail. The device completes each frame by its tag, and, for a descriptor that asks it to, which the driver does at most every 32 descriptors, says how far it has read the ring, which frees it to there. A frame the device misses completes, and keeps its buffer until the device completes its re-injection. The pool is small enough that the completion queue, of the ring's size, never overruns, as Linux reckons it.
 //!
+//! A received frame's checksums need no verifying if the device processed its headers and found no error in them, as Linux takes it; DQO's completion says so.
+//!
 //! The receive queue is a buffer queue, which the driver posts buffers to by their numbers, and a completion queue, which the device answers with each frame's buffer, in any order. The driver rings the buffer queue's doorbell each time its tail reaches a multiple of 32, as Linux does, below which the device may starve.
 //!
 //! A completion queue's entry is the driver's when its generation bit differs from the driver's, which flips each time the queue wraps, from 0. Each queue raises its notification block's MSI-X entry, which masks itself when it fires; the driver enables it through its interrupt doorbell when it would wait.
@@ -301,11 +303,11 @@ impl<H: Hardware> QueuePair<H> {
         self.transmit.completions.ready(TRANSMIT_COMPLETION, 0, 15)
     }
 
-    /// Hand up to `limit` received frames to `handle`, with a transmitter for any answers, and post their buffers again. A frame with an error, spanning buffers, or naming a buffer not posted, is dropped. Returns how many completions were taken.
+    /// Hand up to `limit` received frames to `handle`, with whether their checksums need no verifying, and a transmitter for any answers, and post their buffers again. A frame with an error, spanning buffers, or naming a buffer not posted, is dropped. Returns how many completions were taken.
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], Transmitter<'_>),
+        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
     ) -> usize {
         let mut taken = 0;
         while taken < limit && self.received() {
@@ -316,15 +318,18 @@ impl<H: Hardware> QueuePair<H> {
                 receive.completions.head as usize * RECEIVE_COMPLETION,
                 RECEIVE_COMPLETION,
             );
-            let error = entry.read8(1) & (1 << 2) != 0;
+            let flags = entry.read8(1);
+            let error = flags & (1 << 2) != 0;
+            // The device processed its headers, and found no error in its IP header, its outer one's, or its TCP or UDP checksum; and it is not IPv6 with extension headers, whose checksums the device leaves.
+            let status = entry.read8(8);
+            let verified = status & (1 << 3) != 0 && status & 0x70 == 0 && flags & (1 << 1) == 0;
             let length = usize::from(entry.read16_le(4) & 0x3FFF);
             let end = entry.read8(8) & (1 << 1) != 0;
             let buffer = entry.read16_le(12);
             if !core::mem::replace(&mut receive.seen, true) {
                 self.hardware.note(format_args!(
-                    "queue pair {}'s first receive completion: length {length}, error {error}, end {end}, buffer {buffer}, checked {}",
-                    self.placement.index,
-                    entry.read8(8) & (1 << 3) != 0
+                    "queue pair {}'s first receive completion: length {length}, error {error}, end {end}, buffer {buffer}, status {status:#04x}, verified {verified}",
+                    self.placement.index
                 ));
             }
             receive.completions.advance();
@@ -346,6 +351,7 @@ impl<H: Hardware> QueuePair<H> {
                 let frame = unsafe { buffers.slice(usize::from(buffer) * BUFFER, length) };
                 handle(
                     frame,
+                    verified,
                     Transmitter {
                         transmit: &mut self.transmit,
                     },

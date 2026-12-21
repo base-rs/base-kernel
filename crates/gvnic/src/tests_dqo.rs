@@ -99,13 +99,13 @@ fn says_its_first_completions() {
     model
         .state()
         .deliver_dqo(0, &frame(64, 0), true, false, None);
-    pair.receive(64, |_, _| {});
+    pair.receive(64, |_, _, _| {});
     let notes = model.state().notes.clone();
     assert_eq!(
         notes[1..],
         [
             "queue pair 0's first transmit completion of kind 2: 0x0",
-            "queue pair 0's first receive completion: length 64, error false, end true, buffer 0, checked false",
+            "queue pair 0's first receive completion: length 64, error false, end true, buffer 0, status 0x02, verified false",
         ]
     );
 }
@@ -257,7 +257,7 @@ fn receives_frames_round_its_rings() {
     let mut gvnic = started(&model, 1);
     let pair = &mut gvnic.pairs[0];
     let mut received = Vec::new();
-    assert_eq!(pair.receive(64, |_, _| unreachable!("no frame")), 0);
+    assert_eq!(pair.receive(64, |_, _, _| unreachable!("no frame")), 0);
     // Past the buffer queue's 64 and the completion queue's, and its generation's flip, more than three times.
     for index in 0..200u8 {
         assert!(
@@ -266,7 +266,7 @@ fn receives_frames_round_its_rings() {
                 .deliver_dqo(0, &frame(64, index), true, false, None)
         );
         assert_eq!(
-            pair.receive(64, |frame, _| received.push(frame.to_vec())),
+            pair.receive(64, |frame, _, _| received.push(frame.to_vec())),
             1
         );
     }
@@ -294,8 +294,8 @@ fn receives_no_more_than_its_limit_or_the_buffers_the_device_sees() {
             .state()
             .deliver_dqo(0, &frame(80, 32), true, false, None)
     );
-    assert_eq!(pair.receive(3, |_, _| {}), 3);
-    assert_eq!(pair.receive(64, |_, _| {}), 29);
+    assert_eq!(pair.receive(3, |_, _, _| {}), 3);
+    assert_eq!(pair.receive(64, |_, _, _| {}), 29);
     assert!(
         model
             .state()
@@ -320,7 +320,7 @@ fn drops_frames_with_errors_spanning_buffers_or_naming_none_posted() {
     }
     let mut received = Vec::new();
     assert_eq!(
-        pair.receive(64, |frame, _| received.push(frame.to_vec())),
+        pair.receive(64, |frame, _, _| received.push(frame.to_vec())),
         6
     );
     assert_eq!(received, [frame(64, 4)]);
@@ -334,7 +334,7 @@ fn answers_through_the_transmitter_it_is_given() {
     model
         .state()
         .deliver_dqo(0, &frame(70, 1), true, false, None);
-    pair.receive(64, |frame, mut transmitter| {
+    pair.receive(64, |frame, _, mut transmitter| {
         assert!(transmitter.send(|buffer| {
             buffer[..frame.len()].copy_from_slice(frame);
             Some(frame.len())
@@ -408,5 +408,31 @@ fn refuses_doorbells_beyond_their_bar() {
                 limit: 0x400
             })
         );
+    }
+}
+
+#[test]
+fn trusts_checksums_the_device_checked_without_error() {
+    // Processed, and processed with an error in its IP header, its TCP or UDP checksum, or an outer IP header; unprocessed; and IPv6 with extension headers.
+    for (status, extensions, verified) in [
+        (0x08, false, true),
+        (0x08 | 0x10, false, false),
+        (0x08 | 0x20, false, false),
+        (0x08 | 0x40, false, false),
+        (0x00, false, false),
+        (0x08, true, false),
+    ] {
+        let model = device();
+        let mut gvnic = started(&model, 1);
+        let pair = &mut gvnic.pairs[0];
+        {
+            let mut state = model.state();
+            state.receive_status = status;
+            state.receive_extensions = extensions;
+            state.deliver_dqo(0, &frame(64, 0), true, false, None);
+        }
+        let mut seen = Vec::new();
+        pair.receive(64, |_, verified, _| seen.push(verified));
+        assert_eq!(seen, [verified], "{status:#x} {extensions}");
     }
 }
