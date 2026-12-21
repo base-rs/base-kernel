@@ -5,11 +5,11 @@
 //!
 //! A transmitted frame is copied into one of a pool of buffers of 2048 bytes, its completion tag the buffer's number, and posted as a general context descriptor, which Linux writes before every frame, and a packet descriptor; the doorbell is rung with the ring's tail. The device completes each frame by its tag, and, for a descriptor that asks it to, which the driver does at most every 32 descriptors, says how far it has read the ring, which frees it to there. A frame the device misses completes, and keeps its buffer until the device completes its re-injection. The pool is small enough that the completion queue, of the ring's size, never overruns, as Linux reckons it.
 //!
-//! A received frame's checksums need no verifying if the device processed its headers and found no error in them, as Linux takes it; DQO's completion says so.
+//! A received frame's checksums need no verifying if the device processed its headers and found no error in them, as Linux takes it; DQO's completion says so. Linux also asks the packet's type, from a map the driver does not fetch, to be TCP, UDP, ICMP or SCTP: the stack trusts the flag only for TCP and UDP, and drops IP fragments, so needs no more.
 //!
 //! The receive queue is a buffer queue, which the driver posts buffers to by their numbers, and a completion queue, which the device answers with each frame's buffer, in any order. The driver rings the buffer queue's doorbell each time its tail reaches a multiple of 32, as Linux does, below which the device may starve.
 //!
-//! A completion queue's entry is the driver's when its generation bit differs from the driver's, which flips each time the queue wraps, from 0. Each queue raises its notification block's MSI-X entry, which masks itself when it fires; the driver enables it through its interrupt doorbell when it would wait.
+//! A completion queue's entry is the driver's when its generation bit differs from the driver's, which flips each time the queue wraps, from 0. Each queue raises its notification block's MSI-X entry, which masks itself when it fires; the driver enables it through its interrupt doorbell. The device writes a queue's completions back only while its interrupt is enabled, after the first, as GCE's C3 machines showed: so, as Linux does after each poll, the driver enables the receive queue's whenever it has taken all there was, and the transmit queue's whenever frames are in flight, not only when it would wait.
 
 use crate::admin::{AdminQueue, ReceiveQueue, TransmitQueue};
 use crate::description::Description;
@@ -110,6 +110,9 @@ struct Transmit {
     resources: Memory,
     /// The kinds of completion seen, a bit each, to say the first of each.
     seen: u8,
+    /// Whether the pool or the ring has run out of room, and whether that has been said.
+    ran_out: bool,
+    said_ran_out: bool,
 }
 
 struct Receive {
@@ -138,6 +141,8 @@ pub struct QueuePair<H> {
     transmit: Transmit,
     receive: Receive,
     interrupts: [u32; 2],
+    /// Whether each interrupt, the transmit queue's and the receive queue's, is enabled, as far as the driver knows: until it takes a completion, which may have fired it.
+    armed: [bool; 2],
 }
 
 /// Writes frames to a transmit queue; the device is told of them at `QueuePair::flush`.
@@ -175,6 +180,8 @@ impl<H: Hardware> QueuePair<H> {
             pending: false,
             resources: allocate(crate::queue::RESOURCES)?,
             seen: 0,
+            ran_out: false,
+            said_ran_out: false,
         };
         let receive = Receive {
             queue: allocate(receive as usize * BUFFER_DESCRIPTOR)?,
@@ -206,6 +213,7 @@ impl<H: Hardware> QueuePair<H> {
             transmit,
             receive,
             interrupts,
+            armed: [false; 2],
         })
     }
 
@@ -361,8 +369,28 @@ impl<H: Hardware> QueuePair<H> {
         }
         if taken > 0 {
             self.post();
+            self.armed[1] = false;
+        }
+        // All taken: enabled, for the device to write back the next.
+        if taken < limit {
+            self.arm(1);
         }
         taken
+    }
+
+    /// Enable interrupt `which`, 0 for the transmit queue's and 1 for the receive queue's, unless it is already.
+    fn arm(&mut self, which: usize) {
+        if !self.armed[which] {
+            self.hardware
+                .ring(self.interrupts[which], (ENABLE | NO_UPDATE).to_le());
+            self.armed[which] = true;
+        }
+    }
+
+    /// Whether frames are in flight: buffers not yet completed, or descriptors the device has not said it read.
+    fn in_flight(&self) -> bool {
+        self.transmit.free.len() < self.transmit.tags.len()
+            || self.transmit.head != self.transmit.tail
     }
 
     /// A transmitter, for frames that are not answers to received ones.
@@ -379,13 +407,16 @@ impl<H: Hardware> QueuePair<H> {
             // The frames and their descriptors before the device is told of them.
             fence(Ordering::Release);
             self.hardware.ring(transmit.doorbell, transmit.tail.to_le());
+            self.arm(0);
         }
     }
 
     /// Take the transmit completions: return completed frames' buffers, holding missed ones until they are re-injected, and free the ring as far as the device has read it. Returns how many buffers were returned, and one more if the ring was freed, so that a sender waiting for either retries.
     pub fn reclaim(&mut self) -> usize {
         let mut count = 0;
+        let mut taken = false;
         while self.completed() {
+            taken = true;
             fence(Ordering::Acquire);
             let transmit = &mut self.transmit;
             let entry = transmit.completions.memory.part(
@@ -414,13 +445,28 @@ impl<H: Hardware> QueuePair<H> {
                 _ => {}
             }
         }
+        if taken {
+            self.armed[0] = false;
+        }
+        if self.in_flight() {
+            self.arm(0);
+        }
+        let transmit = &mut self.transmit;
+        if transmit.ran_out && !core::mem::replace(&mut transmit.said_ran_out, true) {
+            self.hardware.note(format_args!(
+                "queue pair {}'s transmit queue ran out of room, of {} buffers",
+                self.placement.index,
+                transmit.tags.len()
+            ));
+        }
         count
     }
 
     /// Enable the notification block's interrupt at `which`, 0 for the transmit queue's and 1 for the receive queue's; and return `false` if `ready` says what it would announce is already here, so that the caller must not wait.
-    fn enable(&self, which: usize, ready: impl Fn(&Self) -> bool) -> bool {
+    fn enable(&mut self, which: usize, ready: impl Fn(&Self) -> bool) -> bool {
         self.hardware
             .ring(self.interrupts[which], (ENABLE | NO_UPDATE).to_le());
+        self.armed[which] = true;
         // Whatever arrived before the interrupt was enabled, after it was.
         fence(Ordering::SeqCst);
         !ready(self)
@@ -476,10 +522,8 @@ impl Transmitter<'_> {
         let mask = transmit.size - 1;
         // Room for the frame's two descriptors, and the gap.
         let room = mask - (transmit.tail.wrapping_sub(transmit.head) & mask);
-        if room < 2 + GAP {
-            return false;
-        }
-        let Some(&tag) = transmit.free.last() else {
+        let Some(&tag) = transmit.free.last().filter(|_| room >= 2 + GAP) else {
+            transmit.ran_out = true;
             return false;
         };
         let offset = usize::from(tag) * BUFFER;

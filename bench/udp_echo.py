@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Send UDP datagrams to an echo server and check every reply: udp_echo.py ADDRESS [COUNT] [PORT] [MTU].
 
-Each datagram carries its sequence number and a payload of varying size, up to the largest that fits in one unfragmented packet of the path's MTU, 1500 bytes unless given, over IPv4 or, for an address with colons, IPv6; each must come back intact, from the server's address, within a second. A reply that comes later is set aside, not taken for the next datagram's, and said, with how late it was. Prints the round trips' median and 99th percentile, and the datagrams that failed, and exits with status 1 on any loss, lateness or mismatch.
+Each datagram carries its sequence number and a payload of varying size, up to the largest that fits in one unfragmented packet of the path's MTU, 1500 bytes unless given, over IPv4 or, for an address with colons, IPv6; each must come back intact, from the server's address, within a second. A reply that comes later is set aside, not taken for the next datagram's, and said, with how late it was; as is a second reply to one already answered. Prints the round trips' median and 99th percentile, and the datagrams that failed, and exits with status 1 on any loss, lateness or mismatch.
 """
 
 import ipaddress
@@ -28,6 +28,8 @@ def main():
     # When each datagram was sent, for a late reply's lateness; and the late, the lost and the mismatched.
     sent = {}
     late = {}
+    answered = set()
+    duplicated = []
     lost = []
     mismatched = []
     for sequence in range(count):
@@ -47,9 +49,12 @@ def main():
                 reply = None
                 break
             number = int.from_bytes(reply[:8], "big")
-            # An earlier datagram's reply, come late.
+            # An earlier datagram's reply, come again, or late.
             if len(reply) >= 8 and number < sequence and number in sent:
-                late[number] = time.perf_counter() - sent[number]
+                if number in answered:
+                    duplicated.append(number)
+                else:
+                    late[number] = time.perf_counter() - sent[number]
                 continue
             break
         if reply is None:
@@ -62,6 +67,7 @@ def main():
             failures += 1
             mismatched.append(sequence)
             continue
+        answered.add(sequence)
         round_trips.append(elapsed)
     # Replies still to come, a second at most after the last datagram.
     client.settimeout(1.0)
@@ -69,7 +75,9 @@ def main():
         while True:
             reply, _ = client.recvfrom(65536)
             number = int.from_bytes(reply[:8], "big")
-            if number in sent:
+            if number in answered:
+                duplicated.append(number)
+            elif number in sent:
                 late[number] = time.perf_counter() - sent[number]
     except TimeoutError:
         pass
@@ -78,6 +86,8 @@ def main():
         print(f"never answered: {never}")
     if late:
         print("answered late: " + ", ".join(f"{number} ({size(number, largest)} bytes) after {seconds * 1000:.0f} ms" for number, seconds in sorted(late.items())))
+    if duplicated:
+        print(f"answered twice: {duplicated}")
     if mismatched:
         print(f"mismatched: {mismatched}")
     round_trips.sort()

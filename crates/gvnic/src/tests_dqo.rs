@@ -368,6 +368,81 @@ fn enables_interrupts_unless_their_events_are_here() {
 }
 
 #[test]
+fn enables_interrupts_after_each_poll_for_the_device_to_write_back() {
+    let model = device();
+    let mut gvnic = started(&model, 1);
+    let pair = &mut gvnic.pairs[0];
+    model.state().holding = true;
+    model.state().interrupts.clear();
+    // How often each interrupt was enabled: the transmit queue's, and the receive queue's.
+    let enabled = |block: u32| {
+        model
+            .state()
+            .interrupts
+            .iter()
+            .filter(|&&entry| entry == (INTERRUPT_DOORBELLS + block, ENABLE_UNCHANGED))
+            .count()
+    };
+    // Nothing to take: enabled once, not again while it is.
+    assert_eq!(pair.receive(64, |_, _, _| unreachable!()), 0);
+    assert_eq!(pair.receive(64, |_, _, _| unreachable!()), 0);
+    assert_eq!(enabled(2), 1);
+    // A frame taken, which may have fired it: enabled again.
+    model
+        .state()
+        .deliver_dqo(0, &frame(64, 0), true, false, None);
+    assert_eq!(pair.receive(64, |_, _, _| {}), 1);
+    assert_eq!(enabled(2), 2);
+    // As many as asked for, perhaps more to come: not enabled, so that the caller polls again; and then.
+    for sequence in 0..2 {
+        model
+            .state()
+            .deliver_dqo(0, &frame(64, sequence), true, false, None);
+    }
+    assert_eq!(pair.receive(1, |_, _, _| {}), 1);
+    assert_eq!(enabled(2), 2);
+    assert_eq!(pair.receive(64, |_, _, _| {}), 1);
+    assert_eq!(enabled(2), 3);
+    // Nothing in flight: the transmit queue's is not enabled; a frame told of, it is, once.
+    assert_eq!(pair.reclaim(), 0);
+    assert_eq!(enabled(0), 0);
+    for _ in 0..2 {
+        assert!(pair.transmitter().send(|_| Some(60)));
+        pair.flush();
+    }
+    assert_eq!(enabled(0), 1);
+    // Its completion taken, with the ring not yet said to be read: enabled again, for that.
+    model.state().complete_transmit(0, PACKET, 0);
+    model.state().complete_transmit(0, PACKET, 1);
+    assert_eq!(pair.reclaim(), 2);
+    assert_eq!(enabled(0), 2);
+}
+
+#[test]
+fn says_once_that_its_transmit_queue_ran_out() {
+    let model = device();
+    let mut gvnic = started(&model, 1);
+    let pair = &mut gvnic.pairs[0];
+    model.state().holding = true;
+    while pair.transmitter().send(|_| Some(60)) {}
+    assert!(!pair.transmitter().send(|_| Some(60)));
+    pair.flush();
+    pair.reclaim();
+    pair.reclaim();
+    let said: Vec<_> = model
+        .state()
+        .notes
+        .iter()
+        .filter(|note| note.contains("ran out"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        said,
+        ["queue pair 0's transmit queue ran out of room, of 31 buffers"]
+    );
+}
+
+#[test]
 fn fails_wherever_memory_runs_out_or_a_command_fails() {
     let counting = device();
     counting.state().allocations = Some(usize::MAX);
