@@ -87,6 +87,21 @@ fn connected(stack: &mut Stack, device: &mut Segmenting) -> crate::tcp::SocketId
 }
 
 #[test]
+fn sends_segments_whole_where_the_device_cuts_none_of_their_size() {
+    let mut stack = neighborly_stack();
+    stack.set_segmentation(BURST, false);
+    // A device that cuts segments of 2000 bytes or more, longer than this connection's.
+    stack.set_segmentation_sizes(2_000, 9_728);
+    let mut device = Segmenting::default();
+    let client = connected(&mut stack, &mut device);
+    stack
+        .tcp_write(client, &[&[7; 4096]], 1, &mut device)
+        .unwrap();
+    assert!(device.bursts.is_empty());
+    assert!(device.sent.len() > 2, "{} frames", device.sent.len());
+}
+
+#[test]
 fn hands_bursts_to_a_device_that_segments() {
     let mut stack = neighborly_stack();
     stack.set_segmentation(BURST, false);

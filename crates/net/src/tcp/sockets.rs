@@ -189,6 +189,8 @@ pub struct TcpSockets {
     partition: (u16, u16),
     /// The most one emitted segment carries over a route with smaller segments, over IPv4 and over IPv6 (see `set_burst`).
     burst: [usize; 2],
+    /// The segment sizes the device cuts bursts into, if it limits them (see `set_burst_sizes`).
+    burst_sizes: Option<(usize, usize)>,
     key: [u64; 2],
     /// Connections that had segments to send when the device had no room: they try again when it has.
     blocked: Vec<u32>,
@@ -278,6 +280,11 @@ impl TcpSockets {
     /// Let connections over IPv6 if `ipv6`, or else IPv4, over routes whose segments are smaller than `bytes`, emit segments of up to `bytes`, which the device cuts into segments of the connection's size (TCP segmentation offload; see `Connection::set_burst`). Connections made from then on take it.
     pub fn set_burst(&mut self, bytes: usize, ipv6: bool) {
         self.burst[usize::from(ipv6)] = bytes;
+    }
+
+    /// Let connections send bursts only while their segment size is at least the first of `sizes` and at most the second, as a device requires; or at any, if `None`. Connections made from then on take it.
+    pub fn set_burst_sizes(&mut self, sizes: Option<(usize, usize)>) {
+        self.burst_sizes = sizes;
     }
 
     /// The burst for connections from `local`.
@@ -518,6 +525,7 @@ impl TcpSockets {
         connection.set_timestamp_offset(offset);
         if burst > segment_limit {
             connection.set_burst(burst);
+            connection.set_burst_sizes(self.burst_sizes);
         }
         connection.set_nodelay(socket.settings.nodelay);
         connection.set_keepalive(socket.settings.keepalive, now);
@@ -991,6 +999,7 @@ impl TcpSockets {
         let burst = self.burst(local);
         if burst > segment_limit {
             connection.set_burst(burst);
+            connection.set_burst_sizes(self.burst_sizes);
         }
         connection.set_nodelay(settings.nodelay);
         connection.set_keepalive(settings.keepalive, now);

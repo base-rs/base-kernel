@@ -147,6 +147,8 @@ pub struct Connection {
     segment_limit: usize,
     /// The most to hand over in one emitted segment, for a device that cuts it into segments of `segment_size` (TCP segmentation offload); no more than one segment when zero or smaller.
     burst: usize,
+    /// The segment sizes, at least and at most, the device cuts bursts into, if it limits them: a connection whose segment size is beyond them sends no bursts.
+    burst_sizes: Option<(usize, usize)>,
     send_buffer: VecDeque<u8>,
     /// The send buffer's capacity: `BUFFER`, grown as far as the socket table grants towards `send_wanted`, twice the congestion window, as Linux's `tcp_sndbuf_expand`, so that a window's data can wait for acknowledgment while the next is written.
     send_capacity: usize,
@@ -297,6 +299,7 @@ impl Connection {
             segment_size: segment_limit.min(DEFAULT_SEGMENT_SIZE),
             segment_limit,
             burst: 0,
+            burst_sizes: None,
             send_buffer: VecDeque::new(),
             send_capacity: BUFFER,
             send_wanted: BUFFER,
@@ -448,6 +451,11 @@ impl Connection {
     /// Let one emitted segment carry up to `bytes`, for a device that cuts it into segments of `segment_size` before sending them, each with the same header but its own sequence number, and with PSH and FIN only on the last.
     pub fn set_burst(&mut self, bytes: usize) {
         self.burst = bytes;
+    }
+
+    /// Send bursts only while the connection's segment size is at least the first of `sizes` and at most the second, as the device that cuts them requires; or at any size, if `None`.
+    pub fn set_burst_sizes(&mut self, sizes: Option<(usize, usize)>) {
+        self.burst_sizes = sizes;
     }
 
     /// The size of the segments sent, which an emitted segment longer than it is cut into.
@@ -1767,9 +1775,15 @@ impl Connection {
                         .min(self.congestion_window)
                         .saturating_sub(in_flight)
                 };
-                let mut length = available
-                    .min(allowance)
-                    .min(self.segment_size.max(self.burst));
+                let burst = match self.burst_sizes {
+                    Some((smallest, largest))
+                        if !(smallest..=largest).contains(&self.segment_size) =>
+                    {
+                        0
+                    }
+                    _ => self.burst,
+                };
+                let mut length = available.min(allowance).min(self.segment_size.max(burst));
                 // A burst carries whole segments, and a short one at its end only where that segment would go at once on its own: the last of the data, with no short segment unacknowledged unless Nagle's algorithm is off.
                 let tail = length % self.segment_size;
                 if length > self.segment_size
