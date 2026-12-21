@@ -86,7 +86,15 @@ fn main() -> std::io::Result<()> {
                     let mut reader = scheduler.socket_stream_reader(&connection).expect("reader");
                     let mut writer = scheduler.socket_stream_writer(&connection).expect("writer");
                     let mut buffer = vec![0; 64 * 1024];
-                    'echo: while let Ok(received) = reader.read_into(&mut buffer, &stop).await {
+                    // Why a connection ended otherwise than by its peer's finishing, said, as a reset it draws would not be.
+                    'echo: loop {
+                        let received = match reader.read_into(&mut buffer, &stop).await {
+                            Ok(received) => received,
+                            Err(error) => {
+                                eprintln!("network: a connection's reading failed: {error}");
+                                break;
+                            }
+                        };
                         if received == 0 {
                             let _ = scheduler
                                 .socket_shutdown(&connection, std::net::Shutdown::Write)
@@ -97,7 +105,10 @@ fn main() -> std::io::Result<()> {
                         while sent < received {
                             match writer.write(&buffer[sent..received], &stop).await {
                                 Ok(count) => sent += count,
-                                Err(_) => break 'echo,
+                                Err(error) => {
+                                    eprintln!("network: a connection's writing failed: {error}");
+                                    break 'echo;
+                                }
                             }
                         }
                     }
@@ -118,13 +129,18 @@ fn main() -> std::io::Result<()> {
     // What the network has done, so far: every 30 s, for a run read before it ends, and at the end.
     let report = |when: &str| {
         println!(
-            "network: {when}{} frames received, {} handed between shards, {} datagrams echoed, {} connections echoed, {} dropped.",
+            "network: {when}{} frames received, {} handed between shards, {} datagrams echoed, {} connections echoed, {} dropped, {} TCP resets for no connection.",
             base_kernel_system::network::RECEIVED.load(Ordering::Relaxed),
             base_kernel_system::network::FORWARDED.load(Ordering::Relaxed),
             echoed.load(Ordering::Relaxed),
             connections.load(Ordering::Relaxed),
             (0..base_kernel_system::network::count())
                 .map(|shard| base_kernel_system::network::lock(shard).stack_ref().dropped)
+                .sum::<u64>(),
+            (0..base_kernel_system::network::count())
+                .map(|shard| base_kernel_system::network::lock(shard)
+                    .stack_ref()
+                    .tcp_resets())
                 .sum::<u64>(),
         );
     };

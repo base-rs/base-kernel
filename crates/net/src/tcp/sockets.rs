@@ -196,6 +196,8 @@ pub struct TcpSockets {
     earliest: Option<u64>,
     wakers: Vec<Waker>,
     released: Vec<Owner>,
+    /// Resets sent for segments for no connection.
+    pub(crate) resets: u64,
 }
 
 impl core::fmt::Debug for TcpSockets {
@@ -951,6 +953,7 @@ impl TcpSockets {
                     destination_port: remote.port(),
                     ..reset
                 };
+                self.resets += 1;
                 emit(local, remote, &reset, &[], segment_limit);
             }
         }
