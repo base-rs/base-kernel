@@ -115,24 +115,37 @@ fn main() -> std::io::Result<()> {
         "network: answering, and echoing UDP and TCP on port 7, for {seconds} s, with {} workers.",
         scheduler.worker_count()
     );
+    // What the network has done, so far: every 30 s, for a run read before it ends, and at the end.
+    let report = |when: &str| {
+        println!(
+            "network: {when}{} frames received, {} handed between shards, {} datagrams echoed, {} connections echoed, {} dropped.",
+            base_kernel_system::network::RECEIVED.load(Ordering::Relaxed),
+            base_kernel_system::network::FORWARDED.load(Ordering::Relaxed),
+            echoed.load(Ordering::Relaxed),
+            connections.load(Ordering::Relaxed),
+            (0..base_kernel_system::network::count())
+                .map(|shard| base_kernel_system::network::lock(shard).stack_ref().dropped)
+                .sum::<u64>(),
+        );
+    };
     scheduler.block_on(async {
-        scheduler
-            .sleep(Duration::from_secs(seconds), &never)
-            .await
-            .expect("sleep");
+        let mut elapsed = 0;
+        while elapsed < seconds {
+            let step = (seconds - elapsed).min(30);
+            scheduler
+                .sleep(Duration::from_secs(step), &never)
+                .await
+                .expect("sleep");
+            elapsed += step;
+            if elapsed < seconds {
+                report(&format!("after {elapsed} s, "));
+            }
+        }
         stop.cancel();
         let _ = echo.await;
         let _ = accept.await;
     });
-    println!(
-        "network: {} frames received, {} datagrams echoed, {} connections echoed, {} dropped.",
-        base_kernel_system::network::RECEIVED.load(Ordering::Relaxed),
-        echoed.load(Ordering::Relaxed),
-        connections.load(Ordering::Relaxed),
-        (0..base_kernel_system::network::count())
-            .map(|shard| base_kernel_system::network::lock(shard).stack_ref().dropped)
-            .sum::<u64>(),
-    );
+    report("");
     scheduler.block_on(scheduler.shutdown());
     Ok(())
 }

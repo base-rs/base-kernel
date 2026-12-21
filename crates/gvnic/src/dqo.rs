@@ -130,8 +130,9 @@ struct Receive {
     /// Whether the frame being received spans buffers, and so is dropped to its last.
     dropping: bool,
     resources: Memory,
-    /// Whether a completion has been seen, to say the first.
+    /// Whether a completion has been seen, to say the first; and the reasons frames were dropped for, a bit each, to say the first of each.
     seen: bool,
+    dropped: u8,
 }
 
 /// One transmit and receive queue pair, for one shard of the network.
@@ -199,6 +200,7 @@ impl<H: Hardware> QueuePair<H> {
             dropping: false,
             resources: allocate(crate::queue::RESOURCES)?,
             seen: false,
+            dropped: 0,
         };
         let [transmit_interrupt, receive_interrupt] =
             [placement.transmit_block, placement.receive_block]
@@ -343,15 +345,32 @@ impl<H: Hardware> QueuePair<H> {
             receive.completions.advance();
             receive.head = (receive.head + 1) & (receive.size - 1);
             taken += 1;
-            let Some(posted) = receive
+            let posted = receive
                 .posted
                 .get_mut(usize::from(buffer))
-                .filter(|posted| **posted)
-            else {
+                .filter(|posted| **posted);
+            // Why the frame is dropped, if it is: its buffer not posted, an error, its spanning buffers, or its length.
+            let reason = match (&posted, error, receive.dropping || !end, length > BUFFER) {
+                (None, ..) => Some((0, "names a buffer not posted")),
+                (_, true, ..) => Some((1, "says it has an error")),
+                (_, _, true, _) => Some((2, "spans buffers")),
+                (.., true) => Some((3, "is longer than its buffer")),
+                _ => None,
+            };
+            if let Some((bit, why)) = reason
+                && receive.dropped & (1 << bit) == 0
+            {
+                receive.dropped |= 1 << bit;
+                self.hardware.note(format_args!(
+                    "queue pair {}'s receive completion {why}, and is dropped, the first so: length {length}, flags {flags:#04x}, status {status:#04x}, end {end}, buffer {buffer}",
+                    self.placement.index
+                ));
+            }
+            let Some(posted) = posted else {
                 continue;
             };
             *posted = false;
-            let whole = !receive.dropping && end && !error && length <= BUFFER;
+            let whole = reason.is_none();
             receive.dropping = !end;
             if whole {
                 let buffers = receive.buffers;

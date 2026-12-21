@@ -253,11 +253,11 @@ echo "cloud/gcp.sh: GCE took $(seconds "$created" "$running") s to say the insta
 # COUNT pings, 5 unless `--pings` says, a fifth of a second apart, before anything else: answered from the receive path, which drops replies it has no room for rather than waiting, so that many more than a transmit queue's buffers show it gets them back without a sender waiting for room. At most one in a hundred lost.
 pings() {
 	local output received
-	output=$(ping "$@" -O -c "$pings" -i 0.2 -W 2) || true
+	output=$(ping "$@" -c "$pings" -i 0.2 -W 2) || true
 	echo "$output" | tail -3
-	# Which went unanswered, so that a stall, a run of them, can be told from a lossy path's scattered few.
+	# Which went unanswered, by the replies, so that a stall, a run of them, can be told from a lossy path's scattered few.
 	local unanswered
-	unanswered=$(echo "$output" | grep -o 'no answer yet for icmp_seq=[0-9]*' | cut -d= -f2 | tr '\n' ' ')
+	unanswered=$(echo "$output" | awk -v count="$pings" '/bytes from/ && match($0, /icmp_seq=[0-9]+/) { seen[substr($0, RSTART + 9, RLENGTH - 9)] = 1 } END { for (i = 1; i <= count; i++) if (!(i in seen)) printf "%d ", i }')
 	[ -z "$unanswered" ] || echo "unanswered: $unanswered"
 	received=$(echo "$output" | grep -o '[0-9]* received' | cut -d' ' -f1)
 	[ "${received:-0}" -ge $((pings - pings / 100)) ] || { echo "cloud/gcp.sh: ${received:-0} of $pings pings answered" >&2; exit 1; }

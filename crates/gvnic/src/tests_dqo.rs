@@ -324,6 +324,26 @@ fn drops_frames_with_errors_spanning_buffers_or_naming_none_posted() {
         6
     );
     assert_eq!(received, [frame(64, 4)]);
+    // The first of each reason, said once: the second frame of the spanning one is not.
+    let said: Vec<_> = model
+        .state()
+        .notes
+        .iter()
+        .filter_map(|note| {
+            note.strip_prefix("queue pair 0's receive completion ")?
+                .split_once(", and is dropped")
+                .map(|(why, _)| std::string::String::from(why))
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "says it has an error",
+            "spans buffers",
+            "is longer than its buffer",
+            "names a buffer not posted"
+        ]
+    );
 }
 
 #[test]
