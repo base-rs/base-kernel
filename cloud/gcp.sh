@@ -77,7 +77,7 @@ name="base-kernel-test-$(date +%Y%m%d-%H%M%S)"
 bucket=${bucket:-"gs://$project-images"}
 label=base-kernel-test=true
 
-# What a run left behind: instances and images by their label; firewall rules, the uploaded images' objects, and a dual-stack run's subnets and networks, which have none, by their names. Each kind in turn, though listing or deleting another fails, the objects, which cost, before the networks, which a deletion may leave in use for a while; and, if a deletion failed, saying so, to be run again.
+# What a run left behind: instances and images by their label; firewall rules, the uploaded images' objects, a benchmark's placement policies, and a dual-stack run's subnets and networks, which have none, by their names. Each kind in turn, though listing or deleting another fails, the objects, which cost, before the networks, which a deletion may leave in use for a while; and, if a deletion failed, saying so, to be run again.
 if [ -n "$sweep" ]; then
 	failed=""
 	# Each kind's list, read whole before any is deleted: one that cannot be read, as when the sign-in has lapsed, is a failure too, not a project with nothing left.
@@ -98,6 +98,7 @@ if [ -n "$sweep" ]; then
 	list rules gcloud compute firewall-rules list --filter="name~^base-kernel-test-" --format="value(name)"
 	list subnets gcloud compute networks subnets list --filter="name~^base-kernel-test-" --format="value(name,region.basename())"
 	list networks gcloud compute networks list --filter="name~^base-kernel-test-" --format="value(name)"
+	list policies gcloud compute resource-policies list --filter="name~^base-kernel-test-" --format="value(name,region.basename())"
 	# The bucket may not exist yet, which leaves no objects, and is no failure; but any other failure to read it is. Listing the bucket whole, which succeeds when it is empty, where a pattern matching nothing would fail.
 	objects=""
 	if missing=$(gcloud storage buckets describe "$bucket" --format="value(name)" 2>&1 >/dev/null); then
@@ -121,6 +122,10 @@ if [ -n "$sweep" ]; then
 	for object in $objects; do
 		cloud gcloud storage rm "$object" || failed=yes
 	done
+	# A benchmark's placement policies, once no instance uses them.
+	while read -r policy where; do
+		[ -z "$policy" ] || cloud gcloud compute resource-policies delete "$policy" --region="$where" --quiet </dev/null || failed=yes
+	done <<<"$policies"
 	# A dual-stack run's subnets, and then their networks, once nothing uses them.
 	while read -r subnet where; do
 		[ -z "$subnet" ] || cloud gcloud compute networks subnets delete "$subnet" --region="$where" --quiet </dev/null || failed=yes
