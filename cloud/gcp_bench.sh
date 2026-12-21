@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
+# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
+# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler"
-usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
+dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact
+usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
 	--keep) keep=yes ;;
 	--sweep) sweep=yes ;;
-	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket)
+	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		case "$1" in
 		--machine-type) machine="$2" ;;
@@ -21,6 +21,7 @@ while [ $# -gt 0 ]; do
 		--order) order="$2" ;;
 		--seconds) seconds="$2" ;;
 		--scheduler) scheduler="$2" ;;
+		--placement) placement="$2" ;;
 		--bucket) bucket="gs://${2#gs://}" bucket="${bucket%/}" ;;
 		esac
 		shift
@@ -34,6 +35,10 @@ if [ -n "$sweep" ]; then
 fi
 [ "$seconds" -gt 0 ] 2>/dev/null || { echo "$usage" >&2; exit 2; }
 [ -n "$order" ] || { echo "$usage" >&2; exit 2; }
+case "$placement" in
+compact | none) ;;
+*) echo "$usage" >&2; exit 2 ;;
+esac
 for guest in $order; do
 	case "$guest" in
 	base-kernel | linux) ;;
@@ -91,6 +96,7 @@ cleanup() {
 		done
 		cloud gcloud compute images delete "$name" --quiet || true
 		cloud gcloud compute firewall-rules delete "$name" --quiet || true
+		[ "$placement" = none ] || cloud gcloud compute resource-policies delete "$name" --region="$region" --quiet || true
 		cloud gcloud compute networks subnets delete "$name" --region="$region" --quiet || true
 		cloud gcloud compute networks delete "$name" --quiet || true
 		cloud gcloud storage rm --continue-on-error "$bucket/$name.tar.gz" "$bucket/$name-bench" "$bucket/$name-echo-client" "$bucket/$name-oha" || true
@@ -134,6 +140,11 @@ cloud gcloud compute networks subnets create "$name" --network="$name" --region=
 cloud gcloud compute firewall-rules create "$name" --network="$name" --direction=INGRESS --allow=icmp,tcp:7-8 --source-ranges="$range"
 common=(--zone="$zone" --network-interface="nic-type=GVNIC,subnet=$name,no-address" --labels="$label"
 	--max-run-duration=30m --instance-termination-action=DELETE)
+# A compact placement policy, unless `--placement none`, so that the client and each server are near each other, and their round trips, which decide a lone connection's figures, alike from round to round.
+if [ "$placement" = compact ]; then
+	cloud gcloud compute resource-policies create group-placement "$name" --collocation=collocated --region="$region"
+	common+=(--resource-policies="$name" --maintenance-policy=TERMINATE)
+fi
 
 # The client: each server its metadata names in turn, once it answers on both ports, each measurement's result a short line on the serial port, and a line when the round is done.
 cat >"$directory/client.sh" <<EOF
@@ -223,7 +234,14 @@ for guest in $order; do
 		;;
 	esac
 	address=10.128.0.3
-	[ -n "$dry" ] || address=$(gcloud compute instances describe "$server" --zone="$zone" --format='get(networkInterfaces[0].networkIP)')
+	if [ -z "$dry" ]; then
+		address=$(gcloud compute instances describe "$server" --zone="$zone" --format='get(networkInterfaces[0].networkIP)')
+		# Where GCE put the server, and the client, under the placement policy: how near they are.
+		mkdir -p "$results"
+		for instance in "$name-client" "$server"; do
+			echo "$round $instance $(gcloud compute instances describe "$instance" --zone="$zone" --format='value(resourceStatus.physicalHost)' 2>/dev/null || true)"
+		done >>"$results/$name.hosts"
+	fi
 	cloud gcloud compute instances add-metadata "$name-client" --zone="$zone" --metadata=bench-server="$round $guest $address"
 	if [ -z "$dry" ] && ! wait_for "^bench-round-done $round\b" 900; then
 		echo "cloud/gcp_bench.sh: the client did not finish round $round; its serial output is kept" >&2
