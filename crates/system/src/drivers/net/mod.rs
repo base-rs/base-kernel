@@ -202,7 +202,7 @@ macro_rules! each {
     };
 }
 
-/// What a queue pair has done since it started, as its driver counts it: frames sent, refused for want of room, and completed by the device; and frames received, and dropped.
+/// What a queue pair has done since it started, as its driver counts it: frames written and sent; attempts refused for want of room, which a sender retrying counts again; frames the device completed, whose buffers came back, so that sent less completed is what is in flight or missed; and frames received, and completions or descriptors dropped, of which a frame spanning several counts each.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Statistics {
     pub sent: u64,

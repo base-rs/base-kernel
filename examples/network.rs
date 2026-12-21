@@ -91,7 +91,10 @@ fn main() -> std::io::Result<()> {
                         let received = match reader.read_into(&mut buffer, &stop).await {
                             Ok(received) => received,
                             Err(error) => {
-                                eprintln!("network: a connection's reading failed: {error}");
+                                // Not when the program is ending, which cancels every reading.
+                                if !stop.is_cancelled() {
+                                    eprintln!("network: a connection's reading failed: {error}");
+                                }
                                 break;
                             }
                         };
@@ -106,7 +109,11 @@ fn main() -> std::io::Result<()> {
                             match writer.write(&buffer[sent..received], &stop).await {
                                 Ok(count) => sent += count,
                                 Err(error) => {
-                                    eprintln!("network: a connection's writing failed: {error}");
+                                    if !stop.is_cancelled() {
+                                        eprintln!(
+                                            "network: a connection's writing failed: {error}"
+                                        );
+                                    }
                                     break 'echo;
                                 }
                             }

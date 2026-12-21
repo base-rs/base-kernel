@@ -50,9 +50,13 @@ pub fn init() {
     };
     if let Some((a, b)) = soft_off {
         kprintln!(
-            "base-kernel: power: soft-off writes \\_S5's sleep types {a} and {b} to PM1a's control block {:#x} and PM1b's {:#x}{}",
+            "base-kernel: power: soft-off writes \\_S5's sleep type {a} to PM1a's control block {:#x}{}{}",
             fadt.pm1a_control,
-            fadt.pm1b_control,
+            if fadt.pm1b_control != 0 {
+                alloc::format!(", and {b} to PM1b's {:#x}", fadt.pm1b_control)
+            } else {
+                alloc::string::String::new()
+            },
             if fadt.sleep_control.is_some() {
                 ", or hardware-reduced ACPI's sleep control"
             } else {
