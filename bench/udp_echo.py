@@ -51,7 +51,7 @@ def main():
             number = int.from_bytes(reply[:8], "big")
             # An earlier datagram's reply, come again, or late.
             if len(reply) >= 8 and number < sequence and number in sent:
-                if number in answered:
+                if number in answered or number in late:
                     duplicated.append(number)
                 else:
                     late[number] = time.perf_counter() - sent[number]
@@ -75,7 +75,7 @@ def main():
         while True:
             reply, _ = client.recvfrom(65536)
             number = int.from_bytes(reply[:8], "big")
-            if number in answered:
+            if number in answered or number in late:
                 duplicated.append(number)
             elif number in sent:
                 late[number] = time.perf_counter() - sent[number]

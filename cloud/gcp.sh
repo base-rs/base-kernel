@@ -240,7 +240,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 	fi
 	sleep 0.5
 done
-# And until it answers ten in a row, for up to two minutes more, before it is measured: GCE's network for a new instance on C3 lost several seconds of replies a kernel had sent, having answered once, until about 15 s after it said the instance ran, which no Linux, still booting then, would show.
+# And until it answers ten in a row, for up to two minutes more, before it is measured: on C3, the replies to several seconds of pings were lost, though the kernel had sent them, having answered once, until about 15 s after GCE said the instance ran: GCE's network still settling, it seems, which no Linux, still booting then, would show, though not yet shown to be. Watch how long it takes, which a driver's losing early replies would lengthen.
 settled=""
 if [ -n "$answered" ]; then
 	streak=0
@@ -274,7 +274,7 @@ pings() {
 	local unanswered
 	unanswered=$(echo "$output" | awk -v count="$pings" '/bytes from/ && match($0, /icmp_seq=[0-9]+/) { seen[substr($0, RSTART + 9, RLENGTH - 9)] = 1 } END { for (i = 1; i <= count; i++) if (!(i in seen)) printf "%d ", i }')
 	[ -z "$unanswered" ] || echo "unanswered: $unanswered"
-	received=$(echo "$output" | grep -o '[0-9]* received' | cut -d' ' -f1)
+	received=$(echo "$output" | grep -o '[0-9]* received' | cut -d' ' -f1) || true
 	[ "${received:-0}" -ge $((pings - pings / 100)) ] || { echo "cloud/gcp.sh: ${received:-0} of $pings pings answered" >&2; exit 1; }
 }
 pings "$address"
