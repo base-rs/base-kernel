@@ -9,7 +9,7 @@ use crate::thread::scheduler::Queue;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
-use core::sync::atomic::{AtomicU8, AtomicU64};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
 pub struct Cpu {
@@ -31,6 +31,8 @@ pub struct Cpu {
     pub(crate) interrupted: AtomicU64,
     /// Device vectors that run kernel handlers, which the idle loop acknowledges after running them, rather than their stubs.
     pub(crate) late_eoi: AtomicU64,
+    /// The time the idle loop has spent waiting for work, polling or halted, in nanoseconds: what of the CPU no thread or device used.
+    pub(crate) idle_nanoseconds: AtomicU64,
     /// The thread to wake, or handler to run, for each device vector.
     pub(crate) interrupt_threads:
         Mutex<[Option<crate::interrupt::Target>; crate::interrupt::DEVICE_VECTORS]>,
@@ -61,6 +63,7 @@ pub fn init(apic_ids: Vec<u32>) {
                 interrupts: AtomicU64::new(0),
                 interrupted: AtomicU64::new(0),
                 late_eoi: AtomicU64::new(0),
+                idle_nanoseconds: AtomicU64::new(0),
                 interrupt_threads: Mutex::new([const { None }; crate::interrupt::DEVICE_VECTORS]),
             })
             .collect()
@@ -69,6 +72,14 @@ pub fn init(apic_ids: Vec<u32>) {
 
 pub fn all() -> &'static [Cpu] {
     CPUS.get().map_or(&[], |cpus| cpus)
+}
+
+/// The time every CPU's idle loop has spent waiting for work, polling or halted, in nanoseconds, all told: with `count` and the monotonic clock, how busy the CPUs were over a while.
+pub fn idle_nanoseconds() -> u64 {
+    all()
+        .iter()
+        .map(|cpu| cpu.idle_nanoseconds.load(Ordering::Relaxed))
+        .sum()
 }
 
 pub fn count() -> usize {

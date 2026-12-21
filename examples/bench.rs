@@ -8,7 +8,7 @@
 //!
 //! Arguments: `echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
-//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response.
+//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I}`, the idle time all told and the time now, by the wall clock, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel.
 
 // The shared code serves the Linux guest and ours; on the host, this example builds to a message.
 #![cfg_attr(
@@ -126,8 +126,19 @@ where
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
         {
+            if input[consumed..].starts_with(b"GET /cpu ") {
+                let body = cpu_times();
+                output.extend_from_slice(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                output.extend_from_slice(RESPONSE);
+            }
             consumed += end + 4;
-            output.extend_from_slice(RESPONSE);
         }
         input.copy_within(consumed..filled, 0);
         filled -= consumed;
@@ -177,6 +188,52 @@ where
     let result = serve(scheduler, mode, port).await;
     drop(tasks);
     result
+}
+
+/// The CPUs, the time now by the wall clock, and how long they have been idle all told, in nanoseconds, as JSON.
+fn cpu_times() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let (cpus, idle) = idle_times();
+    format!("{{\"cpus\": {cpus}, \"now_ns\": {now}, \"idle_ns\": {idle}}}")
+}
+
+/// On our kernel, the time the CPUs' idle loops have waited for work, polling or halted.
+#[cfg(target_os = "hermit")]
+fn idle_times() -> (usize, u64) {
+    (
+        base_kernel_system::cpu::count(),
+        base_kernel_system::cpu::idle_nanoseconds(),
+    )
+}
+
+/// On Linux, the idle and I/O-waiting time of `/proc/stat`'s CPUs, in its hundredths of a second.
+#[cfg(target_os = "linux")]
+fn idle_times() -> (usize, u64) {
+    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let field = |line: &str, index: usize| {
+        line.split_whitespace()
+            .nth(index)
+            .and_then(|field| field.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let cpus = stat
+        .lines()
+        .filter(|line| {
+            line.starts_with("cpu") && line.as_bytes().get(3).is_some_and(u8::is_ascii_digit)
+        })
+        .count();
+    let idle = stat
+        .lines()
+        .find(|line| line.starts_with("cpu "))
+        .map_or(0, |line| field(line, 4) + field(line, 5));
+    (cpus, idle * 10_000_000)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "hermit")))]
+fn idle_times() -> (usize, u64) {
+    (0, 0)
 }
 
 async fn serve<S>(scheduler: Arc<S>, mode: Mode, port: u16) -> io::Result<()>

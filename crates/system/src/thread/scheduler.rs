@@ -206,12 +206,21 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                     core::hint::spin_loop();
                 }
                 arch::disable_interrupts();
+                cpu.idle_nanoseconds.fetch_add(
+                    time::monotonic_nanoseconds().saturating_sub(now),
+                    Ordering::Relaxed,
+                );
                 polled = quiet();
                 cpu.idle.store(BUSY, Ordering::SeqCst);
             }
             None => {
                 apic::set_deadline(deadline);
+                let halted = time::monotonic_nanoseconds();
                 arch::wait_for_interrupt();
+                cpu.idle_nanoseconds.fetch_add(
+                    time::monotonic_nanoseconds().saturating_sub(halted),
+                    Ordering::Relaxed,
+                );
                 polled = false;
                 cpu.idle.store(BUSY, Ordering::SeqCst);
             }
