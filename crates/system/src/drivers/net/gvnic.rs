@@ -282,7 +282,6 @@ impl Transmitter<'_> {
         self.0.send_checksummed(start, offset, write)
     }
 
-    /// Never called: the device cuts no segments (see `QueuePair::segmentation`).
     /// Transmit a burst of TCP segments for the device to cut, as `segmentation` describes it. Only for a pair whose `segmentation` is some.
     pub fn send_segmented(
         &mut self,

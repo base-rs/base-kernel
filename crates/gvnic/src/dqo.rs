@@ -684,6 +684,12 @@ impl Transmitter<'_> {
         offset: usize,
         write: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> bool {
+        // The stack gives no others, but a context descriptor's fields would cut them short.
+        debug_assert!(headers < LARGE - BURST, "{headers} bytes of headers");
+        debug_assert!(
+            (SEGMENT_SIZES.0..=SEGMENT_SIZES.1).contains(&size),
+            "segments of {size} bytes"
+        );
         let transmit = &mut *self.transmit;
         let mask = transmit.size - 1;
         let room = mask - (transmit.tail.wrapping_sub(transmit.head) & mask);

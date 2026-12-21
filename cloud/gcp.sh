@@ -300,6 +300,9 @@ check() {
 		mv "$directory/serial.part" "$directory/serial.log" || true
 	return "$status"
 }
+# The TCP segments with bad checksums this host counts meanwhile, which a device's cutting bursts wrongly would make: said at the end, where nstat is.
+csum_errors() { nstat -az TcpInCsumErrors 2>/dev/null | awk '/TcpInCsumErrors/ { print $2 }'; }
+before=$(csum_errors || true)
 check pings "$address"
 check python3 -I bench/udp_echo.py "$address" 200 7 1460
 # 16 MiB in bulk, each way, so that a run uses little of the free tier's egress.
@@ -326,3 +329,5 @@ if [ -n "$ipv6" ]; then
 	check python3 -I bench/udp_echo.py "$address6" 200 7 1460
 	check python3 -I bench/tcp_echo.py "$address6" 7 16
 fi
+after=$(csum_errors || true)
+[ -z "$before" ] || [ -z "$after" ] || echo "cloud/gcp.sh: this host counted $((after - before)) TCP segments with bad checksums during the checks" >&2
