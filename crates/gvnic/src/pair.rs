@@ -9,6 +9,10 @@ use crate::queue::Doorbells;
 use crate::{Error, Hardware, dqo, queue};
 
 /// One transmit and receive queue pair, for one shard of the network.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one pair a shard, whose formats' sizes differ by a few hundred bytes, which boxing would trade for a pointer to follow each frame"
+)]
 pub enum QueuePair<H> {
     Gqi(queue::QueuePair<H>),
     Dqo(dqo::QueuePair<H>),

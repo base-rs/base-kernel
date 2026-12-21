@@ -397,6 +397,7 @@ impl<H: Hardware> QueuePair<H> {
     pub fn statistics(&self) -> crate::Statistics {
         crate::Statistics {
             sent: self.transmit.sent,
+            bursts: 0,
             refused: self.transmit.refused,
             completed: self.transmit.completed,
             received: self.receive.frames,

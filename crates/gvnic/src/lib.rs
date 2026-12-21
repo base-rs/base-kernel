@@ -33,10 +33,12 @@ pub use memory::Memory;
 pub use pair::{QueuePair, Transmitter};
 pub use queue::Doorbells;
 
-/// What a queue pair has done since it started: frames written and sent; attempts refused for want of room, which a sender retrying counts again; frames the device completed, whose buffers came back, so that sent less completed is what is in flight or missed; and frames received, and completions or descriptors dropped, of which a frame spanning several counts each.
+/// What a queue pair has done since it started: frames written and sent, and of them bursts of TCP segments for the device to cut; attempts refused for want of room, which a sender retrying counts again; frames the device completed, whose buffers came back, so that sent less completed is what is in flight or missed; and frames received, and completions or descriptors dropped, of which a frame spanning several counts each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Statistics {
     pub sent: u64,
+    /// Of those sent, bursts of TCP segments for the device to cut.
+    pub bursts: u64,
     pub refused: u64,
     pub completed: u64,
     pub received: u64,

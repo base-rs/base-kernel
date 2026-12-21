@@ -136,8 +136,9 @@ struct Transmit {
     /// Frames the device missed, and re-injected, to say the first, the tenth, the hundredth and so on.
     misses: u64,
     reinjections: u64,
-    /// Frames sent, refused, and completed.
+    /// Frames sent, bursts among them, refused, and completed.
     sent: u64,
+    bursts: u64,
     refused: u64,
     completed: u64,
 }
@@ -221,6 +222,7 @@ impl<H: Hardware> QueuePair<H> {
             misses: 0,
             reinjections: 0,
             sent: 0,
+            bursts: 0,
             refused: 0,
             completed: 0,
         };
@@ -454,6 +456,7 @@ impl<H: Hardware> QueuePair<H> {
     pub fn statistics(&self) -> crate::Statistics {
         crate::Statistics {
             sent: self.transmit.sent,
+            bursts: self.transmit.bursts,
             refused: self.transmit.refused,
             completed: self.transmit.completed,
             received: self.receive.frames,
@@ -751,6 +754,7 @@ impl Transmitter<'_> {
         }
         transmit.pending = true;
         transmit.sent += 1;
+        transmit.bursts += 1;
         true
     }
 }

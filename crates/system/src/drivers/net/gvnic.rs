@@ -200,6 +200,7 @@ impl QueuePair {
         let statistics = self.pair.statistics();
         Some(super::Statistics {
             sent: statistics.sent,
+            bursts: statistics.bursts,
             refused: statistics.refused,
             completed: statistics.completed,
             received: statistics.received,

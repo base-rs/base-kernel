@@ -624,6 +624,7 @@ fn hands_the_device_bursts_to_cut() {
     let tags = (256 - 256 / 32) / 2;
     assert_eq!(bursts, tags / 4);
     assert_eq!(pair.statistics().refused, 1);
+    assert_eq!(pair.statistics().bursts, 1 + bursts as u64);
     // A burst not written takes nothing; one written longer than a large buffer is cut to it; and a checksum beyond the buffer is left.
     model.state().holding = false;
     model.state().complete_transmit(0, PACKET, 300);
