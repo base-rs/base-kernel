@@ -28,6 +28,7 @@ mod tests;
 mod tests_dqo;
 
 pub use description::{Description, Format};
+pub use dqo::{BURST, SEGMENT_SIZES};
 pub use memory::Memory;
 pub use pair::{QueuePair, Transmitter};
 pub use queue::Doorbells;

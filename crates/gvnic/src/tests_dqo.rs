@@ -195,7 +195,7 @@ fn holds_missed_frames_until_re_injected() {
         sent += 1;
         pair.flush();
     }
-    assert!(sent >= 29, "{sent}");
+    assert!(sent >= 24, "{sent}");
     // The ring freed as far as the device has read it, though no buffer.
     assert!(pair.reclaim() >= 1);
     {
@@ -267,8 +267,9 @@ fn sends_no_more_than_its_pool_of_buffers() {
     while pair.transmitter().send(|_| Some(60)) {
         sent += 1;
     }
-    // Half of what the completion queue holds besides descriptor completions.
-    assert_eq!(sent, (256 - 256 / 32) / 2);
+    // Half of what the completion queue holds besides descriptor completions, less a quarter of it, for bursts.
+    let tags = (256 - 256 / 32) / 2;
+    assert_eq!(sent, tags - tags / 4);
 }
 
 #[test]
@@ -484,11 +485,11 @@ fn says_once_that_its_transmit_queue_ran_out() {
         said,
         ["queue pair 0's transmit queue ran out of room, of 31 buffers"]
     );
-    // As many as the ring has room for, two refused, none completed.
+    // As many as the pool of small buffers holds, two refused, none completed.
     let statistics = pair.statistics();
     assert_eq!(
         (statistics.sent, statistics.refused, statistics.completed),
-        (29, 2, 0)
+        (24, 2, 0)
     );
     model.state().complete_transmit(0, PACKET, 0);
     pair.reclaim();
@@ -563,4 +564,83 @@ fn trusts_checksums_the_device_checked_without_error() {
         pair.receive(64, |_, verified, _| seen.push(verified));
         assert_eq!(seen, [verified], "{status:#x} {extensions}");
     }
+}
+
+/// `sum` less `value`, in ones' complement, as the driver takes a burst's length out of its pseudo-header's sum.
+fn less(sum: u16, value: u16) -> u16 {
+    let total = u32::from(sum) + u32::from(!value);
+    ((total & 0xFFFF) + (total >> 16)) as u16
+}
+
+#[test]
+fn hands_the_device_bursts_to_cut() {
+    let ring = Descriptor {
+        transmit_entries: 256,
+        ..descriptor()
+    };
+    let model = Model::new(4, 4, ring.bytes());
+    let mut gvnic = started(&model, 1);
+    let pair = &mut gvnic.pairs[0];
+    assert!(pair.segments());
+    // 20,000 bytes: 54 of headers, the TCP segment from byte 34, its checksum 16 bytes into it, holding the sum of the burst's pseudo-header.
+    let length = 20_000;
+    let sum = 0x1234u16;
+    assert!(
+        pair.transmitter()
+            .send_segmented(54, 1400, 34, 16, |buffer| {
+                for (index, byte) in buffer[..length].iter_mut().enumerate() {
+                    *byte = index as u8;
+                }
+                buffer[50..52].copy_from_slice(&sum.to_be_bytes());
+                Some(length)
+            })
+    );
+    pair.flush();
+    {
+        let state = model.state();
+        let sent = state.sent.last().unwrap();
+        // Its payload, its segments' size, its headers, and two data descriptors, of 16,383 bytes at most each.
+        assert_eq!(sent.segmentation, Some(((length - 54) as u32, 1400, 54, 2)));
+        assert_eq!(sent.frame.len(), length);
+        assert_eq!(sent.frame[100], 100);
+        assert_eq!(sent.frame[19_999], (19_999 % 256) as u8);
+        assert_ne!(sent.flags & (1 << 6), 0, "its checksums completed");
+        // The burst's TCP length taken out of the sum, which the device adds each segment's to.
+        assert_eq!(
+            sent.frame[50..52],
+            less(sum, (length - 34) as u16).to_be_bytes()
+        );
+    }
+    // Completed, its large buffer is free again: as many bursts as large buffers, and then none, until one completes.
+    assert!(pair.reclaim() >= 1);
+    model.state().holding = true;
+    let mut bursts = 0;
+    while pair
+        .transmitter()
+        .send_segmented(54, 1400, 34, 16, |_| Some(3000))
+    {
+        bursts += 1;
+    }
+    let tags = (256 - 256 / 32) / 2;
+    assert_eq!(bursts, tags / 4);
+    assert_eq!(pair.statistics().refused, 1);
+    // A burst not written takes nothing; one written longer than a large buffer is cut to it; and a checksum beyond the buffer is left.
+    model.state().holding = false;
+    model.state().complete_transmit(0, PACKET, 300);
+    let tag = (tags - tags / 4) as u16;
+    model.state().complete_transmit(0, PACKET, tag);
+    pair.reclaim();
+    assert!(
+        pair.transmitter()
+            .send_segmented(54, 1400, 34, 16, |_| None)
+    );
+    assert!(
+        pair.transmitter()
+            .send_segmented(54, 1400, 65_536, 0, |_| Some(70_000))
+    );
+    pair.flush();
+    let state = model.state();
+    let sent = state.sent.last().unwrap();
+    assert_eq!(sent.frame.len(), 65_536);
+    assert_eq!(sent.segmentation, Some((65_536 - 54, 1400, 54, 5)));
 }

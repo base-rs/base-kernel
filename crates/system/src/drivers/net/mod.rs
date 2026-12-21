@@ -150,6 +150,10 @@ pub fn probe(functions: &[Function], pairs: usize) -> Option<Started> {
 }
 
 /// One receive and transmit queue pair of a network device, for one shard of the network, whichever driver's it is.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one pair a shard, whose sizes differ by a few hundred bytes, which boxing would trade for a pointer to follow each frame"
+)]
 pub enum QueuePair {
     #[cfg(feature = "virtio-net")]
     Virtio(virtio::QueuePair),
@@ -244,6 +248,11 @@ impl QueuePair {
     /// The most payload a TCP segment over IPv6 if `ipv6`, or else IPv4, may carry for the device to cut into segments (see `Transmitter::send_segmented`), if it cuts them.
     pub fn segmentation(&self, ipv6: bool) -> Option<usize> {
         each!(self, pair => pair.segmentation(ipv6))
+    }
+
+    /// The segment sizes, at least and at most, the device cuts bursts into, if it limits them.
+    pub fn segmentation_sizes(&self) -> Option<(usize, usize)> {
+        each!(self, pair => pair.segmentation_sizes())
     }
 
     /// Notify the device of frames posted since the last flush.

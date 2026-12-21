@@ -232,6 +232,8 @@ fn sends_no_more_than_its_buffers_hold() {
     let model = device(Descriptor::default());
     let mut gvnic = started(&model, 1);
     let pair = &mut gvnic.pairs[0];
+    // GQI's queues cut no bursts.
+    assert!(!pair.segments());
     model.state().holding = true;
     for _ in 0..8 {
         assert!(pair.transmitter().send(|_| Some(60)));

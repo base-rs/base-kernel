@@ -64,6 +64,8 @@ pub struct Sent {
     pub flags: u8,
     pub checksum: u8,
     pub segment: u8,
+    /// For a DQO burst to cut: its payload's length, its segments' size, the headers each repeats, and its data descriptors.
+    pub segmentation: Option<(u32, u16, u8, usize)>,
 }
 
 /// The device's state, and what the driver did to it.
@@ -387,30 +389,63 @@ impl State {
     fn send_dqo(&mut self, queue: usize, tail: u32) {
         while self.transmit[queue].sent != tail {
             let transmit = self.transmit[queue].clone();
+            let size = u32::from(transmit.size);
             let at = |index: u32| transmit.ring + u64::from(index) * 16;
-            let context = self.read(at(transmit.sent), 16);
+            let mut index = transmit.sent;
+            // A burst's TSO context descriptor first, if it is one: its payload's length, segment size and headers.
+            let mut context = self.read(at(index), 16);
+            let segmentation = (context[8] & 0x1F == 0x05).then(|| {
+                assert_eq!(context[8] & (1 << 5), 1 << 5, "TSO asked for");
+                let total = u32::from_le_bytes(context[0..4].try_into().unwrap()) & 0xFF_FFFF;
+                let mss = u16::from_le_bytes([context[4], context[5]]) & 0x3FFF;
+                (total, mss, context[6])
+            });
+            if segmentation.is_some() {
+                index = (index + 1) % size;
+                context = self.read(at(index), 16);
+            }
             assert_eq!(
                 context[8] & 0x1F,
                 0x04,
                 "a general context descriptor before each frame"
             );
-            let index = (transmit.sent + 1) % u32::from(transmit.size);
-            let descriptor = self.read(at(index), 16);
-            let flags = descriptor[8];
-            assert_eq!(flags & 0x1F, 0x0C, "a packet descriptor");
-            assert_eq!(flags & (1 << 5), 1 << 5, "the frame's end");
-            let address = u64::from_le_bytes(descriptor[0..8].try_into().unwrap());
-            let tag = u16::from_le_bytes([descriptor[12], descriptor[13]]);
-            let length = u16::from_le_bytes([descriptor[14], descriptor[15]]) & 0x3FFF;
-            let frame = self.read(address, usize::from(length));
+            // The data, to the frame's end, each descriptor with the frame's tag.
+            let (mut frame, mut descriptors, mut tag) = (Vec::new(), 0, None);
+            let flags = loop {
+                index = (index + 1) % size;
+                let descriptor = self.read(at(index), 16);
+                let flags = descriptor[8];
+                assert_eq!(flags & 0x1F, 0x0C, "a packet descriptor");
+                let address = u64::from_le_bytes(descriptor[0..8].try_into().unwrap());
+                let this = u16::from_le_bytes([descriptor[12], descriptor[13]]);
+                assert_eq!(*tag.get_or_insert(this), this, "one tag for the frame");
+                let length = u16::from_le_bytes([descriptor[14], descriptor[15]]) & 0x3FFF;
+                frame.extend(self.read(address, usize::from(length)));
+                descriptors += 1;
+                if flags & (1 << 5) != 0 {
+                    break flags;
+                }
+                assert!(
+                    segmentation.is_some(),
+                    "a frame of one descriptor, but a burst"
+                );
+                assert_eq!(
+                    flags & (1 << 7),
+                    0,
+                    "a descriptor completion asked on the last alone"
+                );
+            };
+            let tag = tag.unwrap();
             self.sent.push(Sent {
                 queue: transmit.index,
                 frame,
                 flags,
                 checksum: 0,
                 segment: 0,
+                segmentation: segmentation
+                    .map(|(total, mss, headers)| (total, mss, headers, descriptors)),
             });
-            let next = (index + 1) % u32::from(transmit.size);
+            let next = (index + 1) % size;
             self.transmit[queue].sent = next;
             if !self.holding {
                 self.complete_transmit(queue, 2, tag);
@@ -498,6 +533,7 @@ impl State {
                 flags: bytes[0],
                 checksum: bytes[1],
                 segment: bytes[2],
+                segmentation: None,
             });
             self.transmit[queue].sent += 1;
         }

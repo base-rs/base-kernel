@@ -97,6 +97,11 @@ impl<H: Hardware> QueuePair<H> {
         each!(self, pair => pair.statistics())
     }
 
+    /// Whether the pair cuts bursts of TCP segments (`Transmitter::send_segmented`): DQO's do; GQI's do not yet.
+    pub fn segments(&self) -> bool {
+        matches!(self, Self::Dqo(_))
+    }
+
     /// Ask for an interrupt when frames arrive. Returns `false` if frames arrived already, so the caller must not wait.
     pub fn enable_receive_interrupts(&mut self) -> bool {
         each!(self, pair => pair.enable_receive_interrupts())
@@ -133,6 +138,21 @@ impl Transmitter<'_> {
             Self::Gqi(transmitter) => transmitter.send_checksummed(start, offset, write),
             Self::Dqo(transmitter) => transmitter.post(write, true),
         }
+    }
+
+    /// Transmit a burst of TCP segments, for the device to cut, as `dqo::Transmitter::post_segmented` does. Only for a pair that `segments`.
+    pub fn send_segmented(
+        &mut self,
+        headers: usize,
+        size: usize,
+        start: usize,
+        offset: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        let Self::Dqo(transmitter) = self else {
+            unreachable!("GQI's queue pairs cut no TCP segments")
+        };
+        transmitter.post_segmented(headers, size, start, offset, write)
     }
 
     /// Transmit the frame that `write` writes into the buffer it is given, of 2048 bytes, returning its length; `write` returning `None` sends nothing. Returns `false` if the queue has no room.
