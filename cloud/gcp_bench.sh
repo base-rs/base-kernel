@@ -186,16 +186,18 @@ while true; do
 	result "\$round" "\$guest" ping 200 "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 100, times; print(json.dumps({'p50_us': times[len(times) // 2], 'p99_us': times[len(times) * 99 // 100]}))"
 	for case in "1 64" "64 64" "1 65536" "8 65536"; do
 		set -- \$case
+		# Warmed up first, and then measured alone, so that the client's starting and its connections' setting up are outside the CPUs' sample, as for HTTP.
+		echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 3 >/dev/null 2>&1
 		before=\$(cpu "\$address")
-		output=\$(echo-client client "\$address:7" "\$workers" "\$1" "\$2" 3 "\$seconds" 2>&1 | tail -1)
+		output=\$(echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 "\$seconds" 2>&1 | tail -1)
 		after=\$(cpu "\$address")
-		result "\$round" "\$guest" echo "\${1}x\${2}" "import json, sys; r = json.loads(sys.argv[1]); c = [json.loads(a) for a in sys.argv[2:4]]; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / (c[1]['now_ns'] - c[0]['now_ns']); print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us'], 'busy_cpus': busy, 'cpu_us': busy * 1e6 / r['requests_per_second']}))" "\$output" "\$before" "\$after"
+		result "\$round" "\$guest" echo "\${1}x\${2}" "import json, sys; r = json.loads(sys.argv[1]); c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us'], 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / r['requests_per_second']}))" "\$output" "\$before" "\$after"
 	done
 	oha --no-tui --output-format json -c 64 -z 3s "http://\$address:8/" >/dev/null 2>&1
 	before=\$(cpu "\$address")
 	oha --no-tui --output-format json -c 64 -z "\${seconds}s" "http://\$address:8/" >/tmp/oha.json 2>&1
 	after=\$(cpu "\$address")
-	result "\$round" "\$guest" http 64 "import json, sys; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; c = [json.loads(a) for a in sys.argv[2:4]]; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / (c[1]['now_ns'] - c[0]['now_ns']); rate = r['summary']['requestsPerSec']; print(json.dumps({'requests_per_second': rate, 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'busy_cpus': busy, 'cpu_us': busy * 1e6 / rate}))" "" "\$before" "\$after"
+	result "\$round" "\$guest" http 64 "import json, sys; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; rate = r['summary']['requestsPerSec']; print(json.dumps({'requests_per_second': rate, 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / rate}))" "" "\$before" "\$after"
 	echo "bench-round-done \$round"
 	measured=\$round
 done
@@ -205,6 +207,8 @@ cat >"$directory/linux.sh" <<EOF
 #!/bin/bash
 gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/local/bin/bench
 ulimit -n 65536
+# How Linux idles, which its idle time counts: whether it polls before halting.
+echo "bench-linux: cpuidle driver \$(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null), governor \$(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null)" >/dev/ttyS0
 nohup /usr/local/bin/bench both 7 >/dev/ttyS0 2>&1 &
 EOF
 # The client lasts the run: 10 minutes, and 16 a round at most.
@@ -276,7 +280,7 @@ for line in open(sys.argv[1]):
         row = {"round": int(round_), "guest": guest, "test": test, "case": case,
                "requests_per_second": result.get("requests_per_second"),
                "p50_us": float(result["p50_us"]), "p99_us": float(result["p99_us"]),
-               "busy_cpus": result.get("busy_cpus"), "cpu_us": result.get("cpu_us")}
+               "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us")}
         if test == "echo":
             row["megabytes_per_second"] = row["requests_per_second"] * int(case.split("x")[1]) / 1e6
     except (ValueError, KeyError, TypeError, IndexError):

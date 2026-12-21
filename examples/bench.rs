@@ -8,7 +8,7 @@
 //!
 //! Arguments: `echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
-//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I}`, the idle time all told and the time now, by the wall clock, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel.
+//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel.
 
 // The shared code serves the Linux guest and ours; on the host, this example builds to a message.
 #![cfg_attr(
@@ -190,27 +190,35 @@ where
     result
 }
 
-/// The CPUs, the time now by the wall clock, and how long they have been idle all told, in nanoseconds, as JSON.
+/// The CPUs, the time now by a monotonic clock, how long they have been idle all told, and how long the hypervisor took from them, in nanoseconds, as JSON.
 fn cpu_times() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let (cpus, idle) = idle_times();
-    format!("{{\"cpus\": {cpus}, \"now_ns\": {now}, \"idle_ns\": {idle}}}")
+    let (cpus, now, idle, steal) = idle_times();
+    format!("{{\"cpus\": {cpus}, \"now_ns\": {now}, \"idle_ns\": {idle}, \"steal_ns\": {steal}}}")
 }
 
-/// On our kernel, the time the CPUs' idle loops have waited for work, polling or halted.
+/// On our kernel, the time the CPUs' idle loops have waited for work, polling or halted, which cannot see what the hypervisor takes.
 #[cfg(target_os = "hermit")]
-fn idle_times() -> (usize, u64) {
+fn idle_times() -> (usize, u64, u64, u64) {
     (
         base_kernel_system::cpu::count(),
+        base_kernel_system::time::monotonic_nanoseconds(),
         base_kernel_system::cpu::idle_nanoseconds(),
+        0,
     )
 }
 
-/// On Linux, the idle and I/O-waiting time of `/proc/stat`'s CPUs, in its hundredths of a second.
+/// On Linux, the idle and I/O-waiting time, and the stolen, of `/proc/stat`'s CPUs, in its clock ticks.
 #[cfg(target_os = "linux")]
-fn idle_times() -> (usize, u64) {
+fn idle_times() -> (usize, u64, u64, u64) {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec to write.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    let now = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
+    // SAFETY: No memory is passed.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
     let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let field = |line: &str, index: usize| {
         line.split_whitespace()
@@ -224,16 +232,16 @@ fn idle_times() -> (usize, u64) {
             line.starts_with("cpu") && line.as_bytes().get(3).is_some_and(u8::is_ascii_digit)
         })
         .count();
-    let idle = stat
-        .lines()
-        .find(|line| line.starts_with("cpu "))
-        .map_or(0, |line| field(line, 4) + field(line, 5));
-    (cpus, idle * 10_000_000)
+    let all = stat.lines().find(|line| line.starts_with("cpu "));
+    let idle = all.map_or(0, |line| field(line, 4) + field(line, 5));
+    let steal = all.map_or(0, |line| field(line, 8));
+    let nanoseconds = 1_000_000_000 / ticks;
+    (cpus, now, idle * nanoseconds, steal * nanoseconds)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "hermit")))]
-fn idle_times() -> (usize, u64) {
-    (0, 0)
+fn idle_times() -> (usize, u64, u64, u64) {
+    (0, 0, 0, 0)
 }
 
 async fn serve<S>(scheduler: Arc<S>, mode: Mode, port: u16) -> io::Result<()>

@@ -201,26 +201,21 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                     cpu.enqueued.load(Ordering::Acquire) == enqueued
                         && cpu.interrupts.load(Ordering::Relaxed) == 0
                 };
+                let since = cpu.begin_idle();
                 arch::enable_interrupts();
                 while quiet() && time::monotonic_nanoseconds() < end {
                     core::hint::spin_loop();
                 }
                 arch::disable_interrupts();
-                cpu.idle_nanoseconds.fetch_add(
-                    time::monotonic_nanoseconds().saturating_sub(now),
-                    Ordering::Relaxed,
-                );
+                cpu.end_idle(since);
                 polled = quiet();
                 cpu.idle.store(BUSY, Ordering::SeqCst);
             }
             None => {
                 apic::set_deadline(deadline);
-                let halted = time::monotonic_nanoseconds();
+                let since = cpu.begin_idle();
                 arch::wait_for_interrupt();
-                cpu.idle_nanoseconds.fetch_add(
-                    time::monotonic_nanoseconds().saturating_sub(halted),
-                    Ordering::Relaxed,
-                );
+                cpu.end_idle(since);
                 polled = false;
                 cpu.idle.store(BUSY, Ordering::SeqCst);
             }
