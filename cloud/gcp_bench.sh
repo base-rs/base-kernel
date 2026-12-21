@@ -186,7 +186,7 @@ while true; do
 	result "\$round" "\$guest" ping 200 "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 100, times; print(json.dumps({'p50_us': times[len(times) // 2], 'p99_us': times[len(times) * 99 // 100]}))"
 	for case in "1 64" "64 64" "1 65536" "8 65536"; do
 		set -- \$case
-		# Warmed up first, and then measured alone, so that the client's starting and its connections' setting up are outside the CPUs' sample, as for HTTP.
+		# Warmed up first, and then measured alone, so that the warming up is outside the CPUs' sample, as for HTTP; the measuring client's own starting and connecting are in it, a little of it, for either kernel.
 		echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 3 >/dev/null 2>&1
 		before=\$(cpu "\$address")
 		output=\$(echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 "\$seconds" 2>&1 | tail -1)
