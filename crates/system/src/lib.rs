@@ -182,14 +182,17 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
         // No owner polls the shards before the program starts: poll them all, since the device chooses which queue receives the server's replies.
         let deadline = time::monotonic_nanoseconds() + DHCP_WAIT;
         let mut wakers = alloc::vec::Vec::new();
-        // Each queue pair's interrupt, armed as an owner arms it before it waits, once a poll finds nothing: gVNIC's DQO device writes completions back only while it is, after the first, which disarms it. Not yet routed, the interrupt only pends.
-        let mut armed = alloc::vec![false; network::count()];
+        // Each queue pair's interrupt, armed as an owner arms it before it waits, once a poll finds nothing: gVNIC's DQO device writes completions back only while it is, after the first, which disarms it. Routed first, to this CPU, recording it only, since gVNIC's interrupts fired into a masked entry and armed again were not delivered once routed; a pair whose interrupts cannot be is never armed.
+        let routed: alloc::vec::Vec<bool> = (0..network::count())
+            .map(|index| network::with(index, network::Shard::route_to_recorder))
+            .collect();
+        let mut armed = alloc::vec![false; routed.len()];
         while network::lease().is_none() && time::monotonic_nanoseconds() < deadline {
-            for (index, armed) in armed.iter_mut().enumerate() {
+            for index in 0..routed.len() {
                 if network::poll(index, &mut wakers) {
-                    *armed = false;
-                } else if !*armed {
-                    *armed = network::with(index, network::Shard::prepare_wait);
+                    armed[index] = false;
+                } else if routed[index] && !armed[index] {
+                    armed[index] = network::with(index, network::Shard::prepare_wait);
                 }
             }
             wakers.clear();

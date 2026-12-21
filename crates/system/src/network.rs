@@ -668,6 +668,27 @@ impl Shard {
         false
     }
 
+    /// Before the shard has an owner, take its queue pair's interrupts on this CPU, recording them only, so that they can be armed as the shard is polled, without firing into masked MSI-X entries. Returns whether they are routed, as they need not be without a device, or with no vector free.
+    pub fn route_to_recorder(&mut self) -> bool {
+        let Some(device) = &self.device else {
+            return false;
+        };
+        if self.registration.is_some() {
+            return true;
+        }
+        let Some(registration) = interrupt::register_recorder(cpu::current().index) else {
+            return false;
+        };
+        if device
+            .route_interrupts(registration.apic_id, registration.vector)
+            .is_err()
+        {
+            return false;
+        }
+        self.registration = Some(registration);
+        true
+    }
+
     /// Become the shard's owner: its queue pair's interrupts wake the running thread, on the running thread's CPU.
     pub fn enter(&mut self) -> Result<(), &'static str> {
         // Only an owner that takes the queue pair's interrupts is one: senders wait for transmit interrupts only when there is one.
