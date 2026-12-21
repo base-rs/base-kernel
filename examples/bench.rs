@@ -6,7 +6,7 @@
 //! - Our kernel: `NativeScheduler<KernelSelector>`, booted directly. The Hermit proof of concept ran here as `NativeScheduler<HermitSelector>`; see `context/hermit.md`.
 //! - Linux: `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs. As process 1 it mounts `/dev`, loads the virtio network driver and configures the interface itself.
 //!
-//! Arguments: `echo|http PORT [ADDRESS/PREFIX]`. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
+//! Arguments: `echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
 //! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response.
 
@@ -40,8 +40,8 @@ enum Mode {
 }
 
 struct Arguments {
-    mode: Mode,
-    port: u16,
+    /// What to serve, and on which port: one mode, or, for `both`, echo and then HTTP on the next port.
+    servers: Vec<(Mode, u16)>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     address: Option<String>,
 }
@@ -52,19 +52,26 @@ fn arguments() -> io::Result<Arguments> {
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_owned());
     let start = arguments
         .iter()
-        .position(|argument| argument == "echo" || argument == "http")
-        .ok_or_else(|| invalid("usage: echo|http PORT [ADDRESS/PREFIX]"))?;
-    let mode = match arguments[start].as_str() {
-        "echo" => Mode::Echo,
-        _ => Mode::Http,
-    };
-    let port = arguments
+        .position(|argument| matches!(argument.as_str(), "echo" | "http" | "both"))
+        .ok_or_else(|| invalid("usage: echo|http|both PORT [ADDRESS/PREFIX]"))?;
+    let port: u16 = arguments
         .get(start + 1)
         .and_then(|port| port.parse().ok())
         .ok_or_else(|| invalid("expected a port"))?;
+    let servers = match arguments[start].as_str() {
+        "echo" => vec![(Mode::Echo, port)],
+        "http" => vec![(Mode::Http, port)],
+        _ => vec![
+            (Mode::Echo, port),
+            (
+                Mode::Http,
+                port.checked_add(1)
+                    .ok_or_else(|| invalid("expected a port below 65535"))?,
+            ),
+        ],
+    };
     Ok(Arguments {
-        mode,
-        port,
+        servers,
         address: arguments.get(start + 2).cloned(),
     })
 }
@@ -130,6 +137,44 @@ where
         }
         output.clear();
     }
+}
+
+/// Serve each of `servers`, each but the last in a task of its own, whose handle is kept while the last serves.
+async fn serve_all<S>(scheduler: Arc<S>, servers: Vec<(Mode, u16)>) -> io::Result<()>
+where
+    S: SocketOpen
+        + SocketBind
+        + SocketListen
+        + SocketAccept
+        + SocketClose
+        + SocketSetOption<TcpNoDelay>
+        + SocketStreamReading
+        + SocketStreamWriting
+        + Spawn
+        + Send
+        + Sync
+        + 'static,
+    S::Socket: Send + Sync + 'static,
+{
+    let Some((&(mode, port), others)) = servers.split_last() else {
+        return Ok(());
+    };
+    let mut tasks = Vec::new();
+    for &(mode, port) in others {
+        let task_scheduler = scheduler.clone();
+        tasks.push(
+            scheduler
+                .spawn(async move {
+                    if let Err(error) = serve(task_scheduler, mode, port).await {
+                        eprintln!("bench: serving {mode:?} on port {port} failed: {error}");
+                    }
+                })
+                .map_err(io::Error::other)?,
+        );
+    }
+    let result = serve(scheduler, mode, port).await;
+    drop(tasks);
+    result
 }
 
 async fn serve<S>(scheduler: Arc<S>, mode: Mode, port: u16) -> io::Result<()>
@@ -215,7 +260,7 @@ fn main() -> io::Result<()> {
         },
     )?);
     println!("bench: {workers} workers over io_uring");
-    scheduler.block_on(serve(scheduler.clone(), arguments.mode, arguments.port))
+    scheduler.block_on(serve_all(scheduler.clone(), arguments.servers))
 }
 
 #[cfg(target_os = "hermit")]
@@ -229,7 +274,7 @@ fn main() -> io::Result<()> {
         },
     )?);
     println!("bench: {workers} workers over base-kernel");
-    scheduler.block_on(serve(scheduler.clone(), arguments.mode, arguments.port))
+    scheduler.block_on(serve_all(scheduler.clone(), arguments.servers))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "hermit")))]
