@@ -375,6 +375,19 @@ Then a benchmark on GCE itself, from a client in the same zone, so that the path
 
 They put the two within a fifth of each other everywhere, but not yet apart: a lone connection's figures are its round trip, which tens of microseconds of placement decide, and the others' differences, of 4% to 11%, are within what two placements may differ by. That Linux's segmentation offload, which ours lacks, is behind its lead in bulk is a guess still.
 
+Measured so, from one client in three rounds, our kernel, Linux and our kernel again, each 10 s after 3 s of warming up:
+
+| Test | base-kernel, round 1 | Linux, round 2 | base-kernel, round 3 |
+|---|---|---|---|
+| ping, 200 10 ms apart | p50 91 µs, p99 134 µs | 110 µs, 340 µs | 99 µs, 158 µs |
+| echo, 1 connection, 64 B | 18,962 requests/s, 50 µs, 90 µs | 15,908, 61 µs, 100 µs | 19,422, 49 µs, 85 µs |
+| echo, 64 connections, 64 B | 485,466, 127 µs, 241 µs | 465,832, 133 µs, 240 µs | 487,397, 127 µs, 242 µs |
+| echo, 1 connection, 64 KiB | 494 MB/s each way, 127 µs, 197 µs | 431 MB/s, 148 µs, 209 µs | 504 MB/s, 124 µs, 187 µs |
+| echo, 8 connections, 64 KiB | 1,860 MB/s, 274 µs, 520 µs | 1,949 MB/s, 236 µs, 638 µs | 1,946 MB/s, 243 µs, 607 µs |
+| HTTP, 64 connections | 467,306 requests/s, 132 µs, 217 µs | 463,678, 133 µs, 221 µs | 472,130, 131 µs, 202 µs |
+
+Its two rounds agree within 5%, so the drift over a run is small. A lone connection's exchanges are a fifth faster than Linux's, beyond the network's round trip, which ping puts close for both, and bulk over one connection 15% faster; under load, with 64 connections or 8 in bulk, the three are within 4% of each other, near what the client gives: the n2-standard-8's 16 Gbps leaves at about 1,950 MB/s, which every server reached in bulk, and its echo client and oha may bound the rest. The servers' own limits, and what segmentation offload saves, need a client that is not the bound: more of the quota, or servers held to fewer workers.
+
 ## Testing
 
 - `base-kernel-net` on the host: unit tests per protocol, recorded packet traces replayed through the TCP state machine, and fuzzing of every parser.
