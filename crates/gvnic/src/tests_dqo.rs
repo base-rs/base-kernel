@@ -225,6 +225,26 @@ fn holds_missed_frames_until_re_injected() {
         state.complete_transmit(0, DESCRIPTOR, read);
     }
     assert!(pair.reclaim() <= 1);
+    // Seven more missed, ten in all: the first and the tenth said, and the first re-injection.
+    for tag in 3..10 {
+        model.state().complete_transmit(0, MISS, tag);
+    }
+    pair.reclaim();
+    let said: Vec<_> = model
+        .state()
+        .notes
+        .iter()
+        .filter(|note| note.contains("'s device has"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "queue pair 0's device has missed 1 frame, the last with tag 0x0",
+            "queue pair 0's device has re-injected 1 frame, the last with tag 0x0",
+            "queue pair 0's device has missed 10 frames, the last with tag 0x9",
+        ]
+    );
     // A frame not written takes nothing; one written too long is cut to its buffer.
     assert!(pair.transmitter().send(|_| None));
     assert!(pair.transmitter().send(|_| Some(3000)));

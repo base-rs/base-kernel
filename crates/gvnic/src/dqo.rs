@@ -113,6 +113,9 @@ struct Transmit {
     /// Whether the pool or the ring has run out of room, and whether that has been said.
     ran_out: bool,
     said_ran_out: bool,
+    /// Frames the device missed, and re-injected, to say the first, the tenth, the hundredth and so on.
+    misses: u64,
+    reinjections: u64,
 }
 
 struct Receive {
@@ -183,6 +186,8 @@ impl<H: Hardware> QueuePair<H> {
             seen: 0,
             ran_out: false,
             said_ran_out: false,
+            misses: 0,
+            reinjections: 0,
         };
         let receive = Receive {
             queue: allocate(receive as usize * BUFFER_DESCRIPTOR)?,
@@ -462,6 +467,27 @@ impl<H: Hardware> QueuePair<H> {
                 MISS => transmit.miss(value),
                 PACKET_COMPLETION | REINJECTION => count += usize::from(transmit.complete(value)),
                 _ => {}
+            }
+            // Missed frames, which the device's fast path did not send, and those it re-injected, which it did after all: the first, the tenth, the hundredth and so on.
+            let counted = match kind {
+                PACKET_COMPLETION if value & MISS_TAG != 0 => {
+                    Some(("missed", &mut transmit.misses))
+                }
+                MISS => Some(("missed", &mut transmit.misses)),
+                REINJECTION => Some(("re-injected", &mut transmit.reinjections)),
+                _ => None,
+            };
+            if let Some((what, counter)) = counted {
+                *counter += 1;
+                let number = *counter;
+                if number == 10u64.pow(number.ilog10()) {
+                    self.hardware.note(format_args!(
+                        "queue pair {}'s device has {what} {number} frame{}, the last with tag {:#x}",
+                        self.placement.index,
+                        if number == 1 { "" } else { "s" },
+                        value & !MISS_TAG
+                    ));
+                }
             }
         }
         if taken {
