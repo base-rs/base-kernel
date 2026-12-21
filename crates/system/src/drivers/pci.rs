@@ -265,7 +265,7 @@ impl Msix {
         unsafe { write_volatile((self.table + u64::from(entry) * 16 + 12) as *mut u32, 1) };
     }
 
-    /// Deliver entry `entry` as `vector` to the CPU with this APIC ID, and unmask it.
+    /// Deliver entry `entry` as `vector` to the CPU with this APIC ID, and unmask it: masked while its message changes, so that an entry routed before is not sent half-changed.
     pub fn route(&self, entry: u16, apic_id: u32, vector: u8) -> Result<(), &'static str> {
         if entry >= self.entries {
             return Err("no such MSI-X entry");
@@ -274,6 +274,7 @@ impl Msix {
             return Err("MSI-X cannot address APIC IDs above 255 without interrupt remapping");
         }
         let address = self.table + u64::from(entry) * 16;
+        self.mask(entry);
         // SAFETY: As for `mask`: the message's address, its upper address, its data, then the vector control.
         unsafe {
             write_volatile(address as *mut u32, 0xFEE0_0000u32 | (apic_id << 12));

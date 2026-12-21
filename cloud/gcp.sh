@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--ipv6] [--gvnic] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]
+# Boot an image on Google Compute Engine, and check it from here: cloud/gcp.sh [--dry-run] [--keep] [--ipv6] [--gvnic] [--bucket NAME] [--machine-type TYPE [--any-machine]] [--pings COUNT] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, for GCP alone (`platform-gce`, unless BASE_KERNEL_FEATURES gives cargo other arguments), make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, from here, ping it and echo UDP and TCP through it. With `--ipv6`, the instance is on a network of the run's own, with a dual-stack subnet, IPv4 and an external IPv6 range, and a second firewall rule admitting this host's IPv6 address alone, and is checked over IPv6 too, at the address GCE's DHCPv6 leases it; the network, subnet and rule are deleted with the rest. With `--gvnic`, the image says it supports gVNIC, and the instance has it, Google's own NIC, instead of virtio-net. Everything made, but the bucket, is deleted at the end, unless `--keep`; the instance's serial output, the firmware's and the kernel's, is kept first, as it stands then, or else as it was when the program answered, in the target directory's `cloud/gcp/INSTANCE.serial.log` (`target/`, unless CARGO_TARGET_DIR moves it), and nothing failing there keeps the rest from being deleted. With `--dry-run`, print the `gcloud` commands, making nothing.
+# With `gcloud` signed in, and a project and zone set (`gcloud config set project …`, `gcloud config set compute/zone …`): build the `network` example for release, for GCP alone (`platform-gce`, unless BASE_KERNEL_FEATURES gives cargo other arguments), make a disk image that boots it through UEFI (crates/boot, crates/image), sized in whole GiB and packed as GCP imports one (`disk.raw` in a sparse GNU tar, gzipped), upload it to a bucket of the project's (`PROJECT-images`, or `--bucket NAME`, made if missing; bucket names are global, so the project's ID keeps the default its own), make an image of it for UEFI, and boot an instance of it, e2-micro by default, on a 10 GB standard persistent disk, both of which GCP's free tier covers in us-central1, us-east1 and us-west1 (a warning says so elsewhere), though not the external IPv4 address beyond an hour a month, about $0.005 an hour, the image's storage while it exists, or egress beyond 1 GB a month, of which a run uses about 20 MB; with virtio-net, whose serial port's output GCE keeps, behind a firewall rule that admits this host's address alone. Then read its serial output until the program answers, and, once it has answered ten pings in a row, ping it and echo UDP and TCP through it. With `--ipv6`, the instance is on a network of the run's own, with a dual-stack subnet, IPv4 and an external IPv6 range, and a second firewall rule admitting this host's IPv6 address alone, and is checked over IPv6 too, at the address GCE's DHCPv6 leases it; the network, subnet and rule are deleted with the rest. With `--gvnic`, the image says it supports gVNIC, and the instance has it, Google's own NIC, instead of virtio-net. Everything made, but the bucket, is deleted at the end, unless `--keep`; the instance's serial output, the firmware's and the kernel's, is kept first, as it stands then, or else as it was when the program answered, in the target directory's `cloud/gcp/INSTANCE.serial.log` (`target/`, unless CARGO_TARGET_DIR moves it), and nothing failing there keeps the rest from being deleted. With `--pings COUNT`, it is pinged COUNT times, not 5, over each family, before the echoes. With `--dry-run`, print the `gcloud` commands, making nothing.
 #
 # So that nothing runs up a bill: the instance deletes itself after 30 minutes, whatever becomes of this script (`--max-run-duration`); everything made is named `base-kernel-test-…`, and the images and instances labelled `base-kernel-test=true`, so that `--sweep` finds and deletes what a failed run left; and machine types other than e2's small ones need `--any-machine`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" any="" ipv6="" gvnic="" machine=e2-micro bucket="" created=""
-usage="usage: cloud/gcp.sh [--dry-run] [--keep] [--ipv6] [--gvnic] [--bucket NAME] [--machine-type TYPE [--any-machine]] | --sweep [--dry-run] [--bucket NAME]"
+dry="" keep="" sweep="" any="" ipv6="" gvnic="" machine=e2-micro bucket="" created="" pings=5
+usage="usage: cloud/gcp.sh [--dry-run] [--keep] [--ipv6] [--gvnic] [--bucket NAME] [--machine-type TYPE [--any-machine]] [--pings COUNT] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
@@ -19,6 +19,11 @@ while [ $# -gt 0 ]; do
 	--machine-type)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		machine="$2"
+		shift
+		;;
+	--pings)
+		[ $# -ge 2 ] && [ "$2" -gt 0 ] 2>/dev/null || { echo "$usage" >&2; exit 2; }
+		pings="$2"
 		shift
 		;;
 	--bucket)
@@ -235,6 +240,21 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 	fi
 	sleep 0.5
 done
+# And until it answers ten in a row, for up to two minutes more, before it is measured: on C3, the replies to several seconds of pings were lost, though the kernel had sent them, having answered once, until about 15 s after GCE said the instance ran: GCE's network still settling, it seems, which no Linux, still booting then, would show, though not yet shown to be. Watch how long it takes, which a driver's losing early replies would lengthen.
+settled=""
+if [ -n "$answered" ]; then
+	streak=0
+	deadline=$((SECONDS + 120))
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		if ping -c 1 -W 1 "$address" >/dev/null 2>&1; then
+			streak=$((streak + 1))
+			[ "$streak" -lt 10 ] || { settled=$(date +%s.%N); break; }
+			sleep 0.2
+		else
+			streak=0
+		fi
+	done
+fi
 # Its serial output, until the program answers.
 for _ in $(seq 1 60); do
 	gcloud compute instances get-serial-port-output "$name" --zone="$zone" >"$directory/serial.log" 2>/dev/null || true
@@ -244,8 +264,20 @@ done
 grep -a "base-kernel" "$directory/serial.log" >&2 || true
 grep -q "answering" "$directory/serial.log" || { echo "cloud/gcp.sh: the program did not answer" >&2; exit 1; }
 seconds() { awk -v from="$1" -v to="$2" 'BEGIN { printf "%.1f", to - from }'; }
-echo "cloud/gcp.sh: GCE took $(seconds "$created" "$running") s to say the instance runs; it answered pings $([ -n "$answered" ] && echo "$(seconds "$running" "$answered") s later" || echo "not within five minutes"); $(grep -ao "starting the program, [0-9.]* s after the machine started, [0-9.]* s after the kernel was entered" "$directory/serial.log" | head -1)" >&2
-ping -c 5 -i 0.5 -W 2 "$address"
+echo "cloud/gcp.sh: GCE took $(seconds "$created" "$running") s to say the instance runs; it answered pings $([ -n "$answered" ] && echo "$(seconds "$running" "$answered") s later" || echo "not within five minutes"), $([ -n "$settled" ] && echo "ten in a row $(seconds "$running" "$settled") s after it ran" || echo "never ten in a row"); $(grep -ao "starting the program, [0-9.]* s after the machine started, [0-9.]* s after the kernel was entered" "$directory/serial.log" | head -1)" >&2
+# COUNT pings, 5 unless `--pings` says, a fifth of a second apart, before anything else: answered from the receive path, which drops replies it has no room for rather than waiting, so that many more than a transmit queue's buffers show it gets them back without a sender waiting for room. At most one in a hundred lost.
+pings() {
+	local output received
+	output=$(ping "$@" -c "$pings" -i 0.2 -W 2) || true
+	echo "$output" | tail -3
+	# Which went unanswered, by the replies, so that a stall, a run of them, can be told from a lossy path's scattered few.
+	local unanswered
+	unanswered=$(echo "$output" | awk -v count="$pings" '/bytes from/ && match($0, /icmp_seq=[0-9]+/) { seen[substr($0, RSTART + 9, RLENGTH - 9)] = 1 } END { for (i = 1; i <= count; i++) if (!(i in seen)) printf "%d ", i }')
+	[ -z "$unanswered" ] || echo "unanswered: $unanswered"
+	received=$(echo "$output" | grep -o '[0-9]* received' | cut -d' ' -f1) || true
+	[ "${received:-0}" -ge $((pings - pings / 100)) ] || { echo "cloud/gcp.sh: ${received:-0} of $pings pings answered" >&2; exit 1; }
+}
+pings "$address"
 python3 -I bench/udp_echo.py "$address" 200 7 1460
 # 16 MiB in bulk, each way, so that a run uses little of the free tier's egress.
 python3 -I bench/tcp_echo.py "$address" 7 16
@@ -267,7 +299,7 @@ if [ -n "$ipv6" ]; then
 	done
 	gcloud compute instances get-serial-port-output "$name" --zone="$zone" 2>/dev/null | grep -a "network IPv6" >&2 || true
 	[ -n "$answered6" ] || { echo "cloud/gcp.sh: $address6 did not answer pings within two minutes" >&2; exit 1; }
-	ping -6 -c 5 -i 0.5 -W 2 "$address6"
+	pings -6 "$address6"
 	python3 -I bench/udp_echo.py "$address6" 200 7 1460
 	python3 -I bench/tcp_echo.py "$address6" 7 16
 fi

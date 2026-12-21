@@ -102,7 +102,7 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
 }
 
 /// Nanoseconds, shown as seconds to the millisecond.
-struct Seconds(u64);
+pub(crate) struct Seconds(pub(crate) u64);
 
 impl core::fmt::Display for Seconds {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -174,15 +174,26 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     );
     #[cfg(feature = "ipv4")]
     let dhcp = configuration.ipv4 == Ipv4::Dhcp;
+    #[cfg(feature = "ipv4")]
+    network::TRACING_DHCP.store(dhcp, core::sync::atomic::Ordering::Relaxed);
     network::init(Some((pairs, mac, configuration)));
     #[cfg(feature = "ipv4")]
     if dhcp {
-        // No owner polls the shards before the program starts: poll them all, since the device chooses which queue receives the server's broadcasts.
+        // No owner polls the shards before the program starts: poll them all, since the device chooses which queue receives the server's replies.
         let deadline = time::monotonic_nanoseconds() + DHCP_WAIT;
         let mut wakers = alloc::vec::Vec::new();
+        // Each queue pair's interrupt, armed as an owner arms it before it waits, once a poll finds nothing: gVNIC's DQO device writes completions back only while it is, after the first, which disarms it. Routed first, to this CPU, recording it only, since gVNIC's interrupts fired into a masked entry and armed again were not delivered once routed; a pair whose interrupts cannot be is never armed.
+        let routed: alloc::vec::Vec<bool> = (0..network::count())
+            .map(|index| network::with(index, network::Shard::route_to_recorder))
+            .collect();
+        let mut armed = alloc::vec![false; routed.len()];
         while network::lease().is_none() && time::monotonic_nanoseconds() < deadline {
-            for index in 0..network::count() {
-                network::poll(index, &mut wakers);
+            for index in 0..routed.len() {
+                if network::poll(index, &mut wakers) {
+                    armed[index] = false;
+                } else if routed[index] && !armed[index] {
+                    armed[index] = network::with(index, network::Shard::prepare_wait);
+                }
             }
             wakers.clear();
             core::hint::spin_loop();

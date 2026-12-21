@@ -28,6 +28,8 @@ pub struct Registration {
 pub(crate) enum Target {
     Wake(Arc<Thread>),
     Run(fn()),
+    /// Nothing, but that it was raised.
+    Record,
 }
 
 /// Allocate a device vector on `thread`'s CPU that wakes `thread`. Returns `None` if that CPU's vectors are all in use.
@@ -39,6 +41,11 @@ pub fn register(thread: Arc<Thread>) -> Option<Registration> {
 /// Allocate a device vector on CPU `index` that runs `handler` in its idle loop, with interrupts disabled, and is acknowledged only once it has run, so that the handler can quiet a level-triggered source first. Returns `None` if that CPU's vectors are all in use. Keep the registration for as long as the device may interrupt.
 pub fn register_handler(index: usize, handler: fn()) -> Option<Registration> {
     allocate(index, Target::Run(handler))
+}
+
+/// Allocate a device vector on CPU `index` that does nothing but record that it was raised: for a device's interrupts to be delivered to until a thread takes them, rather than left pending in masked MSI-X entries, which a device may not deliver once routed. Returns `None` if that CPU's vectors are all in use.
+pub fn register_recorder(index: usize) -> Option<Registration> {
+    allocate(index, Target::Record)
 }
 
 fn allocate(index: usize, target: Target) -> Option<Registration> {
@@ -90,7 +97,7 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
             match &registered[slot] {
                 Some(Target::Wake(thread)) => threads.push(thread.clone()),
                 Some(Target::Run(handler)) => handlers.push(*handler),
-                None => {}
+                Some(Target::Record) | None => {}
             }
         }
     }

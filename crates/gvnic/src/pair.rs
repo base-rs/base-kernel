@@ -1,0 +1,140 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! A queue pair and its transmitter, of the queue format the device uses: GQI's (`queue`) or DQO's (`dqo`), dispatched to whichever it is.
+
+use crate::admin::AdminQueue;
+use crate::memory::Memory;
+use crate::queue::Doorbells;
+use crate::{Error, Hardware, dqo, queue};
+
+/// One transmit and receive queue pair, for one shard of the network.
+pub enum QueuePair<H> {
+    Gqi(queue::QueuePair<H>),
+    Dqo(dqo::QueuePair<H>),
+}
+
+/// Writes frames to a queue pair's transmit queue; the device is told of them at `QueuePair::flush`.
+pub enum Transmitter<'a> {
+    Gqi(queue::Transmitter<'a>),
+    Dqo(dqo::Transmitter<'a>),
+}
+
+/// `$body` for the format's own pair or transmitter.
+macro_rules! each {
+    ($value:expr, $inner:ident => $body:expr) => {
+        match $value {
+            Self::Gqi($inner) => $body,
+            Self::Dqo($inner) => $body,
+        }
+    };
+}
+
+impl<H: Hardware> QueuePair<H> {
+    /// Create the transmit queue; a GQI one's counter is one of the device's `count` in `counters`.
+    pub(crate) fn create_transmit(
+        &mut self,
+        admin: &mut AdminQueue,
+        counters: &Memory,
+        count: u16,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Gqi(pair) => pair.create_transmit(admin, counters, count),
+            Self::Dqo(pair) => pair.create_transmit(admin),
+        }
+    }
+
+    pub(crate) fn create_receive(&mut self, admin: &mut AdminQueue) -> Result<(), Error> {
+        each!(self, pair => pair.create_receive(admin))
+    }
+
+    /// The MSI-X entries the pair raises: its transmit queue's notification block's, and its receive queue's.
+    pub fn entries(&self) -> [u16; 2] {
+        each!(self, pair => pair.entries())
+    }
+
+    /// The doorbells the pair rings, and, for GQI, its transmit queue's counter.
+    pub fn doorbells(&self) -> Doorbells {
+        each!(self, pair => pair.doorbells())
+    }
+
+    /// Hand up to `limit` received frames to `handle`, with whether their checksums need no verifying, which GQI's device never says, and a transmitter for any answers. Returns how many descriptors or completions were taken.
+    pub fn receive(
+        &mut self,
+        limit: usize,
+        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
+    ) -> usize {
+        match self {
+            Self::Gqi(pair) => pair.receive(limit, |frame, transmitter| {
+                handle(frame, false, Transmitter::Gqi(transmitter))
+            }),
+            Self::Dqo(pair) => pair.receive(limit, |frame, verified, transmitter| {
+                handle(frame, verified, Transmitter::Dqo(transmitter))
+            }),
+        }
+    }
+
+    /// A transmitter, for frames that are not answers to received ones.
+    pub fn transmitter(&mut self) -> Transmitter<'_> {
+        match self {
+            Self::Gqi(pair) => Transmitter::Gqi(pair.transmitter()),
+            Self::Dqo(pair) => Transmitter::Dqo(pair.transmitter()),
+        }
+    }
+
+    /// Tell the device of frames posted since the last flush.
+    pub fn flush(&mut self) {
+        each!(self, pair => pair.flush())
+    }
+
+    /// Return transmitted frames' buffers. Returns how many.
+    pub fn reclaim(&mut self) -> usize {
+        each!(self, pair => pair.reclaim())
+    }
+
+    /// Ask for an interrupt when frames arrive. Returns `false` if frames arrived already, so the caller must not wait.
+    pub fn enable_receive_interrupts(&mut self) -> bool {
+        each!(self, pair => pair.enable_receive_interrupts())
+    }
+
+    pub fn disable_receive_interrupts(&mut self) {
+        each!(self, pair => pair.disable_receive_interrupts())
+    }
+
+    /// Ask for an interrupt when transmitted frames finish. Returns `false` if some have already.
+    pub fn enable_transmit_interrupts(&mut self) -> bool {
+        each!(self, pair => pair.enable_transmit_interrupts())
+    }
+
+    pub fn disable_transmit_interrupts(&mut self) {
+        each!(self, pair => pair.disable_transmit_interrupts())
+    }
+}
+
+impl Transmitter<'_> {
+    /// Whether the device completes checksums: it does, in either format.
+    pub fn completes_checksums(&self) -> bool {
+        true
+    }
+
+    /// Transmit a frame as `send` does, asking the device to complete the checksum of the TCP or UDP segment `start` bytes in, at `offset` bytes into it, where `write` left the sum of its pseudo-header; DQO's device finds them itself.
+    pub fn send_checksummed(
+        &mut self,
+        start: usize,
+        offset: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        match self {
+            Self::Gqi(transmitter) => transmitter.send_checksummed(start, offset, write),
+            Self::Dqo(transmitter) => transmitter.post(write, true),
+        }
+    }
+
+    /// Transmit the frame that `write` writes into the buffer it is given, of 2048 bytes, returning its length; `write` returning `None` sends nothing. Returns `false` if the queue has no room.
+    pub fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
+        match self {
+            Self::Gqi(transmitter) => transmitter.send(write),
+            Self::Dqo(transmitter) => transmitter.post(write, false),
+        }
+    }
+}

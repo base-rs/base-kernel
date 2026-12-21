@@ -30,8 +30,12 @@ pub struct TransmitQueue {
     pub size: u16,
     pub list: u32,
     pub block: u32,
-    /// Descriptors sent so far.
+    /// Descriptors sent so far: for DQO, the ring's next to read.
     pub sent: u32,
+    /// DQO's completion queue, its size, and its entries written.
+    pub completions: u64,
+    pub completions_size: u16,
+    pub completed: u32,
 }
 
 /// A receive queue the driver created.
@@ -44,9 +48,12 @@ pub struct ReceiveQueue {
     pub list: u32,
     pub block: u32,
     pub buffer: u16,
-    /// Pages the driver handed over, and frames delivered into them, counting on.
+    /// Pages the driver handed over, and frames delivered into them, counting on: for DQO, the buffer queue's tail as last rung, and its next to take.
     pub filled: u32,
     pub delivered: u32,
+    /// DQO's buffer queue's size, and its completion queue's entries written.
+    pub buffers: u16,
+    pub completed: u32,
 }
 
 /// A frame the driver sent: its queue, its bytes, and its descriptor's flags and offsets.
@@ -114,6 +121,12 @@ pub struct State {
     pub doorbells: BTreeMap<u32, u32>,
     /// Interrupt doorbells' writes, in order.
     pub interrupts: Vec<(u32, u32)>,
+    /// What a DQO receive completion says of its checksums, in its byte 8, and of IPv6 extension headers, in its byte 1.
+    pub receive_status: u8,
+    pub receive_extensions: bool,
+    /// What the driver said of itself, and what it noted.
+    pub driver_info: Vec<u8>,
+    pub notes: Vec<std::string::String>,
     pub sent: Vec<Sent>,
     /// Memory given: its bus address, where it is, its size.
     regions: Vec<(u64, *mut u8, usize)>,
@@ -237,6 +250,10 @@ impl State {
                     self.write(doorbells + u64::from(block * stride), &index.to_be_bytes());
                 }
             }
+            admin::VERIFY_DRIVER_COMPATIBILITY => {
+                assert_eq!(self.be64(payload), 304, "the driver information's length");
+                self.driver_info = self.read(self.be64(payload + 8), 304);
+            }
             admin::REGISTER_PAGE_LIST => {
                 let list = self.be32(payload);
                 let count = self.be32(payload + 4);
@@ -261,8 +278,15 @@ impl State {
                     block: self.be32(payload + 28),
                     size: self.be16(payload + 40),
                     sent: 0,
+                    completions: self.be64(payload + 32),
+                    completions_size: self.be16(payload + 42),
+                    completed: 0,
                 };
                 self.at(queue.ring, usize::from(queue.size) * 16);
+                if self.dqo() {
+                    assert_eq!(queue.list, 0xFFFF_FFFF, "no page list");
+                    self.at(queue.completions, usize::from(queue.completions_size) * 8);
+                }
                 self.write(
                     resources,
                     &self.name(TRANSMIT_DOORBELLS + index).to_be_bytes(),
@@ -272,7 +296,12 @@ impl State {
             }
             admin::CREATE_RECEIVE_QUEUE => {
                 let index = self.be32(payload);
-                assert_eq!(self.be32(payload + 4), index, "the receive queue's index");
+                let numbered = if self.dqo() { 0 } else { index };
+                assert_eq!(
+                    self.be32(payload + 4),
+                    numbered,
+                    "the receive queue's index"
+                );
                 let resources = self.be64(payload + 16);
                 let queue = ReceiveQueue {
                     index,
@@ -284,9 +313,17 @@ impl State {
                     buffer: self.be16(payload + 46),
                     filled: 0,
                     delivered: 0,
+                    buffers: self.be16(payload + 48),
+                    completed: 0,
                 };
-                self.at(queue.descriptors, usize::from(queue.size) * 64);
-                self.at(queue.data, usize::from(queue.size) * 8);
+                if self.dqo() {
+                    // Its completion queue, and its buffer queue.
+                    self.at(queue.descriptors, usize::from(queue.size) * 32);
+                    self.at(queue.data, usize::from(queue.buffers) * 32);
+                } else {
+                    self.at(queue.descriptors, usize::from(queue.size) * 64);
+                    self.at(queue.data, usize::from(queue.size) * 8);
+                }
                 self.write(
                     resources,
                     &self.name(RECEIVE_DOORBELLS + index).to_be_bytes(),
@@ -304,6 +341,134 @@ impl State {
         } else {
             index
         }
+    }
+
+    /// Whether the driver configured the device for DQO's queues.
+    fn dqo(&self) -> bool {
+        self.resources
+            .is_some_and(|resources| resources.6 == crate::admin::DQO_RDA)
+    }
+
+    /// Write `entry`, of its completion queue's size, at `address` and `index` of the queue's `size`, with its generation bit, 1 on the first pass round, at `bit` of its 16 bits at `offset`.
+    fn complete(
+        &self,
+        address: u64,
+        index: u32,
+        size: u16,
+        mut entry: Vec<u8>,
+        offset: usize,
+        bit: u16,
+    ) {
+        let generation = u16::from((index / u32::from(size)).is_multiple_of(2));
+        let word = u16::from_le_bytes([entry[offset], entry[offset + 1]]) | generation << bit;
+        entry[offset..offset + 2].copy_from_slice(&word.to_le_bytes());
+        let slot = u64::from(index % u32::from(size)) * entry.len() as u64;
+        self.write(address + slot, &entry);
+    }
+
+    /// Write transmit queue `queue`'s next completion: of `kind`, with `value`, its tag or the ring's head.
+    pub fn complete_transmit(&mut self, queue: usize, kind: u16, value: u16) {
+        let transmit = &self.transmit[queue];
+        let mut entry = std::vec![0u8; 8];
+        entry[0..2].copy_from_slice(&(kind << 11).to_le_bytes());
+        entry[2..4].copy_from_slice(&value.to_le_bytes());
+        self.complete(
+            transmit.completions,
+            transmit.completed,
+            transmit.completions_size,
+            entry,
+            0,
+            15,
+        );
+        self.transmit[queue].completed += 1;
+    }
+
+    /// Send what DQO transmit queue `queue`'s ring holds, up to its tail `tail`: each frame a general context descriptor and a packet descriptor, completed unless holding, and a descriptor completion for one that asks.
+    fn send_dqo(&mut self, queue: usize, tail: u32) {
+        while self.transmit[queue].sent != tail {
+            let transmit = self.transmit[queue].clone();
+            let at = |index: u32| transmit.ring + u64::from(index) * 16;
+            let context = self.read(at(transmit.sent), 16);
+            assert_eq!(
+                context[8] & 0x1F,
+                0x04,
+                "a general context descriptor before each frame"
+            );
+            let index = (transmit.sent + 1) % u32::from(transmit.size);
+            let descriptor = self.read(at(index), 16);
+            let flags = descriptor[8];
+            assert_eq!(flags & 0x1F, 0x0C, "a packet descriptor");
+            assert_eq!(flags & (1 << 5), 1 << 5, "the frame's end");
+            let address = u64::from_le_bytes(descriptor[0..8].try_into().unwrap());
+            let tag = u16::from_le_bytes([descriptor[12], descriptor[13]]);
+            let length = u16::from_le_bytes([descriptor[14], descriptor[15]]) & 0x3FFF;
+            let frame = self.read(address, usize::from(length));
+            self.sent.push(Sent {
+                queue: transmit.index,
+                frame,
+                flags,
+                checksum: 0,
+                segment: 0,
+            });
+            let next = (index + 1) % u32::from(transmit.size);
+            self.transmit[queue].sent = next;
+            if !self.holding {
+                self.complete_transmit(queue, 2, tag);
+            }
+            if flags & (1 << 7) != 0 {
+                self.complete_transmit(queue, 4, next as u16);
+            }
+        }
+    }
+
+    /// Deliver `frame` to DQO receive queue `queue`'s next posted buffer, the frame's end if `end`, in error if `error`, its completion saying its length is `claimed` if given; `false` if the driver has posted none the device sees.
+    pub fn deliver_dqo(
+        &mut self,
+        queue: usize,
+        frame: &[u8],
+        end: bool,
+        error: bool,
+        claimed: Option<u16>,
+    ) -> bool {
+        let receive = self.receive[queue].clone();
+        if receive.delivered == receive.filled {
+            return false;
+        }
+        let descriptor = self.read(receive.data + u64::from(receive.delivered) * 32, 32);
+        let buffer = u16::from_le_bytes([descriptor[0], descriptor[1]]);
+        let address = u64::from_le_bytes(descriptor[8..16].try_into().unwrap());
+        self.write(address, frame);
+        self.receive[queue].delivered = (receive.delivered + 1) % u32::from(receive.buffers);
+        let length = claimed.unwrap_or(frame.len() as u16);
+        self.complete_receive(queue, buffer, length, end, error);
+        true
+    }
+
+    /// Write DQO receive queue `queue`'s next completion, naming `buffer`, which may be none it posted.
+    pub fn complete_receive(
+        &mut self,
+        queue: usize,
+        buffer: u16,
+        length: u16,
+        end: bool,
+        error: bool,
+    ) {
+        let receive = &self.receive[queue];
+        let mut entry = std::vec![0u8; 32];
+        entry[0] = 1;
+        entry[1] = u8::from(error) << 2 | u8::from(self.receive_extensions) << 1;
+        entry[4..6].copy_from_slice(&length.to_le_bytes());
+        entry[8] = u8::from(end) << 1 | self.receive_status;
+        entry[12..14].copy_from_slice(&buffer.to_le_bytes());
+        self.complete(
+            receive.descriptors,
+            receive.completed,
+            receive.size,
+            entry,
+            4,
+            14,
+        );
+        self.receive[queue].completed += 1;
     }
 
     /// The bus address of the byte at `offset` into queue page list `list`.
@@ -465,7 +630,12 @@ impl Hardware for Model {
     fn ring(&self, index: u32, value: u32) {
         let mut state = self.0.borrow_mut();
         assert!(index < state.doorbell_count, "a doorbell beyond the BAR");
-        let value = u32::from_be(value);
+        // DQO's doorbells are little-endian, GQI's big-endian.
+        let value = if state.dqo() {
+            u32::from_le(value)
+        } else {
+            u32::from_be(value)
+        };
         state.doorbells.insert(index, value);
         if index >= INTERRUPT_DOORBELLS {
             state.interrupts.push((index, value));
@@ -476,6 +646,13 @@ impl Hardware for Model {
                 .position(|queue| RECEIVE_DOORBELLS + queue.index == index)
                 .expect("a receive queue's doorbell");
             state.receive[queue].filled = value;
+        } else if state.dqo() {
+            let queue = state
+                .transmit
+                .iter()
+                .position(|queue| TRANSMIT_DOORBELLS + queue.index == index)
+                .expect("a transmit queue's doorbell");
+            state.send_dqo(queue, value);
         } else {
             let queue = state
                 .transmit
@@ -507,6 +684,10 @@ impl Hardware for Model {
         state.regions.push((address, pointer, size));
         // SAFETY: Allocated, and freed only when the model is.
         Some(unsafe { Memory::new(pointer, address, size) })
+    }
+
+    fn note(&self, note: core::fmt::Arguments<'_>) {
+        self.0.borrow_mut().notes.push(std::format!("{note}"));
     }
 
     fn pause(&self) {

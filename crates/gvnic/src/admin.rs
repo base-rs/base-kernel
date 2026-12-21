@@ -12,6 +12,7 @@ pub(crate) const CONFIGURE_DEVICE_RESOURCES: u32 = 0x2;
 pub(crate) const REGISTER_PAGE_LIST: u32 = 0x3;
 pub(crate) const CREATE_TRANSMIT_QUEUE: u32 = 0x5;
 pub(crate) const CREATE_RECEIVE_QUEUE: u32 = 0x6;
+pub(crate) const VERIFY_DRIVER_COMPATIBILITY: u32 = 0xF;
 
 /// The status of a command the device finished well.
 pub(crate) const PASSED: u32 = 0x1;
@@ -23,8 +24,9 @@ const COMMAND: usize = 64;
 /// The version of the device descriptor asked for.
 const DESCRIPTOR_VERSION: u32 = 1;
 
-/// The queue format the driver uses: GQI with queue page lists.
+/// The queue formats the driver uses: GQI with queue page lists, and DQO with raw addressing.
 pub(crate) const GQI_QPL: u8 = 2;
+pub(crate) const DQO_RDA: u8 = 3;
 
 /// The receive buffers' size: room for a frame of 1514 bytes and GQI's 2 bytes before it, half a page.
 pub(crate) const RECEIVE_BUFFER: u16 = 2048;
@@ -37,6 +39,7 @@ pub(crate) fn name(command: u32) -> &'static str {
         REGISTER_PAGE_LIST => "REGISTER_PAGE_LIST",
         CREATE_TRANSMIT_QUEUE => "CREATE_TX_QUEUE",
         CREATE_RECEIVE_QUEUE => "CREATE_RX_QUEUE",
+        VERIFY_DRIVER_COMPATIBILITY => "VERIFY_DRIVER_COMPATIBILITY",
         _ => "an admin command",
     }
 }
@@ -79,6 +82,9 @@ pub(crate) struct TransmitQueue {
     pub size: u16,
     pub list: u32,
     pub block: u32,
+    /// DQO's completion queue, and its size: none for GQI.
+    pub completions: u64,
+    pub completions_size: u16,
 }
 
 /// A receive queue to create: as a transmit queue, with its descriptor ring and its data ring.
@@ -90,6 +96,8 @@ pub(crate) struct ReceiveQueue {
     pub size: u16,
     pub list: u32,
     pub block: u32,
+    /// DQO's buffer queue's size, its descriptors being its completion queue and its data its buffer queue; 0 for GQI, whose queue the device numbers by its index too.
+    pub buffers: u16,
 }
 
 pub(crate) struct AdminQueue {
@@ -139,6 +147,23 @@ impl AdminQueue {
         }
     }
 
+    /// Tell the device what the driver is and can do (Linux's `struct gve_driver_info`, 304 bytes), written into `memory`, a page: Linux's operating system type, there being none other but DPDK's, since it follows Linux's driver; base-kernel's name and version, in place of the kernel's; and its capabilities: GQI's queues with queue page lists, DQO's with raw addressing, and DQO's misses as packet completions with a bit of their tag.
+    pub fn verify_driver<H: Hardware>(
+        &mut self,
+        hardware: &H,
+        memory: &Memory,
+    ) -> Result<(), Error> {
+        const LINUX: u8 = 1;
+        const CAPABILITIES: u64 = (1 << 0) | (1 << 3) | (1 << 4);
+        const LENGTH: u64 = 304;
+        memory.write8(0, LINUX);
+        memory.write64(16, CAPABILITIES);
+        memory.copy_from(48, b"base-kernel");
+        memory.copy_from(176, env!("CARGO_PKG_VERSION").as_bytes());
+        let payload = Payload::new().u64(0, LENGTH).u64(8, memory.address());
+        self.run(hardware, VERIFY_DRIVER_COMPATIBILITY, payload)
+    }
+
     /// Have the device write its descriptor into `memory`, a page.
     pub fn describe_device<H: Hardware>(
         &mut self,
@@ -152,7 +177,7 @@ impl AdminQueue {
         self.run(hardware, DESCRIBE_DEVICE, payload)
     }
 
-    /// Give the device its `count` counters, and the interrupt doorbells of its `blocks` notification blocks, for GQI's queues with queue page lists.
+    /// Give the device its `count` counters, and the interrupt doorbells of its `blocks` notification blocks, for queues of `format`.
     pub fn configure_resources<H: Hardware>(
         &mut self,
         hardware: &H,
@@ -160,6 +185,7 @@ impl AdminQueue {
         count: u16,
         doorbells: &Memory,
         blocks: u16,
+        format: u8,
     ) -> Result<(), Error> {
         let payload = Payload::new()
             .u64(0, counters.address())
@@ -169,7 +195,7 @@ impl AdminQueue {
             .u32(24, crate::queue::INTERRUPT_STRIDE as u32)
             // The notification blocks raise MSI-X entries from 0, the device's management entry after them.
             .u32(28, 0)
-            .u8(32, GQI_QPL);
+            .u8(32, format);
         self.run(hardware, CONFIGURE_DEVICE_RESOURCES, payload)
     }
 
@@ -204,7 +230,9 @@ impl AdminQueue {
             .u64(16, queue.ring)
             .u32(24, queue.list)
             .u32(28, queue.block)
-            .u16(40, queue.size);
+            .u64(32, queue.completions)
+            .u16(40, queue.size)
+            .u16(42, queue.completions_size);
         self.run(hardware, CREATE_TRANSMIT_QUEUE, payload)
     }
 
@@ -215,14 +243,15 @@ impl AdminQueue {
     ) -> Result<(), Error> {
         let payload = Payload::new()
             .u32(0, queue.index)
-            .u32(4, queue.index)
+            .u32(4, if queue.buffers == 0 { queue.index } else { 0 })
             .u32(12, queue.block)
             .u64(16, queue.resources)
             .u64(24, queue.descriptors)
             .u64(32, queue.data)
             .u32(40, queue.list)
             .u16(44, queue.size)
-            .u16(46, RECEIVE_BUFFER);
+            .u16(46, RECEIVE_BUFFER)
+            .u16(48, queue.buffers);
         self.run(hardware, CREATE_RECEIVE_QUEUE, payload)
     }
 }

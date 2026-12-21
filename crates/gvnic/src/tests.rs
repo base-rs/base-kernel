@@ -4,7 +4,7 @@
 //! The driver against the model of the device: setting it up as Linux's driver does, sending and receiving through its queues, its interrupts, and each way it can fail.
 
 use crate::model::{Descriptor, INTERRUPT_DOORBELLS, Model, RECEIVE_DOORBELLS, TRANSMIT_DOORBELLS};
-use crate::{Doorbells, Error, Gvnic, Memory, POLLS, admin, start};
+use crate::{Doorbells, Error, Format, Gvnic, Memory, POLLS, admin, start};
 use std::vec::Vec;
 use std::{format, vec};
 
@@ -61,6 +61,7 @@ fn sets_up_queue_pairs_as_linux_does() {
     assert_eq!(
         state.commands,
         [
+            VERIFY_DRIVER_COMPATIBILITY,
             DESCRIBE_DEVICE,
             CONFIGURE_DEVICE_RESOURCES,
             REGISTER_PAGE_LIST,
@@ -104,6 +105,33 @@ fn sets_up_queue_pairs_as_linux_does() {
     for block in 0..4 {
         assert_eq!(state.doorbells[&(INTERRUPT_DOORBELLS + block)], MASK);
     }
+}
+
+#[test]
+fn says_what_it_can_do_and_goes_on_if_refused() {
+    let model = device(Descriptor::default());
+    started(&model, 1);
+    {
+        let state = model.state();
+        let information = &state.driver_info;
+        assert_eq!(information[0], 1);
+        assert_eq!(&information[16..24], &0x19u64.to_be_bytes());
+        assert_eq!(&information[48..59], b"base-kernel");
+        assert_eq!(state.notes, ["the device took the driver's capabilities"]);
+    }
+    let model = device(Descriptor::default());
+    model
+        .state()
+        .failures
+        .insert(admin::VERIFY_DRIVER_COMPATIBILITY, 0xFFFF_FFFE);
+    started(&model, 1);
+    assert_eq!(
+        model.state().notes,
+        ["the device refused the driver's capabilities, with status 0xfffffffe"]
+    );
+    let model = device(Descriptor::default());
+    model.state().hangs = Some(admin::VERIFY_DRIVER_COMPATIBILITY);
+    assert_eq!(start(model, 0, 5, 1).err(), Some(Error::Timeout(0xF)));
 }
 
 #[test]
@@ -229,14 +257,18 @@ fn receives_frames_round_its_ring() {
     let pair = &mut gvnic.pairs[0];
     let mut received = Vec::new();
     assert_eq!(
-        pair.receive(64, |frame, _| received.push(frame.to_vec())),
+        pair.receive(64, |frame, _, _| received.push(frame.to_vec())),
         0
     );
     // Past the ring's 8 descriptors and the sequence numbers' 7, more than twice.
     for index in 0..20u8 {
         assert!(model.state().deliver(0, &frame(64, index), 0));
         assert_eq!(
-            pair.receive(64, |frame, _| received.push(frame.to_vec())),
+            pair.receive(64, |frame, verified, _| {
+                // GQI's device never says a checksum needs no verifying.
+                assert!(!verified);
+                received.push(frame.to_vec())
+            }),
             1
         );
     }
@@ -257,8 +289,8 @@ fn receives_no_more_than_its_limit_or_its_pages() {
     }
     // The device has no page left until the driver returns some.
     assert!(!model.state().deliver(0, &frame(80, 8), 0));
-    assert_eq!(pair.receive(3, |_, _| {}), 3);
-    assert_eq!(pair.receive(64, |_, _| {}), 5);
+    assert_eq!(pair.receive(3, |_, _, _| {}), 3);
+    assert_eq!(pair.receive(64, |_, _, _| {}), 5);
     assert!(model.state().deliver(0, &frame(80, 8), 0));
 }
 
@@ -268,7 +300,7 @@ fn answers_through_the_transmitter_it_is_given() {
     let mut gvnic = started(&model, 1);
     let pair = &mut gvnic.pairs[0];
     model.state().deliver(0, &frame(70, 1), 0);
-    pair.receive(64, |frame, mut transmitter| {
+    pair.receive(64, |frame, _, mut transmitter| {
         assert!(transmitter.send(|buffer| {
             buffer[..frame.len()].copy_from_slice(frame);
             Some(frame.len())
@@ -298,7 +330,7 @@ fn drops_frames_with_errors_or_spanning_descriptors() {
     }
     let mut received = Vec::new();
     assert_eq!(
-        pair.receive(64, |frame, _| received.push(frame.to_vec())),
+        pair.receive(64, |frame, _, _| received.push(frame.to_vec())),
         7
     );
     assert_eq!(received, [frame(64, 5)]);
@@ -399,7 +431,7 @@ fn waits_for_slow_commands() {
     model.state().slowness = 3;
     assert_eq!(started(&model, 1).pairs.len(), 1);
     // Each command but the last waited 3 pauses before the next could finish.
-    assert_eq!(model.state().pauses, 3 * 5);
+    assert_eq!(model.state().pauses, 3 * 6);
 }
 
 #[test]
@@ -503,28 +535,38 @@ fn refuses_options_past_the_descriptor() {
 }
 
 #[test]
-fn uses_gqi_with_queue_page_lists_alone() {
+fn chooses_dqo_with_raw_addressing_first_and_else_gqi_with_queue_page_lists() {
     let with = |options: Vec<(u16, Vec<u8>)>| {
-        described(
-            Descriptor {
-                options,
-                ..Descriptor::default()
-            },
-            |_| {},
-        )
+        let model = device(Descriptor {
+            transmit_entries: 64,
+            receive_entries: 64,
+            options,
+            ..Descriptor::default()
+        });
+        start(model, 0, 5, 1).map(|gvnic| gvnic.description.format)
     };
-    let dqo = Err(Error::Unusable(
-        "the device has DQO's queues alone, as machines from C3 on do, and not GQI's, which alone the driver has",
-    ));
-    assert_eq!(with(vec![(0x4, vec![0; 8])]), dqo);
-    assert_eq!(with(vec![(0x7, vec![0; 8])]), dqo);
-    assert_eq!(with(vec![(0x4, vec![0; 8]), (0x7, vec![0; 8])]), dqo);
-    // Any of GQI's formats, as Linux's elder drivers took it, beside DQO's or not; and options for other things, which are ignored.
+    // DQO with raw addressing, beside GQI's or not.
+    assert_eq!(with(vec![(0x4, vec![0; 8])]), Ok(Format::Dqo));
+    assert_eq!(
+        with(vec![(0x3, vec![0; 4]), (0x4, vec![0; 8])]),
+        Ok(Format::Dqo)
+    );
+    // DQO with queue page lists, alone, the driver lacks.
+    assert_eq!(
+        with(vec![(0x7, vec![0; 8])]),
+        Err(Error::Unusable(
+            "the device has DQO's queues with queue page lists alone, which the driver lacks"
+        ))
+    );
+    // Any of GQI's formats, as Linux's elder drivers took it, beside DQO's with queue page lists or not; and options for other things, which are ignored.
     for gqi in [0x1, 0x2, 0x3] {
-        assert_eq!(with(vec![(gqi, vec![0; 4])]), Ok(1));
-        assert_eq!(with(vec![(0x4, vec![0; 8]), (gqi, vec![0; 4])]), Ok(1));
+        assert_eq!(with(vec![(gqi, vec![0; 4])]), Ok(Format::Gqi));
+        assert_eq!(
+            with(vec![(0x7, vec![0; 8]), (gqi, vec![0; 4])]),
+            Ok(Format::Gqi)
+        );
     }
-    assert_eq!(with(vec![(0x8, vec![0; 8])]), Ok(1));
+    assert_eq!(with(vec![(0x8, vec![0; 8])]), Ok(Format::Gqi));
 }
 
 #[test]
@@ -633,6 +675,10 @@ fn says_why_it_cannot_be_used() {
         (
             Error::Timeout(6),
             "the device did not finish CREATE_RX_QUEUE in time",
+        ),
+        (
+            Error::Timeout(0xF),
+            "the device did not finish VERIFY_DRIVER_COMPATIBILITY in time",
         ),
         (
             Error::Timeout(0x99),
