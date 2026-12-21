@@ -234,7 +234,14 @@ for guest in $order; do
 		;;
 	esac
 	address=10.128.0.3
-	[ -n "$dry" ] || address=$(gcloud compute instances describe "$server" --zone="$zone" --format='get(networkInterfaces[0].networkIP)')
+	if [ -z "$dry" ]; then
+		address=$(gcloud compute instances describe "$server" --zone="$zone" --format='get(networkInterfaces[0].networkIP)')
+		# Where GCE put the server, and the client, under the placement policy: how near they are.
+		mkdir -p "$results"
+		for instance in "$name-client" "$server"; do
+			echo "$round $instance $(gcloud compute instances describe "$instance" --zone="$zone" --format='value(resourceStatus.physicalHost)' 2>/dev/null || true)"
+		done >>"$results/$name.hosts"
+	fi
 	cloud gcloud compute instances add-metadata "$name-client" --zone="$zone" --metadata=bench-server="$round $guest $address"
 	if [ -z "$dry" ] && ! wait_for "^bench-round-done $round\b" 900; then
 		echo "cloud/gcp_bench.sh: the client did not finish round $round; its serial output is kept" >&2
