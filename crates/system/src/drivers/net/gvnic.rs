@@ -104,7 +104,8 @@ impl Hardware for Bars {
     }
 
     fn note(&self, note: core::fmt::Arguments<'_>) {
-        kprintln!("base-kernel: gVNIC: {note}");
+        let at = crate::Seconds(crate::time::monotonic_nanoseconds());
+        kprintln!("base-kernel: gVNIC: {note}, at {at}");
     }
 
     fn pause(&self) {

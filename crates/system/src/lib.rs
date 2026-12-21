@@ -102,7 +102,7 @@ fn c_strings<'a>(words: impl Iterator<Item = &'a [u8]> + Clone) -> *const *const
 }
 
 /// Nanoseconds, shown as seconds to the millisecond.
-struct Seconds(u64);
+pub(crate) struct Seconds(pub(crate) u64);
 
 impl core::fmt::Display for Seconds {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -174,6 +174,8 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     );
     #[cfg(feature = "ipv4")]
     let dhcp = configuration.ipv4 == Ipv4::Dhcp;
+    #[cfg(feature = "ipv4")]
+    network::TRACING_DHCP.store(dhcp, core::sync::atomic::Ordering::Relaxed);
     network::init(Some((pairs, mac, configuration)));
     #[cfg(feature = "ipv4")]
     if dhcp {

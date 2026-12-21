@@ -44,6 +44,75 @@ pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
 /// Whether the device may complete checksums and cut TCP segments (`offload=`), as set up.
 static OFFLOAD: AtomicBool = AtomicBool::new(true);
 
+/// Whether to say each DHCP message sent and received, until the first lease: what a slow first lease is read from.
+#[cfg(feature = "ipv4")]
+pub(crate) static TRACING_DHCP: AtomicBool = AtomicBool::new(false);
+
+/// Say `frame`, sent, or received by shard `shard`, if it is a DHCP message and DHCP is being traced: its type, transaction, offered address, source and length, and when.
+#[cfg(feature = "ipv4")]
+fn trace_dhcp(frame: &[u8], shard: Option<usize>) {
+    if !TRACING_DHCP.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(message) = dhcp_message(frame, shard.is_none()) else {
+        return;
+    };
+    let (kind, transaction, offered, source) = message;
+    let kind = match kind {
+        1 => "DISCOVER",
+        2 => "OFFER",
+        3 => "REQUEST",
+        4 => "DECLINE",
+        5 => "ACK",
+        6 => "NAK",
+        7 => "RELEASE",
+        _ => "message",
+    };
+    let at = crate::Seconds(time::monotonic_nanoseconds());
+    let length = frame.len();
+    match shard {
+        None => kprintln!(
+            "base-kernel: network: DHCP {kind} sent at {at}, transaction {transaction:#010x}, {length} bytes"
+        ),
+        Some(shard) => kprintln!(
+            "base-kernel: network: DHCP {kind} received at {at} by shard {shard}, transaction {transaction:#010x}, offering {offered}, from {source}, {length} bytes"
+        ),
+    }
+}
+
+/// The DHCP message type, transaction, `yiaddr` and IP source of `frame`, if it is a DHCP message to a server, when `sent`, or else to a client.
+#[cfg(feature = "ipv4")]
+fn dhcp_message(
+    frame: &[u8],
+    sent: bool,
+) -> Option<(u8, u32, core::net::Ipv4Addr, core::net::Ipv4Addr)> {
+    let be16 = |at: usize| Some(u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?]));
+    let address = |at: usize| {
+        Some(core::net::Ipv4Addr::from(
+            <[u8; 4]>::try_from(frame.get(at..at + 4)?).ok()?,
+        ))
+    };
+    if be16(12)? != 0x0800 || *frame.get(23)? != 17 {
+        return None;
+    }
+    let udp = 14 + usize::from(frame.get(14)? & 0xF) * 4;
+    if be16(udp + 2)? != if sent { 67 } else { 68 } {
+        return None;
+    }
+    let dhcp = udp + 8;
+    let transaction = u32::from_be_bytes(frame.get(dhcp + 4..dhcp + 8)?.try_into().ok()?);
+    let offered = address(dhcp + 16)?;
+    let mut at = dhcp + 240;
+    loop {
+        match *frame.get(at)? {
+            0 => at += 1,
+            255 => return None,
+            53 => return Some((*frame.get(at + 2)?, transaction, offered, address(26)?)),
+            _ => at += 2 + usize::from(*frame.get(at + 1)?),
+        }
+    }
+}
+
 /// The lease DHCP holds for the interface, if it configures it, as the other shards have it: with the number of the change that brought it, which shard 0 numbers in order as it makes them, so that a change handed on late cannot undo a later one.
 #[cfg(feature = "ipv4")]
 static LEASE: Mutex<(u64, Option<Lease>)> = Mutex::new((0, None));
@@ -159,9 +228,14 @@ pub struct Sink<'a, 'device>(Option<&'a mut Transmitter<'device>>);
 
 impl FrameSink for Sink<'_, '_> {
     fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
-        self.0
-            .as_mut()
-            .is_some_and(|transmitter| transmitter.send(write))
+        self.0.as_mut().is_some_and(|transmitter| {
+            transmitter.send(|frame| {
+                let length = write(frame)?;
+                #[cfg(feature = "ipv4")]
+                trace_dhcp(&frame[..length], None);
+                Some(length)
+            })
+        })
     }
 
     fn send_checksummed(
@@ -174,7 +248,12 @@ impl FrameSink for Sink<'_, '_> {
             Some(transmitter)
                 if OFFLOAD.load(Ordering::Relaxed) && transmitter.completes_checksums() =>
             {
-                transmitter.send_checksummed(start, offset, write)
+                transmitter.send_checksummed(start, offset, |frame| {
+                    let length = write(frame)?;
+                    #[cfg(feature = "ipv4")]
+                    trace_dhcp(&frame[..length], None);
+                    Some(length)
+                })
             }
             _ => self.send(|frame| {
                 let length = write(frame)?;
@@ -431,6 +510,9 @@ fn configure(from: usize, number: u64, lease: Option<Lease>) {
         }
         (None, _) => kprintln!("base-kernel: network: lease lost; asking again"),
     }
+    if lease.is_some() {
+        TRACING_DHCP.store(false, Ordering::Relaxed);
+    }
     for index in (0..count()).filter(|&index| index != from) {
         lock(index).stack.configure(lease.as_ref());
     }
@@ -616,6 +698,8 @@ impl Shard {
             return false;
         };
         let stack = &mut self.stack;
+        #[cfg(feature = "ipv4")]
+        let index = self.index;
         // Room in the transmit queue wakes the senders waiting for it, and lets blocked connections go on.
         if device.reclaim() > 0 && !self.transmit_waiters.is_empty() {
             device.disable_transmit_interrupts();
@@ -628,6 +712,8 @@ impl Shard {
         let offload = OFFLOAD.load(Ordering::Relaxed);
         let received = device.receive(BATCH, |frame, verified, mut transmitter| {
             let verified = verified && offload;
+            #[cfg(feature = "ipv4")]
+            trace_dhcp(frame, Some(index));
             let steering = stack.steer(frame);
             if matches!(steering, Steering::Here | Steering::Everywhere) {
                 let sink = &mut Sink(Some(&mut transmitter));
