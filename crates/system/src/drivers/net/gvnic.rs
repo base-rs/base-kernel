@@ -200,6 +200,7 @@ impl QueuePair {
         let statistics = self.pair.statistics();
         Some(super::Statistics {
             sent: statistics.sent,
+            bursts: statistics.bursts,
             refused: statistics.refused,
             completed: statistics.completed,
             received: statistics.received,
@@ -230,9 +231,16 @@ impl QueuePair {
         Transmitter(self.pair.transmitter())
     }
 
-    /// The device cuts no TCP segments.
+    /// The most payload of a burst the device cuts into TCP segments, over either family, if the pair's queues do: DQO's.
     pub fn segmentation(&self, _ipv6: bool) -> Option<usize> {
-        None
+        self.pair.segments().then_some(base_kernel_gvnic::BURST)
+    }
+
+    /// The segment sizes the device cuts bursts into, at least and at most.
+    pub fn segmentation_sizes(&self) -> Option<(usize, usize)> {
+        self.pair
+            .segments()
+            .then_some(base_kernel_gvnic::SEGMENT_SIZES)
     }
 
     pub fn flush(&mut self) {
@@ -274,13 +282,19 @@ impl Transmitter<'_> {
         self.0.send_checksummed(start, offset, write)
     }
 
-    /// Never called: the device cuts no segments (see `QueuePair::segmentation`).
+    /// Transmit a burst of TCP segments for the device to cut, as `segmentation` describes it. Only for a pair whose `segmentation` is some.
     pub fn send_segmented(
         &mut self,
-        _segmentation: base_kernel_net::Segmentation,
-        _write: impl FnOnce(&mut [u8]) -> Option<usize>,
+        segmentation: base_kernel_net::Segmentation,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> bool {
-        unreachable!("gVNIC's queue pairs cut no TCP segments")
+        self.0.send_segmented(
+            segmentation.headers,
+            segmentation.size,
+            segmentation.start,
+            segmentation.offset,
+            write,
+        )
     }
 
     pub fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {

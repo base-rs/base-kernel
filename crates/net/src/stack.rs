@@ -684,6 +684,11 @@ impl Stack {
         self.tcp.set_burst(burst, ipv6);
     }
 
+    /// Let TCP connections hand the sink bursts only while their segment size is at least `smallest` and at most `largest`, as a device that cuts them into segments within those sizes requires: those of others are sent as segments. Connections made from then on take it.
+    pub fn set_segmentation_sizes(&mut self, smallest: usize, largest: usize) {
+        self.tcp.set_burst_sizes(Some((smallest, largest)));
+    }
+
     /// Without IPv4, its packets are never sent; its MTU stays the stack's.
     #[cfg(not(feature = "ipv4"))]
     fn ipv4_mtu(&self) -> usize {

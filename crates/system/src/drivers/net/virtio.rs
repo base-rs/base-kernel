@@ -473,6 +473,11 @@ impl QueuePair {
         }
     }
 
+    /// virtio-net's device cuts segments of any size.
+    pub fn segmentation_sizes(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// The most payload a TCP segment over IPv6 if `ipv6`, or else IPv4, may carry for the device to cut into segments (see `Transmitter::send_segmented`), if it cuts them.
     pub fn segmentation(&self, ipv6: bool) -> Option<usize> {
         self.segments[usize::from(ipv6)].then_some(SEGMENTATION_BURST)

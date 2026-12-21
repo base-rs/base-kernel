@@ -47,6 +47,21 @@ const MISS_TAG: u16 = 1 << 15;
 
 /// A buffer's size, transmitted or received.
 pub const BUFFER: usize = 2048;
+
+/// In a TSO context descriptor's byte 8: its type, and its bit asking for segmentation.
+const SEGMENTATION: u8 = 0x05;
+const SEGMENTING: u8 = 1 << 5;
+/// The most bytes one data descriptor gives (Linux's `GVE_TX_MAX_BUF_SIZE_DQO`).
+const DATA_LIMIT: usize = 16 * 1024 - 1;
+/// A large buffer's size, which a burst of segments is written into, and the most of them a transmit queue has.
+pub(crate) const LARGE: usize = 64 * 1024;
+const LARGE_BUFFERS: u16 = 32;
+/// The most payload a burst carries: what a large buffer holds beyond the most headers the device takes (Linux's `GVE_TX_MAX_HDR_SIZE_DQO`, 255).
+pub const BURST: usize = LARGE - 256;
+/// The segment sizes the device cuts bursts into, at least and at most (Linux's `GVE_TX_MIN_TSO_MSS_DQO` and `GVE_TX_MAX_TSO_MSS_DQO`).
+pub const SEGMENT_SIZES: (usize, usize) = (88, 9728);
+/// A burst's descriptors at most: a TSO context descriptor, a general one, and its data's, a large buffer's at most.
+const BURST_DESCRIPTORS: u32 = 2 + LARGE.div_ceil(DATA_LIMIT) as u32;
 /// The buffer queue's doorbell is rung as its tail reaches a multiple of this.
 const BATCH: u32 = 32;
 
@@ -104,7 +119,12 @@ struct Transmit {
     completions: Completions,
     buffers: Memory,
     free: Vec<u16>,
+    /// Each buffer's tag's state: the small buffers', and then the large ones', from `small` on.
     tags: Vec<Tag>,
+    /// The large buffers, of which a queue of 64 entries, the fewest DQO's have, has 7, and the tags of those free.
+    large: Memory,
+    large_free: Vec<u16>,
+    small: u16,
     doorbell: u32,
     pending: bool,
     resources: Memory,
@@ -116,8 +136,9 @@ struct Transmit {
     /// Frames the device missed, and re-injected, to say the first, the tenth, the hundredth and so on.
     misses: u64,
     reinjections: u64,
-    /// Frames sent, refused, and completed.
+    /// Frames sent, bursts among them, refused, and completed.
     sent: u64,
+    bursts: u64,
     refused: u64,
     completed: u64,
 }
@@ -172,8 +193,10 @@ impl<H: Hardware> QueuePair<H> {
         let allocate = |size| allocate(&hardware, size);
         let transmit = u32::from(description.transmit_entries);
         let receive = u32::from(description.receive_entries);
-        // Frames in flight, each at most two completions, a miss and its re-injection, beside a descriptor completion every 32 descriptors, within the completion queue of the ring's size.
-        let pool = ((transmit - transmit / REPORT_INTERVAL) / 2).max(1) as u16;
+        // Frames in flight, each at most two completions, a miss and its re-injection, beside a descriptor completion every 32 descriptors, within the completion queue of the ring's size: a quarter of them, up to `LARGE_BUFFERS`, bursts in large buffers, and the rest frames in small ones.
+        let tags = ((transmit - transmit / REPORT_INTERVAL) / 2).max(1) as u16;
+        let large = (tags / 4).min(LARGE_BUFFERS);
+        let pool = tags - large;
         let transmit = Transmit {
             ring: allocate(transmit as usize * DESCRIPTOR)?,
             size: transmit,
@@ -186,7 +209,10 @@ impl<H: Hardware> QueuePair<H> {
             ),
             buffers: allocate(usize::from(pool) * BUFFER)?,
             free: (0..pool).rev().collect(),
-            tags: alloc::vec![Tag::Free; usize::from(pool)],
+            tags: alloc::vec![Tag::Free; usize::from(tags)],
+            large: allocate(usize::from(large) * LARGE)?,
+            large_free: (pool..tags).rev().collect(),
+            small: pool,
             doorbell: 0,
             pending: false,
             resources: allocate(crate::queue::RESOURCES)?,
@@ -196,6 +222,7 @@ impl<H: Hardware> QueuePair<H> {
             misses: 0,
             reinjections: 0,
             sent: 0,
+            bursts: 0,
             refused: 0,
             completed: 0,
         };
@@ -429,6 +456,7 @@ impl<H: Hardware> QueuePair<H> {
     pub fn statistics(&self) -> crate::Statistics {
         crate::Statistics {
             sent: self.transmit.sent,
+            bursts: self.transmit.bursts,
             refused: self.transmit.refused,
             completed: self.transmit.completed,
             received: self.receive.frames,
@@ -438,7 +466,7 @@ impl<H: Hardware> QueuePair<H> {
 
     /// Whether frames are in flight: buffers not yet completed, or descriptors the device has not said it read.
     fn in_flight(&self) -> bool {
-        self.transmit.free.len() < self.transmit.tags.len()
+        self.transmit.free.len() + self.transmit.large_free.len() < self.transmit.tags.len()
             || self.transmit.head != self.transmit.tail
     }
 
@@ -572,15 +600,29 @@ impl Transmit {
         }
     }
 
-    /// The frame of buffer `tag` completed: its buffer returned, if it was in flight. Returns whether it was.
+    /// The frame of buffer `tag` completed: its buffer returned, small or large, if it was in flight. Returns whether it was.
     fn complete(&mut self, tag: u16) -> bool {
         match self.tags.get_mut(usize::from(tag)) {
             Some(state) if *state != Tag::Free => {
                 *state = Tag::Free;
-                self.free.push(tag);
+                if tag < self.small {
+                    self.free.push(tag);
+                } else {
+                    self.large_free.push(tag);
+                }
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Ask for a descriptor completion on the descriptor at `last`, the last of a frame, if the last that asked is 32 or more before it.
+    fn report(&mut self, last: u32) -> u8 {
+        if last.wrapping_sub(self.reported) & (self.size - 1) >= REPORT_INTERVAL {
+            self.reported = last;
+            REPORT
+        } else {
+            0
         }
     }
 }
@@ -621,12 +663,7 @@ impl Transmitter<'_> {
         let descriptor = transmit.ring.part(last as usize * DESCRIPTOR, DESCRIPTOR);
         descriptor.write64_le(0, transmit.buffers.address() + offset as u64);
         // A descriptor completion asked for at most every 32 descriptors.
-        let report = if last.wrapping_sub(transmit.reported) & mask >= REPORT_INTERVAL {
-            transmit.reported = last;
-            REPORT
-        } else {
-            0
-        };
+        let report = transmit.report(last);
         let flags = PACKET | END_OF_PACKET | if checksum { CHECKSUM } else { 0 } | report;
         descriptor.write64_le(
             8,
@@ -637,4 +674,99 @@ impl Transmitter<'_> {
         transmit.sent += 1;
         true
     }
+
+    /// Transmit a burst of TCP segments, which `write` writes into a large buffer, of `LARGE` bytes, returning its length: for the device to cut its payload into segments of `size` bytes, each after a copy of its first `headers` bytes, completing each one's checksum, where `write` left the sum of the burst's pseudo-header, for its whole length, `offset` bytes into its TCP segment, which starts `start` bytes in. `write` returning `None` sends nothing. Returns `false` if the queue has no room. Only for sizes within `SEGMENT_SIZES`.
+    pub(crate) fn post_segmented(
+        &mut self,
+        headers: usize,
+        size: usize,
+        start: usize,
+        offset: usize,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        // The stack gives no others, but a context descriptor's fields would cut them short.
+        debug_assert!(headers < LARGE - BURST, "{headers} bytes of headers");
+        debug_assert!(
+            (SEGMENT_SIZES.0..=SEGMENT_SIZES.1).contains(&size),
+            "segments of {size} bytes"
+        );
+        let transmit = &mut *self.transmit;
+        let mask = transmit.size - 1;
+        let room = mask - (transmit.tail.wrapping_sub(transmit.head) & mask);
+        let Some(&tag) = transmit
+            .large_free
+            .last()
+            .filter(|_| room >= BURST_DESCRIPTORS + GAP)
+        else {
+            transmit.ran_out = true;
+            transmit.refused += 1;
+            return false;
+        };
+        let base = usize::from(tag - transmit.small) * LARGE;
+        // SAFETY: A large buffer no burst in flight has, which the device does not read until it is posted.
+        let buffer = unsafe { transmit.large.slice_mut(base, LARGE) };
+        let Some(length) = write(buffer) else {
+            return true;
+        };
+        let length = length.min(LARGE);
+        // The device counts each segment's length into its pseudo-header's sum, where the stack counted the burst's: taken out, as Linux's driver does.
+        let at = start + offset;
+        if let Some(field) = buffer.get_mut(at..at + 2) {
+            let sum = u16::from_be_bytes([field[0], field[1]]);
+            field
+                .copy_from_slice(&subtract(sum, length.saturating_sub(start) as u16).to_be_bytes());
+        }
+        let address = transmit.large.address() + base as u64;
+        transmit.large_free.pop();
+        transmit.tags[usize::from(tag)] = Tag::Sent;
+        // The TSO context descriptor: the payload to cut, its segments' size, and the headers each repeats.
+        let context = transmit
+            .ring
+            .part(transmit.tail as usize * DESCRIPTOR, DESCRIPTOR);
+        let payload = length.saturating_sub(headers) as u64;
+        context.write64_le(
+            0,
+            (payload & 0xFF_FFFF) | (size as u64 & 0x3FFF) << 32 | (headers as u64 & 0xFF) << 48,
+        );
+        context.write64_le(8, u64::from(SEGMENTATION | SEGMENTING));
+        transmit.tail = (transmit.tail + 1) & mask;
+        // The general context descriptor, as before every frame.
+        let general = transmit
+            .ring
+            .part(transmit.tail as usize * DESCRIPTOR, DESCRIPTOR);
+        general.write64_le(0, 0);
+        general.write64_le(8, u64::from(CONTEXT));
+        transmit.tail = (transmit.tail + 1) & mask;
+        // The data, a descriptor for each `DATA_LIMIT` bytes, each with the burst's tag, the last its end.
+        let mut written = 0;
+        while written < length {
+            let piece = (length - written).min(DATA_LIMIT);
+            let last = transmit.tail;
+            let descriptor = transmit.ring.part(last as usize * DESCRIPTOR, DESCRIPTOR);
+            descriptor.write64_le(0, address + written as u64);
+            written += piece;
+            let end = if written == length {
+                END_OF_PACKET | transmit.report(last)
+            } else {
+                0
+            };
+            descriptor.write64_le(
+                8,
+                u64::from(PACKET | CHECKSUM | end)
+                    | u64::from(tag) << 32
+                    | (piece as u64 & 0x3FFF) << 48,
+            );
+            transmit.tail = (transmit.tail + 1) & mask;
+        }
+        transmit.pending = true;
+        transmit.sent += 1;
+        transmit.bursts += 1;
+        true
+    }
+}
+
+/// `sum` less `value`, in ones' complement.
+fn subtract(sum: u16, value: u16) -> u16 {
+    let total = u32::from(sum) + u32::from(!value);
+    ((total & 0xFFFF) + (total >> 16)) as u16
 }

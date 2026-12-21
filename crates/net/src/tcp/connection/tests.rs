@@ -628,6 +628,28 @@ fn lengths(segments: &[Segment]) -> Vec<usize> {
 }
 
 #[test]
+fn bursts_only_within_the_sizes_the_device_cuts() {
+    // A device that cuts segments larger than the connection's alone: each segment sent as it is.
+    let (mut client, _) = pair();
+    client.set_burst(64_000);
+    client.set_burst_sizes(Some((SEGMENT + 1, 9_728)));
+    client.set_nodelay(true);
+    client.write([&[1u8; 4096][..]]).unwrap();
+    assert!(
+        lengths(&emitted(&mut client, 1))
+            .iter()
+            .all(|&length| length <= SEGMENT)
+    );
+    // One that cuts the connection's: a burst.
+    let (mut client, _) = pair();
+    client.set_burst(64_000);
+    client.set_burst_sizes(Some((88, SEGMENT)));
+    client.set_nodelay(true);
+    client.write([&[1u8; 4096][..]]).unwrap();
+    assert_eq!(lengths(&emitted(&mut client, 1)), [4096]);
+}
+
+#[test]
 fn hands_a_device_bursts_of_whole_segments_to_cut() {
     let (mut client, mut server) = pair();
     client.set_burst(64_000);

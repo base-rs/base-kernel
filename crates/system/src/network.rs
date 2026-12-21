@@ -207,6 +207,10 @@ fn shard(
             stack.set_segmentation(burst, ipv6);
         }
     }
+    // A device that cuts segments of some sizes alone is handed bursts of those.
+    if let Some((smallest, largest)) = device.as_ref().and_then(QueuePair::segmentation_sizes) {
+        stack.set_segmentation_sizes(smallest, largest);
+    }
     // Unpredictable ephemeral ports and TCP sequence numbers, from the processor's random number generator.
     let random = || arch::rdrand().unwrap_or(0);
     stack.seed_ephemeral_ports(random());

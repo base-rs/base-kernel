@@ -155,8 +155,9 @@ fn main() -> std::io::Result<()> {
             let statistics = base_kernel_system::network::lock(shard).statistics();
             if let Some(statistics) = statistics {
                 println!(
-                    "network: {when}shard {shard} sent {}, refused {}, completed {}, received {}, dropped {}.",
+                    "network: {when}shard {shard} sent {}, {} of them bursts, refused {}, completed {}, received {}, dropped {}.",
                     statistics.sent,
+                    statistics.bursts,
                     statistics.refused,
                     statistics.completed,
                     statistics.received,

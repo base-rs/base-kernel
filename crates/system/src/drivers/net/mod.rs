@@ -150,6 +150,10 @@ pub fn probe(functions: &[Function], pairs: usize) -> Option<Started> {
 }
 
 /// One receive and transmit queue pair of a network device, for one shard of the network, whichever driver's it is.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one pair a shard, whose sizes differ by a few hundred bytes, which boxing would trade for a pointer to follow each frame"
+)]
 pub enum QueuePair {
     #[cfg(feature = "virtio-net")]
     Virtio(virtio::QueuePair),
@@ -202,10 +206,11 @@ macro_rules! each {
     };
 }
 
-/// What a queue pair has done since it started, as its driver counts it: frames written and sent; attempts refused for want of room, which a sender retrying counts again; frames the device completed, whose buffers came back, so that sent less completed is what is in flight or missed; and frames received, and completions or descriptors dropped, of which a frame spanning several counts each.
+/// What a queue pair has done since it started, as its driver counts it: frames written and sent, and of them bursts of TCP segments for the device to cut; attempts refused for want of room, which a sender retrying counts again; frames the device completed, whose buffers came back, so that sent less completed is what is in flight or missed; and frames received, and completions or descriptors dropped, of which a frame spanning several counts each.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Statistics {
     pub sent: u64,
+    pub bursts: u64,
     pub refused: u64,
     pub completed: u64,
     pub received: u64,
@@ -244,6 +249,11 @@ impl QueuePair {
     /// The most payload a TCP segment over IPv6 if `ipv6`, or else IPv4, may carry for the device to cut into segments (see `Transmitter::send_segmented`), if it cuts them.
     pub fn segmentation(&self, ipv6: bool) -> Option<usize> {
         each!(self, pair => pair.segmentation(ipv6))
+    }
+
+    /// The segment sizes, at least and at most, the device cuts bursts into, if it limits them.
+    pub fn segmentation_sizes(&self) -> Option<(usize, usize)> {
+        each!(self, pair => pair.segmentation_sizes())
     }
 
     /// Notify the device of frames posted since the last flush.
