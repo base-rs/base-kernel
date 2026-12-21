@@ -71,6 +71,7 @@ const ADMIN_QUEUE_BASE_LOW: usize = 0x24;
 const ADMIN_QUEUE_LENGTH: usize = 0x28;
 
 /// In `DEVICE_STATUS`: the link is up; and, from a device of revision 1 or later, it has reset.
+const DEVICE_RESET_REQUESTED: u32 = 1 << 1;
 const DEVICE_LINK_UP: u32 = 1 << 2;
 const DEVICE_IS_RESET: u32 = 1 << 4;
 /// In `DRIVER_STATUS`: run the admin queue; reset.
@@ -325,6 +326,22 @@ fn describe<H: Hardware>(hardware: &H, admin: &mut AdminQueue) -> Result<Descrip
     let description = description::parse(&memory.read(0, PAGE))?;
     hardware.described(&description);
     Ok(description)
+}
+
+/// Whether the device at `hardware` asks to be reset, as its status register says when it raises its management interrupt (Linux's `gve_handle_status`).
+pub fn reset_requested<H: Hardware>(hardware: &H) -> bool {
+    u32::from_be(hardware.read32(DEVICE_STATUS)) & DEVICE_RESET_REQUESTED != 0
+}
+
+/// Reset the device at `hardware`, so that it reaches none of the memory it was given, and set it up again, as `start` does, with new queues: as Linux's `gve_reset` does when the device asks. The old queue pairs are not to be used after; their memory, once this returns, the device does not reach.
+pub fn restart<H: Hardware + Clone>(
+    hardware: H,
+    revision: u8,
+    entries: u16,
+    pairs: usize,
+) -> Result<Gvnic<H>, Error> {
+    reset(&hardware, revision);
+    start(hardware, revision, entries, pairs)
 }
 
 /// At least `size` bytes of the device's memory, in whole pages.

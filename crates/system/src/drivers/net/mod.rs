@@ -108,6 +108,32 @@ const DRIVERS: &[Driver] = &[
     },
 ];
 
+/// Whether the network device can be reset and set up again (`restart`): gVNIC's can.
+pub fn resettable() -> bool {
+    #[cfg(feature = "gvnic")]
+    return gvnic::resettable();
+    #[cfg(not(feature = "gvnic"))]
+    false
+}
+
+/// Whether the network device asks to be reset: gVNIC's may, through its management interrupt.
+pub fn reset_requested() -> bool {
+    #[cfg(feature = "gvnic")]
+    return gvnic::reset_requested();
+    #[cfg(not(feature = "gvnic"))]
+    false
+}
+
+/// Reset the network device and set it up again, as `gvnic::restart` does: its new queue pairs, for the shards in turn. The old pairs are not to be used after. Only a gVNIC device is reset so.
+pub fn restart() -> Result<Vec<QueuePair>, alloc::string::String> {
+    #[cfg(feature = "gvnic")]
+    return gvnic::restart().map(|pairs| pairs.into_iter().map(QueuePair::Gvnic).collect());
+    #[cfg(not(feature = "gvnic"))]
+    Err(alloc::string::String::from(
+        "no device the kernel can reset",
+    ))
+}
+
 /// The first network device, in PCI's order, that a driver the image has sets up, with up to `pairs` queue pairs: its MAC address and its queue pairs. Each before it is named: one its driver could not set up, saying why; one whose driver the image was built without, with the feature that builds it; and any other network controller, such as ENA, as one no driver takes, so that a cloud's serial log says why the network is missing.
 pub fn probe(functions: &[Function], pairs: usize) -> Option<Started> {
     for function in functions {

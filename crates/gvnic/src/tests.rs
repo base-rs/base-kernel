@@ -751,3 +751,27 @@ fn keeps_within_its_memory() {
     let memory = unsafe { Memory::new(bytes.as_mut_ptr(), 0x1000, 16) };
     memory.part(12, 8);
 }
+
+#[test]
+fn starts_again_when_the_device_asks_to_be_reset() {
+    for revision in [0, 1] {
+        let model = device(Descriptor::default());
+        let gvnic = start(model.clone(), revision, 5, 2).unwrap();
+        assert!(!crate::reset_requested(&model));
+        model.state().reset_requested = true;
+        assert!(crate::reset_requested(&model));
+        let sent = model.state().sent.len();
+        drop(gvnic);
+        let mut gvnic = crate::restart(model.clone(), revision, 5, 2).unwrap();
+        assert!(
+            !crate::reset_requested(&model),
+            "the reset answers the request"
+        );
+        // New queues, which carry frames as the first did.
+        assert_eq!(gvnic.pairs.len(), 2);
+        let pair = &mut gvnic.pairs[0];
+        assert!(pair.transmitter().send(|_| Some(60)));
+        pair.flush();
+        assert_eq!(model.state().sent.len(), sent + 1);
+    }
+}
