@@ -207,8 +207,8 @@ cat >"$directory/linux.sh" <<EOF
 #!/bin/bash
 gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/local/bin/bench
 ulimit -n 65536
-# How Linux idles, which its idle time counts: whether it polls before halting.
-echo "bench-linux: cpuidle driver \$(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null), governor \$(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null)" >/dev/ttyS0
+# How Linux idles, which its idle time counts: whether it polls before halting. Said to the script's output, which GCE's runner puts on the serial port, as it does not what is written to the port itself.
+echo "bench-linux: cpuidle driver \$(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null), governor \$(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null)"
 nohup /usr/local/bin/bench both 7 >/dev/ttyS0 2>&1 &
 EOF
 # The client lasts the run: 10 minutes, and 16 a round at most.
