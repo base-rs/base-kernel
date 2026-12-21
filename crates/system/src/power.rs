@@ -48,6 +48,22 @@ pub fn init() {
         kprintln!("base-kernel: power: no ACPI power management; the power button does nothing");
         return;
     };
+    if let Some((a, b)) = soft_off {
+        kprintln!(
+            "base-kernel: power: soft-off writes \\_S5's sleep type {a} to PM1a's control block {:#x}{}{}",
+            fadt.pm1a_control,
+            if fadt.pm1b_control != 0 {
+                alloc::format!(", and {b} to PM1b's {:#x}", fadt.pm1b_control)
+            } else {
+                alloc::string::String::new()
+            },
+            if fadt.sleep_control.is_some() {
+                ", or hardware-reduced ACPI's sleep control"
+            } else {
+                ""
+            }
+        );
+    }
     if soft_off.is_none() {
         kprintln!(
             "base-kernel: power: no \\_S5 in the DSDT or an SSDT, of tables {}; exiting resets the machine, which a cloud may start again",

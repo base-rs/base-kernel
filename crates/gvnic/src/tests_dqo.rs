@@ -344,6 +344,10 @@ fn drops_frames_with_errors_spanning_buffers_or_naming_none_posted() {
         6
     );
     assert_eq!(received, [frame(64, 4)]);
+    assert_eq!(
+        (pair.statistics().received, pair.statistics().dropped),
+        (1, 5)
+    );
     // The first of each reason, said once: the second frame of the spanning one is not.
     let said: Vec<_> = model
         .state()
@@ -480,6 +484,15 @@ fn says_once_that_its_transmit_queue_ran_out() {
         said,
         ["queue pair 0's transmit queue ran out of room, of 31 buffers"]
     );
+    // As many as the ring has room for, two refused, none completed.
+    let statistics = pair.statistics();
+    assert_eq!(
+        (statistics.sent, statistics.refused, statistics.completed),
+        (29, 2, 0)
+    );
+    model.state().complete_transmit(0, PACKET, 0);
+    pair.reclaim();
+    assert_eq!(pair.statistics().completed, 1);
 }
 
 #[test]

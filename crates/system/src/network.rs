@@ -598,6 +598,13 @@ impl Shard {
         &self.stack
     }
 
+    /// What the shard's queue pair has done, if it has one whose driver counts it.
+    pub fn statistics(&self) -> Option<crate::drivers::net::Statistics> {
+        self.device
+            .as_ref()
+            .and_then(crate::drivers::net::QueuePair::statistics)
+    }
+
     pub fn has_device(&self) -> bool {
         self.device.is_some()
     }

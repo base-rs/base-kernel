@@ -428,6 +428,11 @@ impl Stack {
         }
     }
 
+    /// How many resets TCP has sent for segments for no connection: such as a connection's segments handed to a shard that lacks it.
+    pub fn tcp_resets(&self) -> u64 {
+        self.tcp.resets
+    }
+
     /// Whether this stack has a TCP connection between `local` and `remote`, to decide where a frame that `steer` could not place goes.
     pub fn has_tcp_connection(&self, local: SocketAddr, remote: SocketAddr) -> bool {
         self.tcp.has_connection(local, remote)

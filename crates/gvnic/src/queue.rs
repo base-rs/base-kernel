@@ -70,6 +70,10 @@ struct Transmit {
     /// Descriptors posted since the doorbell was last rung.
     pending: bool,
     resources: Memory,
+    /// Frames sent, refused, and completed.
+    sent: u64,
+    refused: u64,
+    completed: u64,
 }
 
 struct Receive {
@@ -86,6 +90,11 @@ struct Receive {
     doorbell: u32,
     /// Whether the frame being received spans descriptors, and so is dropped to its last.
     dropping: bool,
+    /// The reasons frames were dropped for, a bit each, to say the first of each.
+    dropped: u8,
+    /// Frames received, and dropped.
+    frames: u64,
+    discarded: u64,
     resources: Memory,
 }
 
@@ -152,6 +161,9 @@ impl<H: Hardware> QueuePair<H> {
             doorbell: 0,
             pending: false,
             resources: allocate(RESOURCES)?,
+            sent: 0,
+            refused: 0,
+            completed: 0,
         };
         let receive = Receive {
             descriptors: allocate(receive_entries as usize * RECEIVE_DESCRIPTOR)?,
@@ -163,7 +175,10 @@ impl<H: Hardware> QueuePair<H> {
             filled: 0,
             doorbell: 0,
             dropping: false,
+            dropped: 0,
             resources: allocate(RESOURCES)?,
+            frames: 0,
+            discarded: 0,
         };
         // Each descriptor's page, by its offset into the queue's.
         for slot in 0..receive_entries as usize {
@@ -304,10 +319,28 @@ impl<H: Hardware> QueuePair<H> {
             receive.sequence = receive.sequence % 7 + 1;
             taken += 1;
             let continues = flags & RECEIVE_CONTINUES != 0;
-            let whole = !receive.dropping
-                && !continues
-                && flags & RECEIVE_ERROR == 0
-                && (RECEIVE_PAD + 1..=usize::from(RECEIVE_BUFFER)).contains(&length);
+            // Why the frame is dropped, if it is: an error, its spanning descriptors, or its length.
+            let reason = if flags & RECEIVE_ERROR != 0 {
+                Some((0, "says it has an error"))
+            } else if receive.dropping || continues {
+                Some((1, "spans descriptors"))
+            } else if !(RECEIVE_PAD + 1..=usize::from(RECEIVE_BUFFER)).contains(&length) {
+                Some((2, "has a length beyond its buffer"))
+            } else {
+                None
+            };
+            if let Some((bit, why)) = reason
+                && receive.dropped & (1 << bit) == 0
+            {
+                receive.dropped |= 1 << bit;
+                self.hardware.note(format_args!(
+                    "queue pair {}'s receive descriptor {why}, and is dropped, the first so: length {length}, flags {flags:#06x}",
+                    self.placement.index
+                ));
+            }
+            let whole = reason.is_none();
+            receive.frames += u64::from(whole);
+            receive.discarded += u64::from(!whole);
             receive.dropping = continues;
             if whole {
                 let buffers = receive.buffers;
@@ -356,7 +389,19 @@ impl<H: Hardware> QueuePair<H> {
         let finished = transmit.counter.read32(0);
         let count = finished.wrapping_sub(transmit.done);
         transmit.done = finished;
+        transmit.completed += u64::from(count);
         count as usize
+    }
+
+    /// What the pair has done since it started.
+    pub fn statistics(&self) -> crate::Statistics {
+        crate::Statistics {
+            sent: self.transmit.sent,
+            refused: self.transmit.refused,
+            completed: self.transmit.completed,
+            received: self.receive.frames,
+            dropped: self.receive.discarded,
+        }
     }
 
     /// Unmask the notification block's interrupt at `which`, 0 for the transmit queue's and 1 for the receive queue's; and mask it again, returning `false`, if `ready` says what it would announce is already here.
@@ -423,6 +468,7 @@ impl Transmitter<'_> {
     ) -> bool {
         let transmit = &mut *self.transmit;
         if transmit.posted.wrapping_sub(transmit.done) >= transmit.slots {
+            transmit.refused += 1;
             return false;
         }
         let offset = (transmit.posted & (transmit.slots - 1)) as usize * TRANSMIT_BUFFER;
@@ -453,6 +499,7 @@ impl Transmitter<'_> {
         descriptor.write64(8, offset as u64);
         transmit.posted = transmit.posted.wrapping_add(1);
         transmit.pending = true;
+        transmit.sent += 1;
         true
     }
 }

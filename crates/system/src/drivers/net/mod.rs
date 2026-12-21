@@ -202,9 +202,24 @@ macro_rules! each {
     };
 }
 
+/// What a queue pair has done since it started, as its driver counts it: frames written and sent; attempts refused for want of room, which a sender retrying counts again; frames the device completed, whose buffers came back, so that sent less completed is what is in flight or missed; and frames received, and completions or descriptors dropped, of which a frame spanning several counts each.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Statistics {
+    pub sent: u64,
+    pub refused: u64,
+    pub completed: u64,
+    pub received: u64,
+    pub dropped: u64,
+}
+
 // Without a driver, the operations have nothing to give their arguments to: no queue pair exists to call them.
 #[cfg_attr(not(feature = "network-driver"), allow(unused_variables, unused_mut))]
 impl QueuePair {
+    /// What the pair has done, if its driver counts it.
+    pub fn statistics(&self) -> Option<Statistics> {
+        each!(self, pair => pair.statistics())
+    }
+
     /// Route the pair's interrupts to `vector` on the CPU with this APIC ID.
     pub fn route_interrupts(&self, apic_id: u32, vector: u8) -> Result<(), &'static str> {
         each!(self, pair => pair.route_interrupts(apic_id, vector))

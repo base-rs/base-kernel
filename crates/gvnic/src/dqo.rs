@@ -116,6 +116,10 @@ struct Transmit {
     /// Frames the device missed, and re-injected, to say the first, the tenth, the hundredth and so on.
     misses: u64,
     reinjections: u64,
+    /// Frames sent, refused, and completed.
+    sent: u64,
+    refused: u64,
+    completed: u64,
 }
 
 struct Receive {
@@ -136,6 +140,9 @@ struct Receive {
     /// Whether a completion has been seen, to say the first; and the reasons frames were dropped for, a bit each, to say the first of each.
     seen: bool,
     dropped: u8,
+    /// Frames received, and dropped.
+    frames: u64,
+    discarded: u64,
 }
 
 /// One transmit and receive queue pair, for one shard of the network.
@@ -188,6 +195,9 @@ impl<H: Hardware> QueuePair<H> {
             said_ran_out: false,
             misses: 0,
             reinjections: 0,
+            sent: 0,
+            refused: 0,
+            completed: 0,
         };
         let receive = Receive {
             queue: allocate(receive as usize * BUFFER_DESCRIPTOR)?,
@@ -206,6 +216,8 @@ impl<H: Hardware> QueuePair<H> {
             resources: allocate(crate::queue::RESOURCES)?,
             seen: false,
             dropped: 0,
+            frames: 0,
+            discarded: 0,
         };
         let [transmit_interrupt, receive_interrupt] =
             [placement.transmit_block, placement.receive_block]
@@ -371,11 +383,13 @@ impl<H: Hardware> QueuePair<H> {
                     self.placement.index
                 ));
             }
+            let whole = reason.is_none();
+            receive.frames += u64::from(whole);
+            receive.discarded += u64::from(!whole);
             let Some(posted) = posted else {
                 continue;
             };
             *posted = false;
-            let whole = reason.is_none();
             receive.dropping = !end;
             if whole {
                 let buffers = receive.buffers;
@@ -408,6 +422,17 @@ impl<H: Hardware> QueuePair<H> {
             self.hardware
                 .ring(self.interrupts[which], (ENABLE | NO_UPDATE).to_le());
             self.armed[which] = true;
+        }
+    }
+
+    /// What the pair has done since it started.
+    pub fn statistics(&self) -> crate::Statistics {
+        crate::Statistics {
+            sent: self.transmit.sent,
+            refused: self.transmit.refused,
+            completed: self.transmit.completed,
+            received: self.receive.frames,
+            dropped: self.receive.discarded,
         }
     }
 
@@ -465,7 +490,11 @@ impl<H: Hardware> QueuePair<H> {
                 }
                 PACKET_COMPLETION if value & MISS_TAG != 0 => transmit.miss(value & !MISS_TAG),
                 MISS => transmit.miss(value),
-                PACKET_COMPLETION | REINJECTION => count += usize::from(transmit.complete(value)),
+                PACKET_COMPLETION | REINJECTION => {
+                    let completed = transmit.complete(value);
+                    transmit.completed += u64::from(completed);
+                    count += usize::from(completed);
+                }
                 _ => {}
             }
             // Missed frames, which the device's fast path did not send, and those it re-injected, which it did after all: the first, the tenth, the hundredth and so on.
@@ -569,6 +598,7 @@ impl Transmitter<'_> {
         let room = mask - (transmit.tail.wrapping_sub(transmit.head) & mask);
         let Some(&tag) = transmit.free.last().filter(|_| room >= 2 + GAP) else {
             transmit.ran_out = true;
+            transmit.refused += 1;
             return false;
         };
         let offset = usize::from(tag) * BUFFER;
@@ -604,6 +634,7 @@ impl Transmitter<'_> {
         );
         transmit.tail = (transmit.tail + 1) & mask;
         transmit.pending = true;
+        transmit.sent += 1;
         true
     }
 }

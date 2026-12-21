@@ -679,6 +679,7 @@ fn resets_segments_for_nobody() {
     stack.receive(&tcp_frame(&stray, b"x"), 0, &mut frames, &mut Vec::new());
     let (reset, _) = sent_tcp(&frames.sent[1]);
     assert_eq!((reset.flags, reset.sequence), (Flags::RST, Sequence(77)));
+    assert_eq!(stack.tcp_resets(), 2);
     // Resets draw nothing; a listener ignores segments without SYN or ACK, and resets acknowledgments.
     stack.receive(
         &tcp_frame(
