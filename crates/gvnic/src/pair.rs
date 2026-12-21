@@ -92,6 +92,11 @@ impl<H: Hardware> QueuePair<H> {
         each!(self, pair => pair.reclaim())
     }
 
+    /// What the pair has done since it started.
+    pub fn statistics(&self) -> crate::Statistics {
+        each!(self, pair => pair.statistics())
+    }
+
     /// Ask for an interrupt when frames arrive. Returns `false` if frames arrived already, so the caller must not wait.
     pub fn enable_receive_interrupts(&mut self) -> bool {
         each!(self, pair => pair.enable_receive_interrupts())

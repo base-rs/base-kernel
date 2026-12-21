@@ -143,6 +143,20 @@ fn main() -> std::io::Result<()> {
                     .tcp_resets())
                 .sum::<u64>(),
         );
+        // Each shard's queue pair, as its driver counts it, so that one that stalls shows.
+        for shard in 0..base_kernel_system::network::count() {
+            let statistics = base_kernel_system::network::lock(shard).statistics();
+            if let Some(statistics) = statistics {
+                println!(
+                    "network: {when}shard {shard} sent {}, refused {}, completed {}, received {}, dropped {}.",
+                    statistics.sent,
+                    statistics.refused,
+                    statistics.completed,
+                    statistics.received,
+                    statistics.dropped
+                );
+            }
+        }
     };
     scheduler.block_on(async {
         let mut elapsed = 0;

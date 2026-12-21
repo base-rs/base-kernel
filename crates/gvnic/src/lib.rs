@@ -32,6 +32,16 @@ pub use memory::Memory;
 pub use pair::{QueuePair, Transmitter};
 pub use queue::Doorbells;
 
+/// What a queue pair has done since it started: frames sent, refused for want of room, and completed by the device; and frames received, and dropped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Statistics {
+    pub sent: u64,
+    pub refused: u64,
+    pub completed: u64,
+    pub received: u64,
+    pub dropped: u64,
+}
+
 use admin::AdminQueue;
 use alloc::vec::Vec;
 

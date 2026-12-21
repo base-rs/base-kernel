@@ -245,6 +245,16 @@ fn sends_no_more_than_its_buffers_hold() {
     assert!(pair.transmitter().send(|_| None));
     assert!(pair.transmitter().send(|_| Some(3000)));
     pair.flush();
+    // Nine sent, one refused, eight completed; nothing received.
+    assert_eq!(
+        pair.statistics(),
+        crate::Statistics {
+            sent: 9,
+            refused: 1,
+            completed: 8,
+            ..crate::Statistics::default()
+        }
+    );
     let state = model.state();
     assert_eq!(state.sent.len(), 9);
     assert_eq!(state.sent[8].frame.len(), 2048);
@@ -334,6 +344,29 @@ fn drops_frames_with_errors_or_spanning_descriptors() {
         7
     );
     assert_eq!(received, [frame(64, 5)]);
+    assert_eq!(
+        (pair.statistics().received, pair.statistics().dropped),
+        (1, 6)
+    );
+    // The first of each reason, said once.
+    let said: Vec<_> = model
+        .state()
+        .notes
+        .iter()
+        .filter_map(|note| {
+            note.strip_prefix("queue pair 0's receive descriptor ")?
+                .split_once(", and is dropped")
+                .map(|(why, _)| std::string::String::from(why))
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "says it has an error",
+            "spans descriptors",
+            "has a length beyond its buffer"
+        ]
+    );
 }
 
 #[test]

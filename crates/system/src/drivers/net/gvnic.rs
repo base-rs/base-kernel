@@ -196,6 +196,18 @@ pub struct Transmitter<'a>(gvnic::Transmitter<'a>);
 
 impl QueuePair {
     /// Route both of the pair's interrupts to `vector` on the CPU with this APIC ID.
+    /// What the pair has done since it started.
+    pub fn statistics(&self) -> Option<super::Statistics> {
+        let statistics = self.pair.statistics();
+        Some(super::Statistics {
+            sent: statistics.sent,
+            refused: statistics.refused,
+            completed: statistics.completed,
+            received: statistics.received,
+            dropped: statistics.dropped,
+        })
+    }
+
     pub fn route_interrupts(&self, apic_id: u32, vector: u8) -> Result<(), &'static str> {
         self.pair
             .entries()

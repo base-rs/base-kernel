@@ -376,6 +376,11 @@ fn command(control: &mut Queue, header: [u8; 2], data: &[u8]) -> Result<(), &'st
 }
 
 impl QueuePair {
+    /// Nothing: virtio-net's driver counts nothing yet.
+    pub fn statistics(&self) -> Option<super::Statistics> {
+        None
+    }
+
     /// Route the pair's interrupt to `vector` on the CPU with this APIC ID.
     pub fn route_interrupts(&self, apic_id: u32, vector: u8) -> Result<(), &'static str> {
         self.transport.route(self.entry, apic_id, vector)
