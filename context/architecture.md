@@ -386,7 +386,20 @@ Measured so, from one client in three rounds, our kernel, Linux and our kernel a
 | echo, 8 connections, 64 KiB | 1,860 MB/s, 274 µs, 520 µs | 1,949 MB/s, 236 µs, 638 µs | 1,946 MB/s, 243 µs, 607 µs |
 | HTTP, 64 connections | 467,306 requests/s, 132 µs, 217 µs | 463,678, 133 µs, 221 µs | 472,130, 131 µs, 202 µs |
 
-Its two rounds' throughputs agree within 5%, so the drift over a run is small, though their pings differ by 8 µs at the median. Ping is the idle round trip, through each server's kernel, which wakes for each: not the network's alone. In this one round of Linux's, a lone connection's exchanges were a fifth faster on ours, and its pings 10 to 20 µs quicker: a cost of each packet on Linux's side, perhaps the moderation of gVNIC's interrupts that its driver sets on DQO, 20 µs for receiving and 50 µs for transmitting, which ours does not, to be tried with it off (`ethtool -C`); bulk over one connection was 15% faster; under load, with 64 connections or 8 in bulk, the three are within 5% of each other, near what the client gives: the n2-standard-8's 16 Gbps leaves at about 1,950 MB/s, which every server reached in bulk, and its echo client and oha may bound the rest. The servers' own limits, and what segmentation offload saves, need a client that is not the bound: more of the quota, or servers held to fewer workers.
+Its two rounds' throughputs agree within 5%, so the drift over a run is small, though their pings differ by 8 µs at the median. Ping is the idle round trip, through each server's kernel, which wakes for each: not the network's alone. In this one round of Linux's, a lone connection's exchanges were a fifth faster on ours, and its pings 10 to 20 µs quicker: a cost of each packet on Linux's side, perhaps the moderation of gVNIC's interrupts that its driver sets on DQO, 20 µs for receiving and 50 µs for transmitting, which ours does not, to be tried with it off (`ethtool -C`); bulk over one connection was 15% faster; under load, with 64 connections or 8 in bulk, the three are within 5% of each other, near what the client gives: the n2-standard-8's 16 Gbps leaves at about 1,950 MB/s, which every server reached in bulk, and its echo client and oha may bound the rest. The servers' own limits, and what segmentation offload saves, need a client that is not the bound: more of the quota, or servers held to fewer workers. A request for more of the quota, 48 vCPUs in all and 24 of C3's, was refused, as new projects' often are.
+
+A run's rounds then still differed by as much as twice, for a lone connection, as each server landed nearer the client or further: so the benchmark places the client and each server by a compact placement policy of the run's own. With it, and with segmentation offload (below, under gVNIC's TSO), three rounds, our kernel, Linux and our kernel again, from one n2-standard-8:
+
+| Test | base-kernel, round 1 | Linux, round 2 | base-kernel, round 3 |
+|---|---|---|---|
+| ping, 200 10 ms apart | p50 91 µs, p99 143 µs | 96 µs, 173 µs | 98 µs, 577 µs |
+| echo, 1 connection, 64 B | 24,492 requests/s, 39 µs, 78 µs | 21,126, 46 µs, 85 µs | 25,077, 38 µs, 74 µs |
+| echo, 64 connections, 64 B | 493,508, 126 µs, 235 µs | 464,067, 134 µs, 238 µs | 494,790, 126 µs, 233 µs |
+| echo, 1 connection, 64 KiB | 532 MB/s each way, 117 µs, 185 µs | 465 MB/s, 139 µs, 194 µs | 535 MB/s, 116 µs, 191 µs |
+| echo, 8 connections, 64 KiB | 1,950 MB/s, 234 µs, 663 µs | 1,945 MB/s, 238 µs, 653 µs | 1,940 MB/s, 236 µs, 749 µs |
+| HTTP, 64 connections | 469,782 requests/s, 132 µs, 199 µs | 463,063, 133 µs, 224 µs | 459,546, 135 µs, 214 µs |
+
+Its two rounds agree within 3% in every test, which they had not before: a lone connection's exchanges are 17% faster than Linux's, with a median 7 µs shorter; 64 connections' 6% faster; bulk over one connection 15%; and bulk over 8, and HTTP, level, where the client's 16 Gbps, and its load generators, bound all three. The servers' own limits are still beyond what this client shows.
 
 ## Testing
 
