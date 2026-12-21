@@ -165,8 +165,10 @@ where
         tasks.push(
             scheduler
                 .spawn(async move {
+                    // A benchmark that serves less than it was asked to fails at once, rather than measure half.
                     if let Err(error) = serve(task_scheduler, mode, port).await {
                         eprintln!("bench: serving {mode:?} on port {port} failed: {error}");
+                        std::process::exit(1);
                     }
                 })
                 .map_err(io::Error::other)?,

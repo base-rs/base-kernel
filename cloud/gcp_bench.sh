@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
-# Measure our kernel against Linux on Google Compute Engine, from a client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--guests "base-kernel linux"] [--seconds SECONDS] [--scheduler PATH] [--bucket NAME] | --sweep
+# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start each server, on gVNIC, c3-standard-4 by default (`--machine-type`), and a client, a Debian instance, n2-standard-8 by default (`--client-type`), as a new project allows only 8 of C3's vCPUs a region,, which, from its startup script, measures each server in turn: echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, which this script reads until it is done, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it). Everything made, but the bucket, is deleted at the end, unless `--keep`; and each instance deletes itself after 30 minutes, whatever becomes of this script. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
+# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`; and each instance deletes itself after 30 minutes, whatever becomes of this script. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
-# A run of two c3-standard-4 instances and an n2-standard-8 takes about 15 minutes, about US$0.25.
+# A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" machine=c3-standard-4 client=n2-standard-8 guests="base-kernel linux" seconds=10 bucket="" scheduler="../base-scheduler"
-usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--guests \"base-kernel linux\"] [--seconds SECONDS] [--scheduler PATH] [--bucket NAME] | --sweep"
+dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler"
+usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
 	--keep) keep=yes ;;
-	--sweep) exec cloud/gcp.sh --sweep ;;
-	--machine-type | --client-type | --guests | --seconds | --scheduler | --bucket)
+	--sweep) sweep=yes ;;
+	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		case "$1" in
 		--machine-type) machine="$2" ;;
 		--client-type) client="$2" ;;
-		--guests) guests="$2" ;;
+		--order) order="$2" ;;
 		--seconds) seconds="$2" ;;
 		--scheduler) scheduler="$2" ;;
 		--bucket) bucket="gs://${2#gs://}" bucket="${bucket%/}" ;;
@@ -29,13 +29,18 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
+if [ -n "$sweep" ]; then
+	exec cloud/gcp.sh --sweep ${dry:+--dry-run} ${bucket:+--bucket "$bucket"}
+fi
 [ "$seconds" -gt 0 ] 2>/dev/null || { echo "$usage" >&2; exit 2; }
-for guest in $guests; do
+[ -n "$order" ] || { echo "$usage" >&2; exit 2; }
+for guest in $order; do
 	case "$guest" in
 	base-kernel | linux) ;;
 	*) echo "cloud/gcp_bench.sh: no such guest: $guest" >&2; exit 2 ;;
 	esac
 done
+[ -d "$scheduler" ] || { echo "cloud/gcp_bench.sh: no base-scheduler checkout at $scheduler (--scheduler PATH)" >&2; exit 2; }
 # Each command that makes, uses or deletes something in the project: printed, and run unless dry.
 cloud() {
 	echo "+ $*" >&2
@@ -57,19 +62,16 @@ name="base-kernel-test-$(date +%Y%m%d-%H%M%S)"
 bucket=${bucket:-"gs://$project-images"}
 label=base-kernel-test=true
 range=10.128.0.0/20
-# oha's release, by its checksum.
+# oha's release, by its checksum; and the newest glibc a Linux program built here may need, Debian 13's.
 oha_url=https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64
 oha_sha256=85c6eb98066b8c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2
+glibc=2.41
 
 target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 [ -n "$target" ] || { echo "cloud/gcp_bench.sh: cargo metadata names no target directory" >&2; exit 1; }
 results="$target/cloud/gcp-bench"
 directory=$(mktemp -d)
-servers=()
-for guest in $guests; do
-	servers+=("$name-$guest")
-done
-instances=("${servers[@]}" "$name-client")
+instances=()
 made=""
 
 cleanup() {
@@ -81,15 +83,15 @@ cleanup() {
 		done
 		echo "cloud/gcp_bench.sh: serial output in $results/$name-*.serial.log" >&2
 	fi
-	if [ -z "$keep" ]; then
+	if [ -z "$keep" ] && { [ -n "$made" ] || [ -n "$dry" ]; }; then
 		for instance in "${instances[@]}"; do
-			cloud gcloud compute instances delete "$instance" --zone="$zone" --quiet </dev/null || true
+			cloud gcloud compute instances delete "$instance" --zone="$zone" --quiet </dev/null 2>/dev/null || true
 		done
 		cloud gcloud compute images delete "$name" --quiet || true
 		cloud gcloud compute firewall-rules delete "$name" --quiet || true
 		cloud gcloud compute networks subnets delete "$name" --region="$region" --quiet || true
 		cloud gcloud compute networks delete "$name" --quiet || true
-		cloud gcloud storage rm "$bucket/$name.tar.gz" "$bucket/$name-bench" "$bucket/$name-echo-client" "$bucket/$name-oha" || true
+		cloud gcloud storage rm --continue-on-error "$bucket/$name.tar.gz" "$bucket/$name-bench" "$bucket/$name-echo-client" "$bucket/$name-oha" || true
 	fi
 	rm -rf "$directory"
 }
@@ -105,9 +107,14 @@ cargo run -q -p base-kernel-image -- \
 tar --format=oldgnu -Sczf "$directory/image.tar.gz" -C "$directory" disk.raw
 cargo build -q --release --target x86_64-unknown-linux-gnu --example bench
 cp "$target/x86_64-unknown-linux-gnu/release/examples/bench" "$directory/bench"
-[ -d "$scheduler" ] || { echo "cloud/gcp_bench.sh: no base-scheduler checkout at $scheduler (--scheduler PATH)" >&2; exit 2; }
 (cd "$scheduler" && CARGO_TARGET_DIR="$target/base-scheduler" cargo build -q --release --locked -p base-scheduler-benchmark-echo)
 cp "$target/base-scheduler/release/base-scheduler-benchmark-echo" "$directory/echo-client"
+# Built against this host's glibc, the Linux programs must need no newer one than Debian's.
+for program in bench echo-client; do
+	needed=$(objdump -T "$directory/$program" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
+	[ "$(printf '%s\n%s\n' "$needed" "$glibc" | sort -V | tail -1)" = "$glibc" ] ||
+		{ echo "cloud/gcp_bench.sh: $program needs glibc $needed, newer than Debian 13's $glibc" >&2; exit 1; }
+done
 curl -fsSL -o "$directory/oha" "$oha_url"
 echo "$oha_sha256  $directory/oha" | sha256sum -c --quiet - || { echo "cloud/gcp_bench.sh: oha's checksum differs from $oha_sha256" >&2; exit 1; }
 
@@ -126,32 +133,7 @@ cloud gcloud compute firewall-rules create "$name" --network="$name" --direction
 common=(--zone="$zone" --network-interface="nic-type=GVNIC,subnet=$name,no-address" --labels="$label"
 	--max-run-duration=30m --instance-termination-action=DELETE)
 
-# Linux's server: the same program, over io_uring, as root, so that it may open as many connections as it is given.
-cat >"$directory/linux.sh" <<EOF
-#!/bin/bash
-gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/local/bin/bench
-ulimit -n 65536
-nohup /usr/local/bin/bench both 7 >/dev/ttyS0 2>&1 &
-EOF
-addresses=()
-for guest in $guests; do
-	case "$guest" in
-	base-kernel)
-		cloud gcloud compute instances create "$name-$guest" "${common[@]}" --machine-type="$machine" --image="$name" --no-shielded-secure-boot
-		;;
-	linux)
-		cloud gcloud compute instances create "$name-$guest" "${common[@]}" --machine-type="$machine" \
-			--image-family=debian-13 --image-project=debian-cloud --metadata-from-file=startup-script="$directory/linux.sh"
-		;;
-	esac
-	if [ -n "$dry" ]; then
-		addresses+=("$guest=10.128.0.2")
-	else
-		addresses+=("$guest=$(gcloud compute instances describe "$name-$guest" --zone="$zone" --format='get(networkInterfaces[0].networkIP)')")
-	fi
-done
-
-# The client: each server in turn, once it answers on both ports, each measurement's result a line of JSON on the serial port, and then a line saying it is done.
+# The client: each server its metadata names in turn, once it answers on both ports, each measurement's result a short line on the serial port, and a line when the round is done.
 cat >"$directory/client.sh" <<EOF
 #!/bin/bash
 exec >/dev/ttyS0 2>&1
@@ -161,71 +143,121 @@ done
 ulimit -n 65536
 workers=\$(nproc)
 seconds=$seconds
-result() { echo "bench-result \$1 \$2 \$3 \$4"; }
-for server in ${addresses[*]}; do
-	guest=\${server%%=*} address=\${server#*=}
+metadata=http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-server
+# Each result, its fields alone, on a line of its own.
+result() { echo "bench-result \$1 \$2 \$3 \$4 \$({ python3 -c "\$5" "\${6:-}" 2>/dev/null || echo "failed: \${6:0:150}"; } | tr -d '\n')"; }
+done=""
+echo bench-client-ready
+while true; do
+	server=\$(curl -fs -H Metadata-Flavor:Google "\$metadata" || true)
+	[ "\$server" = end ] && break
+	read -r round guest address <<<"\$server"
+	if [ -z "\$round" ] || [ "\$round" = "\$done" ]; then
+		sleep 2
+		continue
+	fi
 	for port in 7 8; do
 		for _ in \$(seq 1 300); do
 			timeout 1 bash -c "</dev/tcp/\$address/\$port" 2>/dev/null && break
 			sleep 1
 		done
 	done
-	echo "bench: measuring \$guest at \$address"
+	echo "bench: round \$round, measuring \$guest at \$address"
+	ping -c 200 -i 0.01 "\$address" >/tmp/ping.txt 2>&1
+	result "\$round" "\$guest" ping 200 "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 100, times; print(json.dumps({'p50_us': times[len(times) // 2], 'p99_us': times[len(times) * 99 // 100]}))"
 	for case in "1 64" "64 64" "1 65536" "8 65536"; do
 		set -- \$case
 		output=\$(echo-client client "\$address:7" "\$workers" "\$1" "\$2" 3 "\$seconds" 2>&1 | tail -1)
-		result "\$guest" echo "\${1}x\${2}" "\$output"
+		result "\$round" "\$guest" echo "\${1}x\${2}" "import json, sys; r = json.loads(sys.argv[1]); print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us']}))" "\$output"
 	done
 	oha --no-tui --output-format json -c 64 -z 3s "http://\$address:8/" >/dev/null 2>&1
-	output=\$(oha --no-tui --output-format json -c 64 -z "\${seconds}s" "http://\$address:8/" 2>&1 | tr -d '\n')
-	result "\$guest" http 64 "\$output"
+	oha --no-tui --output-format json -c 64 -z "\${seconds}s" "http://\$address:8/" >/tmp/oha.json 2>&1
+	result "\$round" "\$guest" http 64 "import json; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; print(json.dumps({'requests_per_second': r['summary']['requestsPerSec'], 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6}))"
+	echo "bench-round-done \$round"
+	done=\$round
 done
-echo bench-done
 EOF
+# Linux's server: the same program, over io_uring, as root, so that it may open as many connections as it is given.
+cat >"$directory/linux.sh" <<EOF
+#!/bin/bash
+gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/local/bin/bench
+ulimit -n 65536
+nohup /usr/local/bin/bench both 7 >/dev/ttyS0 2>&1 &
+EOF
+instances+=("$name-client")
 cloud gcloud compute instances create "$name-client" "${common[@]}" --machine-type="$client" \
 	--image-family=debian-13 --image-project=debian-cloud --metadata-from-file=startup-script="$directory/client.sh"
+
+# Read the client's serial output, until `pattern` appears in it, for up to `seconds`: `wait_for PATTERN SECONDS`.
+serial="$directory/client.serial.log"
+wait_for() {
+	local deadline=$((SECONDS + $2))
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		gcloud compute instances get-serial-port-output "$name-client" --zone="$zone" >"$serial" 2>/dev/null || true
+		grep -aq "$1" "$serial" && return 0
+		sleep 10
+	done
+	return 1
+}
+[ -n "$dry" ] || wait_for "^bench-client-ready" 600 || { echo "cloud/gcp_bench.sh: the client did not start" >&2; exit 1; }
+round=0
+for guest in $order; do
+	round=$((round + 1))
+	server="$name-$round-$guest"
+	instances+=("$server")
+	case "$guest" in
+	base-kernel)
+		cloud gcloud compute instances create "$server" "${common[@]}" --machine-type="$machine" --image="$name" --no-shielded-secure-boot
+		;;
+	linux)
+		cloud gcloud compute instances create "$server" "${common[@]}" --machine-type="$machine" \
+			--image-family=debian-13 --image-project=debian-cloud --metadata-from-file=startup-script="$directory/linux.sh"
+		;;
+	esac
+	address=10.128.0.3
+	[ -n "$dry" ] || address=$(gcloud compute instances describe "$server" --zone="$zone" --format='get(networkInterfaces[0].networkIP)')
+	cloud gcloud compute instances add-metadata "$name-client" --zone="$zone" --metadata=bench-server="$round $guest $address"
+	if [ -z "$dry" ] && ! wait_for "^bench-round-done $round\b" 900; then
+		echo "cloud/gcp_bench.sh: the client did not finish round $round; its serial output is kept" >&2
+		exit 1
+	fi
+	# The server gone before the next, within the quotas.
+	cloud gcloud compute instances delete "$server" --zone="$zone" --quiet
+done
+cloud gcloud compute instances add-metadata "$name-client" --zone="$zone" --metadata=bench-server=end
 [ -z "$dry" ] || exit 0
 
-# Its serial output, until it is done, for up to 20 minutes.
-serial="$directory/client.serial.log"
-for _ in $(seq 1 120); do
-	gcloud compute instances get-serial-port-output "$name-client" --zone="$zone" >"$serial" 2>/dev/null || true
-	grep -q "^bench-done" "$serial" && break
-	sleep 10
-done
 mkdir -p "$results"
-grep -a "^bench-result " "$serial" >"$results/$name.results" || true
-grep -q "^bench-done" "$serial" || { echo "cloud/gcp_bench.sh: the client did not finish; its serial output is kept" >&2; exit 1; }
+grep -a "^bench-result " "$serial" | tr -d '\r' >"$results/$name.results" || true
 python3 -I - "$results/$name.results" "$results/$name.json" "$machine" "$client" <<'EOF'
 import json, sys
 
 rows = []
 for line in open(sys.argv[1]):
-    _, guest, test, case, output = line.rstrip("\n").split(" ", 4)
     try:
+        _, round_, guest, test, case, output = line.rstrip("\n").split(" ", 5)
         result = json.loads(output)
-    except ValueError:
-        rows.append({"guest": guest, "test": test, "case": case, "error": output[:200]})
-        continue
-    if test == "echo":
-        connections, size = (int(part) for part in case.split("x"))
-        rate = result["requests_per_second"]
-        rows.append({"guest": guest, "test": test, "case": case, "requests_per_second": rate,
-                     "p50_us": result["rtt_p50_us"], "p99_us": result["rtt_p99_us"],
-                     "megabytes_per_second": rate * size / 1e6})
-    else:
-        percentiles = result.get("latencyPercentiles", {})
-        rows.append({"guest": guest, "test": test, "case": case,
-                     "requests_per_second": result["summary"]["requestsPerSec"],
-                     "p50_us": (percentiles.get("p50") or 0) * 1e6, "p99_us": (percentiles.get("p99") or 0) * 1e6,
-                     "statuses": result.get("statusCodeDistribution", {})})
+        row = {"round": int(round_), "guest": guest, "test": test, "case": case,
+               "requests_per_second": result.get("requests_per_second"),
+               "p50_us": float(result["p50_us"]), "p99_us": float(result["p99_us"])}
+        if test == "echo":
+            row["megabytes_per_second"] = row["requests_per_second"] * int(case.split("x")[1]) / 1e6
+    except (ValueError, KeyError, TypeError, IndexError):
+        fields = line.split(" ", 5)
+        row = {"round": fields[1] if len(fields) > 1 else "?", "guest": fields[2] if len(fields) > 2 else "?",
+               "test": fields[3] if len(fields) > 3 else "?", "case": fields[4] if len(fields) > 4 else "?",
+               "error": line.strip()[:200]}
+    rows.append(row)
 json.dump({"server": sys.argv[3], "client": sys.argv[4], "rows": rows}, open(sys.argv[2], "w"), indent=2)
-print(f"{'guest':12} {'test':5} {'case':10} {'requests/s':>12} {'MB/s':>9} {'p50 µs':>9} {'p99 µs':>9}")
+print(f"{'round':5} {'guest':12} {'test':5} {'case':10} {'requests/s':>12} {'MB/s':>9} {'p50 µs':>9} {'p99 µs':>9}")
 for row in rows:
+    head = f"{row['round']!s:5} {row['guest']:12} {row['test']:5} {row['case']:10}"
     if "error" in row:
-        print(f"{row['guest']:12} {row['test']:5} {row['case']:10} failed: {row['error']}")
+        print(f"{head} failed: {row['error']}")
         continue
+    rate = f"{row['requests_per_second']:12.0f}" if row["requests_per_second"] is not None else f"{'':12}"
     megabytes = f"{row['megabytes_per_second']:9.1f}" if "megabytes_per_second" in row else f"{'':9}"
-    print(f"{row['guest']:12} {row['test']:5} {row['case']:10} {row['requests_per_second']:12.0f} {megabytes} {row['p50_us']:9.0f} {row['p99_us']:9.0f}")
+    print(f"{head} {rate} {megabytes} {row['p50_us']:9.0f} {row['p99_us']:9.0f}")
+sys.exit(1 if not rows or any("error" in row for row in rows) else 0)
 EOF
 echo "cloud/gcp_bench.sh: results in $results/$name.json" >&2
