@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`; and each instance deletes itself after 30 minutes, whatever becomes of this script. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
+# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
@@ -78,8 +78,10 @@ cleanup() {
 	# Each instance's serial output, before it goes, within a minute each, and nothing failing here keeps what follows from deleting what was made.
 	if [ -z "$dry" ] && [ -n "$made" ]; then
 		mkdir -p "$results" || true
+		# The client's, and a server's whose round did not finish, which is not yet kept.
 		for instance in "${instances[@]}"; do
-			timeout 60 gcloud compute instances get-serial-port-output "$instance" --zone="$zone" >"$results/$instance.serial.log" 2>/dev/null || true
+			[ -s "$results/$instance.serial.log" ] ||
+				timeout 60 gcloud compute instances get-serial-port-output "$instance" --zone="$zone" >"$results/$instance.serial.log" 2>/dev/null || true
 		done
 		echo "cloud/gcp_bench.sh: serial output in $results/$name-*.serial.log" >&2
 	fi
@@ -145,14 +147,18 @@ workers=\$(nproc)
 seconds=$seconds
 metadata=http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-server
 # Each result, its fields alone, on a line of its own.
-result() { echo "bench-result \$1 \$2 \$3 \$4 \$({ python3 -c "\$5" "\${6:-}" 2>/dev/null || echo "failed: \${6:0:150}"; } | tr -d '\n')"; }
-done=""
+result() {
+	local fields
+	fields=\$(python3 -c "\$5" "\${6:-}" 2>&1) || fields="failed: \$(tail -1 <<<"\$fields") \${6:0:100}"
+	echo "bench-result \$1 \$2 \$3 \$4 \$(tr -d '\n' <<<"\${fields:0:300}")"
+}
+measured=""
 echo bench-client-ready
 while true; do
 	server=\$(curl -fs -H Metadata-Flavor:Google "\$metadata" || true)
 	[ "\$server" = end ] && break
 	read -r round guest address <<<"\$server"
-	if [ -z "\$round" ] || [ "\$round" = "\$done" ]; then
+	if [ -z "\$round" ] || [ "\$round" = "\$measured" ]; then
 		sleep 2
 		continue
 	fi
@@ -174,7 +180,7 @@ while true; do
 	oha --no-tui --output-format json -c 64 -z "\${seconds}s" "http://\$address:8/" >/tmp/oha.json 2>&1
 	result "\$round" "\$guest" http 64 "import json; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; print(json.dumps({'requests_per_second': r['summary']['requestsPerSec'], 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6}))"
 	echo "bench-round-done \$round"
-	done=\$round
+	measured=\$round
 done
 EOF
 # Linux's server: the same program, over io_uring, as root, so that it may open as many connections as it is given.
@@ -184,8 +190,10 @@ gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/lo
 ulimit -n 65536
 nohup /usr/local/bin/bench both 7 >/dev/ttyS0 2>&1 &
 EOF
+# The client lasts the run: 10 minutes, and 16 a round at most.
+rounds=$(wc -w <<<"$order")
 instances+=("$name-client")
-cloud gcloud compute instances create "$name-client" "${common[@]}" --machine-type="$client" \
+cloud gcloud compute instances create "$name-client" "${common[@]/--max-run-duration=30m/--max-run-duration=$((10 + 16 * rounds))m}" --machine-type="$client" \
 	--image-family=debian-13 --image-project=debian-cloud --metadata-from-file=startup-script="$directory/client.sh"
 
 # Read the client's serial output, until `pattern` appears in it, for up to `seconds`: `wait_for PATTERN SECONDS`.
@@ -221,7 +229,11 @@ for guest in $order; do
 		echo "cloud/gcp_bench.sh: the client did not finish round $round; its serial output is kept" >&2
 		exit 1
 	fi
-	# The server gone before the next, within the quotas.
+	# The server's serial output kept, and the server gone before the next, within the quotas, even with --keep.
+	if [ -z "$dry" ]; then
+		mkdir -p "$results"
+		timeout 60 gcloud compute instances get-serial-port-output "$server" --zone="$zone" >"$results/$server.serial.log" 2>/dev/null || true
+	fi
 	cloud gcloud compute instances delete "$server" --zone="$zone" --quiet
 done
 cloud gcloud compute instances add-metadata "$name-client" --zone="$zone" --metadata=bench-server=end
