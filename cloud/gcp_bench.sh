@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
+# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
 # With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; Linux's servers are not profiled. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile=""
-usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
+dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile="" baseline=""
+usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
 	--keep) keep=yes ;;
 	--sweep) sweep=yes ;;
-	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement | --profile)
+	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement | --profile | --baseline)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		case "$1" in
 		--machine-type) machine="$2" ;;
@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
 		--scheduler) scheduler="$2" ;;
 		--placement) placement="$2" ;;
 		--profile) profile="$2" ;;
+		--baseline) baseline="$2" ;;
 		--bucket) bucket="gs://${2#gs://}" bucket="${bucket%/}" ;;
 		esac
 		shift
@@ -44,9 +45,11 @@ esac
 for guest in $order; do
 	case "$guest" in
 	base-kernel | linux) ;;
+	baseline) [ -n "$baseline" ] || { echo "cloud/gcp_bench.sh: the baseline guest needs --baseline PATH" >&2; exit 2; } ;;
 	*) echo "cloud/gcp_bench.sh: no such guest: $guest" >&2; exit 2 ;;
 	esac
 done
+[ -z "$baseline" ] || [ -d "$baseline" ] || { echo "cloud/gcp_bench.sh: no checkout of our kernel at $baseline (--baseline PATH)" >&2; exit 2; }
 [ -d "$scheduler" ] || { echo "cloud/gcp_bench.sh: no base-scheduler checkout at $scheduler (--scheduler PATH)" >&2; exit 2; }
 # Each command that makes, uses or deletes something in the project: printed, and run unless dry.
 cloud() {
@@ -97,33 +100,47 @@ cleanup() {
 			cloud gcloud compute instances delete "$instance" --zone="$zone" --quiet </dev/null 2>/dev/null || true
 		done
 		cloud gcloud compute images delete "$name" --quiet || true
+		[ -z "$baseline" ] || cloud gcloud compute images delete "$name-baseline" --quiet || true
 		cloud gcloud compute firewall-rules delete "$name" --quiet || true
 		[ "$placement" = none ] || cloud gcloud compute resource-policies delete "$name" --region="$region" --quiet || true
 		cloud gcloud compute networks subnets delete "$name" --region="$region" --quiet || true
 		cloud gcloud compute networks delete "$name" --quiet || true
-		cloud gcloud storage rm --continue-on-error "$bucket/$name.tar.gz" "$bucket/$name-bench" "$bucket/$name-echo-client" "$bucket/$name-oha" || true
+		cloud gcloud storage rm --continue-on-error "$bucket/$name.tar.gz" "$bucket/$name-bench" "$bucket/$name-echo-client" "$bucket/$name-oha" ${baseline:+"$bucket/$name-baseline.tar.gz"} || true
 	fi
 	rm -rf "$directory"
 }
 trap cleanup EXIT
 
-# The servers, for our kernel, as a disk image, and for Linux, as a program; the echo client; and oha.
+# The servers, for our kernel, as a disk image, and for Linux, as a program; the echo client; and oha. With `--baseline PATH`, our kernel from that checkout too, as a second image, the `baseline` guest, which the same client measures, between rounds of this checkout's, so that the two are compared on one client and placement, which differ more from run to run than a small change does.
 # With the profiler, line tables too, which name the samples' functions, inlined ones included, and change no code; and frame pointers, which give the samples their callers, at a little cost, in a target directory of their own, as the flags differ: added to the target's flags in .cargo/config.toml, which cargo keeps.
-if [ -n "$profile" ]; then
-	CARGO_TARGET_DIR="$target/frame-pointers" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-		CARGO_TARGET_X86_64_UNKNOWN_HERMIT_RUSTFLAGS="-C force-frame-pointers=yes" \
-		cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce,profiler --example bench
-	cp "$target/frame-pointers/x86_64-unknown-hermit/release/examples/bench" "$directory/bench.elf"
-else
-	cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce --example bench
-	cp "$target/x86_64-unknown-hermit/release/examples/bench" "$directory/bench.elf"
-fi
+# Build the bench from the checkout at $1, in target directory $2, to the ELF $3.
+build_kernel() {
+	if [ -n "$profile" ]; then
+		(cd "$1" && CARGO_TARGET_DIR="$2/frame-pointers" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+			CARGO_TARGET_X86_64_UNKNOWN_HERMIT_RUSTFLAGS="-C force-frame-pointers=yes" \
+			cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce,profiler --example bench)
+		cp "$2/frame-pointers/x86_64-unknown-hermit/release/examples/bench" "$3"
+	else
+		(cd "$1" && CARGO_TARGET_DIR="$2" cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce --example bench)
+		cp "$2/x86_64-unknown-hermit/release/examples/bench" "$3"
+	fi
+}
 cargo build -q --release -p base-kernel-boot --target x86_64-unknown-uefi
-cargo run -q -p base-kernel-image -- \
-	--loader "$target/x86_64-unknown-uefi/release/base-kernel-boot.efi" \
-	--kernel "$directory/bench.elf" \
-	--command-line "-- both 7" --size 1024 --output "$directory/disk.raw"
-tar --format=oldgnu -Sczf "$directory/image.tar.gz" -C "$directory" disk.raw
+# The image of the ELF $1, as the archive $2.
+build_image() {
+	cargo run -q -p base-kernel-image -- \
+		--loader "$target/x86_64-unknown-uefi/release/base-kernel-boot.efi" \
+		--kernel "$1" \
+		--command-line "-- both 7" --size 1024 --output "$directory/disk.raw"
+	tar --format=oldgnu -Sczf "$2" -C "$directory" disk.raw
+	rm "$directory/disk.raw"
+}
+build_kernel . "$target" "$directory/bench.elf"
+build_image "$directory/bench.elf" "$directory/image.tar.gz"
+if [ -n "$baseline" ]; then
+	build_kernel "$baseline" "$target/baseline" "$directory/baseline.elf"
+	build_image "$directory/baseline.elf" "$directory/baseline.tar.gz"
+fi
 cargo build -q --release --target x86_64-unknown-linux-gnu --example bench
 cp "$target/x86_64-unknown-linux-gnu/release/examples/bench" "$directory/bench"
 (cd "$scheduler" && CARGO_TARGET_DIR="$target/base-scheduler" cargo build -q --release --locked -p base-scheduler-benchmark-echo)
@@ -145,6 +162,10 @@ for tool in bench echo-client oha; do
 	cloud gcloud storage cp "$directory/$tool" "$bucket/$name-$tool"
 done
 cloud gcloud compute images create "$name" --source-uri="$bucket/$name.tar.gz" --guest-os-features=UEFI_COMPATIBLE,GVNIC --labels="$label"
+if [ -n "$baseline" ]; then
+	cloud gcloud storage cp "$directory/baseline.tar.gz" "$bucket/$name-baseline.tar.gz"
+	cloud gcloud compute images create "$name-baseline" --source-uri="$bucket/$name-baseline.tar.gz" --guest-os-features=UEFI_COMPATIBLE,GVNIC --labels="$label"
+fi
 # A network of the run's own: its subnet reaches Google's APIs, for the bucket, without external addresses, and its rule admits its own addresses alone.
 cloud gcloud compute networks create "$name" --subnet-mode=custom
 cloud gcloud compute networks subnets create "$name" --network="$name" --region="$region" --range="$range" --enable-private-ip-google-access
@@ -179,11 +200,11 @@ cpu() { curl -fs --max-time 5 "http://\$1:8/cpu" || echo '{}'; }
 # With --profile, our kernel's measurements profiled: begun before the CPUs' first sample, and ended after their last, its most sampled addresses said, each on a line of its own, and the rest's count.
 profile_rate=$profile
 profile_start() {
-	[ -n "\$profile_rate" ] && [ "\$2" = base-kernel ] || return 0
+	[ -n "\$profile_rate" ] && [ "\$2" != linux ] || return 0
 	curl -fs --max-time 5 "http://\$1:8/profile/start?rate=\$profile_rate" >/dev/null || echo "bench: the profile of \$3 could not start"
 }
 profile_stop() {
-	[ -n "\$profile_rate" ] && [ "\$2" = base-kernel ] || return 0
+	[ -n "\$profile_rate" ] && [ "\$2" != linux ] || return 0
 	curl -fs --max-time 30 "http://\$1:8/profile/stop" >/tmp/profile.txt || { echo "bench: the profile of \$4 could not end"; return 0; }
 	awk -v prefix="bench-profile \$3 \$4" '!/^0x/ { print prefix, \$0; next } ++listed <= 1500 { print prefix, \$0; next } { others += \$2 } END { print prefix, "others", others + 0 }' /tmp/profile.txt
 }
@@ -273,8 +294,10 @@ for guest in $order; do
 	server="$name-$round-$guest"
 	instances+=("$server")
 	case "$guest" in
-	base-kernel)
-		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" "${small[@]}" --machine-type="$machine" --image="$name" --no-shielded-secure-boot ${profile:+--performance-monitoring-unit=architectural}
+	base-kernel | baseline)
+		image=$name
+		[ "$guest" = base-kernel ] || image=$name-baseline
+		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" "${small[@]}" --machine-type="$machine" --image="$image" --no-shielded-secure-boot ${profile:+--performance-monitoring-unit=architectural}
 		;;
 	linux)
 		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" --machine-type="$machine" \
@@ -343,15 +366,20 @@ for row in rows:
 sys.exit(1 if not rows or any("error" in row for row in rows) else 0)
 EOF
 echo "cloud/gcp_bench.sh: results in $results/$name.json" >&2
-# Each profile, as the client said it, named with the ELF.
+# Each profile, as the client said it, named with its guest's ELF.
 if [ -n "$profile" ]; then
 	cp "$directory/bench.elf" "$results/$name.elf"
+	[ -z "$baseline" ] || cp "$directory/baseline.elf" "$results/$name-baseline.elf"
 	grep -a "^bench-profile " "$serial" | tr -d '\r' | while read -r _ round measurement line; do
 		echo "$line" >>"$results/$name-$round-$measurement.profile"
 	done
 	for file in "$results/$name"-*.profile; do
 		[ -e "$file" ] || continue
-		python3 -I bench/profile.py "$results/$name.elf" "$file" >"${file%.profile}.profile.txt" 2>&1 || true
+		# The round's guest, from the order, says which ELF names it.
+		round=${file#"$results/$name"-} round=${round%%-*}
+		elf="$results/$name.elf"
+		[ "$(cut -d' ' -f"$round" <<<"$(echo $order)")" != baseline ] || elf="$results/$name-baseline.elf"
+		python3 -I bench/profile.py "$elf" "$file" >"${file%.profile}.profile.txt" 2>&1 || true
 		echo "--- ${file##*/}"
 		sed -n '1,/^By symbol/p' "${file%.profile}.profile.txt" | head -24
 	done
