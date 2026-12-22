@@ -284,16 +284,13 @@ impl Stack {
 
     /// When `poll_ipv4` next has work.
     pub(super) fn ipv4_deadline(&self) -> Option<u64> {
-        [
+        crate::earlier(
             self.neighbors.next_deadline(),
             self.dhcp
                 .as_ref()
                 .map(dhcp::Client::next_deadline)
                 .filter(|&deadline| deadline < u64::MAX),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        )
     }
 
     /// The IPv4 neighbor table, to inspect.

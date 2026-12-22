@@ -1101,23 +1101,20 @@ impl Stack {
 
     /// When `poll` next has work.
     pub fn next_deadline(&self) -> Option<u64> {
-        [
-            #[cfg(feature = "ipv4")]
-            self.ipv4_deadline(),
-            self.neighbors6.next_deadline(),
-            self.slaac
-                .as_ref()
-                .map(slaac::Client::next_deadline)
-                .filter(|&deadline| deadline < u64::MAX),
-            self.dhcpv6
-                .as_ref()
-                .map(crate::dhcpv6::Client::next_deadline)
-                .filter(|&deadline| deadline < u64::MAX),
-            self.tcp.next_deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        let deadline = crate::earlier(self.tcp.next_deadline(), self.neighbors6.next_deadline());
+        #[cfg(feature = "ipv4")]
+        let deadline = crate::earlier(deadline, self.ipv4_deadline());
+        let slaac = self
+            .slaac
+            .as_ref()
+            .map(slaac::Client::next_deadline)
+            .filter(|&deadline| deadline < u64::MAX);
+        let dhcpv6 = self
+            .dhcpv6
+            .as_ref()
+            .map(crate::dhcpv6::Client::next_deadline)
+            .filter(|&deadline| deadline < u64::MAX);
+        crate::earlier(deadline, crate::earlier(slaac, dhcpv6))
     }
 }
 

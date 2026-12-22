@@ -176,8 +176,9 @@ pub struct Shard {
     stack: Stack,
     device: Option<QueuePair>,
     registration: Option<Registration>,
-    /// The thread that polls the queue pair, to wake when the stack's timers need it sooner.
+    /// The thread that polls the queue pair, to wake when the stack's timers need it sooner than `waited`, the deadline it last took into its wait.
     owner: Option<Arc<Thread>>,
+    waited: Option<u64>,
     /// Whether the queue pair's first interrupt has been said.
     interrupted: bool,
     /// Senders waiting for room in the transmit queue.
@@ -221,6 +222,7 @@ fn shard(
         device,
         registration: None,
         owner: None,
+        waited: None,
         interrupted: false,
         transmit_waiters: Vec::new(),
         woken: Vec::new(),
@@ -681,13 +683,12 @@ impl Shard {
         self.device.is_some()
     }
 
-    /// Run a stack operation that may transmit: reclaim transmitted buffers first, retrying connections that found the queue full; give the operation the queue's transmitter and the time; notify the device of its frames; and wake the owner if the stack's timers now need it sooner.
+    /// Run a stack operation that may transmit: reclaim transmitted buffers first, retrying connections that found the queue full; give the operation the queue's transmitter and the time; notify the device of its frames; and wake the owner if the stack's timers now need it sooner than the deadline it last took into its wait (`next_deadline`), which the wake then moves to, so that a later operation needing no sooner wakes it no more.
     pub fn transmit<T>(
         &mut self,
         operation: impl FnOnce(&mut Stack, u64, &mut Sink<'_, '_>) -> T,
     ) -> T {
         let now = time::monotonic_nanoseconds();
-        let before = self.stack.next_deadline();
         if let Some(device) = &mut self.device
             && device.reclaim() > 0
         {
@@ -705,10 +706,10 @@ impl Shard {
         if let Some(device) = &mut self.device {
             device.flush();
         }
-        let after = self.stack.next_deadline();
-        if let (Some(after), Some(owner)) = (after, &self.owner)
-            && before.is_none_or(|before| after < before)
+        if let (Some(after), Some(owner)) = (self.stack.next_deadline(), &self.owner)
+            && self.waited.is_none_or(|waited| after < waited)
         {
+            self.waited = Some(after);
             scheduler::unpark(owner);
         }
         result
@@ -835,9 +836,10 @@ impl Shard {
         received > 0
     }
 
-    /// When the stack's timers next need `poll`.
-    pub fn next_deadline(&self) -> Option<u64> {
-        self.stack.next_deadline()
+    /// For the owner, before it parks: when the stack's timers next need `poll`, which the owner's wait is to end by, kept as the deadline it waits for, which a transmission needing sooner wakes it from.
+    pub fn next_deadline(&mut self) -> Option<u64> {
+        self.waited = self.stack.next_deadline();
+        self.waited
     }
 
     /// For the owner, before it parks: ask for an interrupt when frames arrive, and when transmitted frames complete if a connection waits for room. Returns `false` if either happened already, so that the owner must poll instead.

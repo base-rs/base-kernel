@@ -48,6 +48,15 @@ pub use udp_sockets::{Datagram, EPHEMERAL_PORTS, QUEUE_LIMIT, SocketId};
 use ethernet::MacAddress;
 use ipv4::Cidr;
 
+/// The earlier of two deadlines, either of which may be none: for the stack's deadlines, which are asked for at every transmission, so without the copies an iterator over an array of them compiles to.
+#[inline]
+pub(crate) fn earlier(first: Option<u64>, second: Option<u64>) -> Option<u64> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (first, second) => first.or(second),
+    }
+}
+
 /// The `N` bytes of `bytes` at `offset`, for fields of a header whose length was checked when it was taken.
 fn field<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
     core::array::from_fn(|index| bytes[offset + index])
