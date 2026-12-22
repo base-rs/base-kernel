@@ -296,7 +296,7 @@ dependencies = [
 [[package]]
 name = "base-scheduler"
 version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e4cce1765fa4170dcee3f158366bcc35749b11ae"
+source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e204234c930aa386c9831b7198bdb06694c74cde"
 dependencies = [
  "event-listener",
 ]
@@ -304,7 +304,7 @@ dependencies = [
 [[package]]
 name = "base-scheduler-conformance"
 version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e4cce1765fa4170dcee3f158366bcc35749b11ae"
+source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e204234c930aa386c9831b7198bdb06694c74cde"
 dependencies = [
  "base-scheduler",
  "futures-channel",
@@ -315,7 +315,7 @@ dependencies = [
 [[package]]
 name = "base-scheduler-iouring"
 version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e4cce1765fa4170dcee3f158366bcc35749b11ae"
+source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e204234c930aa386c9831b7198bdb06694c74cde"
 dependencies = [
  "atomic-waker",
  "base-scheduler",
@@ -330,7 +330,7 @@ dependencies = [
 [[package]]
 name = "base-scheduler-native"
 version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e4cce1765fa4170dcee3f158366bcc35749b11ae"
+source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e204234c930aa386c9831b7198bdb06694c74cde"
 dependencies = [
  "async-task",
  "base-scheduler",
@@ -343,7 +343,7 @@ dependencies = [
 [[package]]
 name = "base-scheduler-selector"
 version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e4cce1765fa4170dcee3f158366bcc35749b11ae"
+source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e204234c930aa386c9831b7198bdb06694c74cde"
 dependencies = [
  "async-io",
  "base-scheduler",
@@ -360,7 +360,7 @@ dependencies = [
 [[package]]
 name = "base-scheduler-timers"
 version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e4cce1765fa4170dcee3f158366bcc35749b11ae"
+source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#e204234c930aa386c9831b7198bdb06694c74cde"
 
 [[package]]
 name = "base-security"
