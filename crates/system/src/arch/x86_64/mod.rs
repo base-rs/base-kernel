@@ -216,7 +216,7 @@ pub fn disable_interrupts() {
 
 /// Enable interrupts for exactly one `hlt`, then disable them again.
 ///
-/// Whether the CPU has MONITOR and MWAIT, which a hypervisor offers only where it lets a guest wait in them without exiting, as GCE's C4 machines do.
+/// Whether the CPU has MONITOR and MWAIT: which GCE's C4 machines, and KVM with `-overcommit cpu-pm=on`, give guests to wait in without exiting; others may advertise them without (see `scheduler`).
 pub fn has_mwait() -> bool {
     cpuid(1, 0).ecx & (1 << 3) != 0
 }
