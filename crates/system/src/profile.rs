@@ -3,6 +3,8 @@
 
 //! A sampling profiler: each CPU's performance counter counts the cycles it runs, not halted, and interrupts it every `period` of them with a non-maskable interrupt, whose handler records the instruction it interrupted. Threads run with interrupts disabled, which a timer's interrupt would sample only in the idle loop, while a non-maskable one samples them wherever they are; and a CPU halted counts no cycles, so the samples are of the CPU used, the idle loop's polling included, and none of the time it waited halted.
 //!
+//! Each sample is the interrupted instruction and, where the interrupted code keeps frame pointers (built with `-C force-frame-pointers=yes`, as `cloud/gcp_bench.sh --profile` builds it), the return addresses of its callers, up to `DEPTH` in all, read from the frames' chain within the interrupted thread's stack, whose memory from the stack pointer up is mapped; code without them, as the prebuilt standard library's, may end the chain early, or give a frame that is not one, but within the stack, so that no read faults. A CPU interrupted on another stack, its idle loop's or the boot thread's, gives the instruction alone.
+//!
 //! `start` programs the counter of the CPU it runs on at once, and every other CPU's as its idle loop next passes (`attend`), so that a CPU running one thread that never yields is not sampled until it does; `stop` ends the sampling, each CPU's counter stopping at its next overflow or pass, and merges what each CPU recorded by address, for a host to name with the program's ELF (`bench/profile.py`). The counters are Intel's architectural performance monitoring's first general counter, counting unhalted core cycles, and AMD's first core counter (with `PerfCtrExtCore`), counting cycles not in halt; a CPU with neither, as a hypervisor may not offer them (GCE offers them on C4 machines and others, with `--performance-monitoring-unit`, and not on C3 ones), has no profiler.
 //!
 //! A non-maskable interrupt is the counter's if the counter overflowed: as its overflow status says, where the CPU has one (Intel's from version 2, AMD's with PerfMonV2), and otherwise as its value, past its top bit, does. One that is not stops the machine as any other exception does, as a hypervisor's diagnostic interrupt should; but while a profile is taken, and for a second after, it is counted as stray, and ignored, since a counter's may come late, after the counter was cleared or stopped; the idle loop says when a CPU's stray count grows.
@@ -15,8 +17,11 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, Once};
 
-/// The samples each CPU keeps, of a profile: at 1,000 a second, 131 s of them.
-const CAPACITY: usize = 1 << 17;
+/// The words each CPU keeps of a profile's samples, each a sample's depth and then its addresses: at 1,000 a second, 13 words each, 40 s of them.
+const CAPACITY: usize = 1 << 19;
+
+/// The most addresses a sample has: the instruction, and its callers'.
+const DEPTH: usize = 24;
 
 /// The local APIC's performance counter entry, in x2APIC mode, delivering non-maskable interrupts, or masked.
 const LVT_PERFORMANCE: u32 = 0x834;
@@ -165,7 +170,7 @@ impl Counter {
     }
 }
 
-/// A CPU's samples, written by its own non-maskable interrupts alone: the addresses, and how many there are; those it had no room for; interrupts it could not tell for its counter's, and how many of them its idle loop has said; whether its counter is armed; the profiler's generation it last looked at; and the profile it last armed for, whose samples it holds.
+/// A CPU's samples, written by its own non-maskable interrupts alone: their words, each sample's depth and then its addresses, and how many words there are; those it had no room for; interrupts it could not tell for its counter's, and how many of them its idle loop has said; whether its counter is armed; the profiler's generation it last looked at; and the profile it last armed for, whose samples it holds.
 struct Buffer {
     samples: Box<[AtomicU64]>,
     count: AtomicUsize,
@@ -239,14 +244,14 @@ pub fn start(rate: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// What a profile found: its rate and length; each CPU's samples, those it had no room for, and its interrupts it could not tell for its counter's; and the samples by address, the instructions they interrupted.
+/// What a profile found: its rate and length; each CPU's samples, those it had no room for, and its interrupts it could not tell for its counter's; and the samples by stack, the instruction each interrupted and its callers' return addresses, innermost first.
 pub struct Report {
     pub rate: u32,
     pub nanoseconds: u64,
     pub samples: Vec<u64>,
     pub dropped: Vec<u64>,
     pub stray: Vec<u64>,
-    pub addresses: BTreeMap<u64, u64>,
+    pub stacks: BTreeMap<Vec<u64>, u64>,
 }
 
 /// End the profile being taken, and report it; each CPU's counter stops at its next overflow, or as its idle loop next passes. Fails if none is.
@@ -268,7 +273,7 @@ pub fn stop() -> Result<Report, &'static str> {
         samples: Vec::new(),
         dropped: Vec::new(),
         stray: Vec::new(),
-        addresses: BTreeMap::new(),
+        stacks: BTreeMap::new(),
     };
     for buffer in profiler.buffers.iter() {
         // A CPU that did not arm for this profile holds none of its samples.
@@ -279,13 +284,24 @@ pub fn stop() -> Result<Report, &'static str> {
             continue;
         }
         let count = buffer.count.load(Ordering::Acquire).min(CAPACITY);
-        for sample in &buffer.samples[..count] {
-            *report
-                .addresses
-                .entry(sample.load(Ordering::Relaxed))
-                .or_default() += 1;
+        let words = &buffer.samples[..count];
+        let (mut at, mut samples) = (0, 0);
+        while let Some(depth) = words
+            .get(at)
+            .map(|word| word.load(Ordering::Relaxed) as usize)
+        {
+            let Some(stack) = words.get(at + 1..at + 1 + depth) else {
+                break;
+            };
+            let stack = stack
+                .iter()
+                .map(|word| word.load(Ordering::Relaxed))
+                .collect();
+            *report.stacks.entry(stack).or_default() += 1;
+            samples += 1;
+            at += 1 + depth;
         }
-        report.samples.push(count as u64);
+        report.samples.push(samples);
         report.dropped.push(buffer.dropped.load(Ordering::Relaxed));
         report.stray.push(buffer.stray.load(Ordering::Relaxed));
     }
@@ -332,7 +348,7 @@ pub(crate) fn attend(index: usize) {
 
 /// The non-maskable interrupt's handler, from `nmi_entry`, on the CPU's own stack for them, with the interrupted instruction's address: record it, if the CPU's counter overflowed, and count the next period. Returns whether the interrupt was the profiler's to take: false for one not the counter's, but while a profile is taken or just after, which then stops the machine as other exceptions do. It takes no lock, allocates nothing, and indexes nothing unchecked.
 #[unsafe(no_mangle)]
-extern "C" fn profile_nmi(address: u64) -> bool {
+extern "C" fn profile_nmi(address: u64, frame: u64, stack: u64) -> bool {
     let Some(Ok(profiler)) = PROFILER.get() else {
         return false;
     };
@@ -354,13 +370,48 @@ extern "C" fn profile_nmi(address: u64) -> bool {
         counter.disarm();
         return true;
     }
+    let mut addresses = [0; DEPTH];
+    addresses[0] = address;
+    let depth = 1 + callers(frame, stack, &mut addresses[1..]);
     let count = buffer.count.load(Ordering::Relaxed);
-    if let Some(sample) = buffer.samples.get(count) {
-        sample.store(address, Ordering::Relaxed);
-        buffer.count.store(count + 1, Ordering::Release);
+    if let Some(words) = buffer.samples.get(count..count + 1 + depth) {
+        words[0].store(depth as u64, Ordering::Relaxed);
+        for (word, &address) in words[1..].iter().zip(&addresses[..depth]) {
+            word.store(address, Ordering::Relaxed);
+        }
+        buffer.count.store(count + 1 + depth, Ordering::Release);
     } else {
         buffer.dropped.fetch_add(1, Ordering::Relaxed);
     }
     counter.rearm(PERIOD.load(Ordering::Relaxed));
     true
+}
+
+/// Into `callers`, the return addresses of the frames' chain from `frame`, the interrupted frame pointer, within the thread stack holding `stack`, the interrupted stack pointer: each frame above the last, and within the stack, so that every read is of its mapped memory, and the walk ends. Returns how many.
+fn callers(mut frame: u64, stack: u64, callers: &mut [u64]) -> usize {
+    let Some(top) = crate::thread::stack::top_above(stack) else {
+        return 0;
+    };
+    let (mut lowest, mut found) = (stack, 0);
+    while found < callers.len()
+        && frame >= lowest
+        && frame.is_multiple_of(8)
+        && frame.checked_add(16).is_some_and(|end| end <= top)
+    {
+        // SAFETY: Two words within the interrupted thread's stack, between its stack pointer and its top, which are mapped.
+        let (next, returned) = unsafe {
+            (
+                core::ptr::read_volatile(frame as *const u64),
+                core::ptr::read_volatile((frame + 8) as *const u64),
+            )
+        };
+        if returned == 0 {
+            break;
+        }
+        callers[found] = returned;
+        found += 1;
+        lowest = frame + 16;
+        frame = next;
+    }
+    found
 }

@@ -108,13 +108,16 @@ cleanup() {
 trap cleanup EXIT
 
 # The servers, for our kernel, as a disk image, and for Linux, as a program; the echo client; and oha.
-# With the profiler, line tables too, which name the samples' functions, inlined ones included, and change no code.
+# With the profiler, line tables too, which name the samples' functions, inlined ones included, and change no code; and frame pointers, which give the samples their callers, at a little cost, in a target directory of their own, as the flags differ.
 if [ -n "$profile" ]; then
-	CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce,profiler --example bench
+	CARGO_TARGET_DIR="$target/frame-pointers" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+		CARGO_TARGET_X86_64_UNKNOWN_HERMIT_RUSTFLAGS="-C relocation-model=static -C link-arg=--image-base=0x200000 -C force-frame-pointers=yes" \
+		cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce,profiler --example bench
+	cp "$target/frame-pointers/x86_64-unknown-hermit/release/examples/bench" "$directory/bench.elf"
 else
 	cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce --example bench
+	cp "$target/x86_64-unknown-hermit/release/examples/bench" "$directory/bench.elf"
 fi
-cp "$target/x86_64-unknown-hermit/release/examples/bench" "$directory/bench.elf"
 cargo build -q --release -p base-kernel-boot --target x86_64-unknown-uefi
 cargo run -q -p base-kernel-image -- \
 	--loader "$target/x86_64-unknown-uefi/release/base-kernel-boot.efi" \

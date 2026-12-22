@@ -225,7 +225,10 @@ nmi_entry:
     push r9
     push r10
     push r11
+    # The interrupted instruction, frame pointer and stack pointer: the CPU's frame's RIP and RSP, above the 9 registers saved.
     mov rdi, [rsp + 72]
+    mov rsi, rbp
+    mov rdx, [rsp + 96]
     push rbp
     mov rbp, rsp
     sub rsp, 512

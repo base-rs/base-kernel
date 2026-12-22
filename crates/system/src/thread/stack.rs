@@ -87,6 +87,14 @@ impl Stack {
     }
 }
 
+/// The top of the thread stack holding `address`, if it is in one: the memory from `address` to it is mapped, if `address` is a running thread's stack pointer, since a slot is mapped from its top down, as far as its thread's stack goes.
+#[cfg(feature = "profiler")]
+pub(crate) fn top_above(address: u64) -> Option<u64> {
+    let offset = address.checked_sub(STACK_REGION)?;
+    (offset < STACK_REGION_SIZE)
+        .then(|| STACK_REGION + (offset / SLOT_SIZE as u64 + 1) * SLOT_SIZE as u64)
+}
+
 impl Drop for Stack {
     fn drop(&mut self) {
         SLOTS.lock().free.push(Slot {
