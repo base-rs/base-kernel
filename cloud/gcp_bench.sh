@@ -154,10 +154,10 @@ if [ "$placement" = compact ]; then
 	common+=(--resource-policies="$name" --maintenance-policy=TERMINATE)
 fi
 
-# C4 machines boot from Hyperdisk alone, of 4 GB at least.
-disk=()
+# C4 machines boot from Hyperdisk alone, of 4 GB at least, which our kernel's image, of 1 GB, is grown to; Debian's is larger.
+disk=() small=()
 case "$machine" in
-c4-* | c4d-* | c4a-*) disk=(--boot-disk-type=hyperdisk-balanced --boot-disk-size=4GB) ;;
+c4-* | c4d-* | c4a-*) disk=(--boot-disk-type=hyperdisk-balanced) small=(--boot-disk-size=4GB) ;;
 esac
 
 # The client: each server its metadata names in turn, once it answers on both ports, each measurement's result a short line on the serial port, and a line when the round is done.
@@ -246,12 +246,23 @@ instances+=("$name-client")
 cloud gcloud compute instances create "$name-client" "${common[@]/--max-run-duration=30m/--max-run-duration=$((10 + 16 * rounds))m}" --machine-type="$client" \
 	--image-family=debian-13 --image-project=debian-cloud --metadata-from-file=startup-script="$directory/client.sh"
 
-# Read the client's serial output, until `pattern` appears in it, for up to `seconds`: `wait_for PATTERN SECONDS`.
+# Read the client's serial output, until `pattern` appears in it, for up to `seconds`: `wait_for PATTERN SECONDS`. Read on from where the last read ended, as gcloud says, and kept whole here, since GCE keeps only the last megabyte, which profiles may outgrow.
 serial="$directory/client.serial.log"
+: >"$serial"
+offset=0
 wait_for() {
-	local deadline=$((SECONDS + $2))
+	local deadline=$((SECONDS + $2)) next
 	while [ "$SECONDS" -lt "$deadline" ]; do
-		gcloud compute instances get-serial-port-output "$name-client" --zone="$zone" >"$serial" 2>/dev/null || true
+		if gcloud compute instances get-serial-port-output "$name-client" --zone="$zone" --start="$offset" >"$directory/serial.new" 2>"$directory/serial.err"; then
+			next=$(grep -o -- '--start=[0-9]*' "$directory/serial.err" | tail -1 | cut -d= -f2)
+			# Appended only where gcloud said where it ended; otherwise read whole, as before, so that nothing is counted twice.
+			if [ -n "$next" ]; then
+				cat "$directory/serial.new" >>"$serial"
+				offset=$next
+			elif [ "$offset" -eq 0 ]; then
+				cp "$directory/serial.new" "$serial"
+			fi
+		fi
 		grep -aq "$1" "$serial" && return 0
 		sleep 10
 	done
@@ -265,7 +276,7 @@ for guest in $order; do
 	instances+=("$server")
 	case "$guest" in
 	base-kernel)
-		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" --machine-type="$machine" --image="$name" --no-shielded-secure-boot ${profile:+--performance-monitoring-unit=architectural}
+		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" "${small[@]}" --machine-type="$machine" --image="$name" --no-shielded-secure-boot ${profile:+--performance-monitoring-unit=architectural}
 		;;
 	linux)
 		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" --machine-type="$machine" \

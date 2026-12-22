@@ -231,6 +231,8 @@ nmi_entry:
     sub rsp, 512
     and rsp, -16
     fxsave [rsp]
+    # The direction the calling convention has, which the interrupted code, as a backward copy, may have reversed; `iretq` restores its flags.
+    cld
     call profile_nmi
     fxrstor [rsp]
     mov rsp, rbp
@@ -451,11 +453,11 @@ pub fn init() {
     unsafe {
         let idt = &mut *IDT.get();
         for (vector, (entry, &stub)) in idt.iter_mut().zip(exception_stubs.iter()).enumerate() {
-            // Faults that may come from a broken stack run on the CPU's fault stack: non-maskable interrupt, double fault, page fault, machine check.
-            let stack = if matches!(vector, 2 | 8 | 14 | 18) {
-                super::gdt::FAULT_STACK
-            } else {
-                0
+            // Faults that may come from a broken stack run on the CPU's fault stack: double fault, page fault, machine check; and a non-maskable interrupt on a stack of its own, as it may arrive while a fault runs on that one.
+            let stack = match vector {
+                2 => super::gdt::NMI_STACK,
+                8 | 14 | 18 => super::gdt::FAULT_STACK,
+                _ => 0,
             };
             *entry = gate(stub, stack);
         }
