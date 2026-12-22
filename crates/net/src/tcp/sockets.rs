@@ -1367,7 +1367,7 @@ mod tests {
                     source,
                     1460,
                     0,
-                    &mut |from, _, _: &Header, _: &[&[u8]], _| {
+                    &mut |from, _, _: &Header, _: &[Fragment<'_>], _| {
                         local = Some(from);
                         true
                     },
