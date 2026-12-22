@@ -408,15 +408,16 @@ image_check() {
 	rm -rf "$directory"
 }
 
-# profile_check: profile the bench example under load, on QEMU's user-mode network, through its HTTP port: each CPU's performance counter must sample, by non-maskable interrupts, none of them stray, and the samples be named with the program's ELF, where llvm-symbolizer is found; skipped where the CPU, as KVM gives it, has no counter the profiler uses.
+# profile_check: profile the bench example under load, on QEMU's user-mode network, through its HTTP port, built with frame pointers, in a target directory of its own, as its flags differ: each CPU's performance counter must sample, by non-maskable interrupts, none of them stray, some samples with their callers, and the samples be named with the program's ELF, where llvm-symbolizer is found; skipped where the CPU, as KVM gives it, has no counter the profiler uses.
 profile_check() {
-	local log profile
+	local log profile target="${CARGO_TARGET_DIR:-target}/frame-pointers"
 	log=$(mktemp)
 	profile=$(mktemp)
-	BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:45177-:7,hostfwd=tcp:127.0.0.1:45178-:8" \
-		timeout 300 cargo boot -q ${PROFILE:-} --features profiler --example bench -- both 7 >"$log" 2>&1 </dev/null &
+	CARGO_TARGET_DIR="$target" CARGO_TARGET_X86_64_UNKNOWN_HERMIT_RUSTFLAGS="$FRAME_POINTERS" \
+		BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:45177-:7,hostfwd=tcp:127.0.0.1:45178-:8" \
+		timeout 600 cargo boot -q ${PROFILE:-} --features profiler --example bench -- both 7 >"$log" 2>&1 </dev/null &
 	local vm=$!
-	for _ in $(seq 1 1200); do
+	for _ in $(seq 1 3000); do
 		grep -q "serving Http" "$log" && break
 		sleep 0.1
 	done
@@ -458,15 +459,16 @@ LOAD
 	stray=$(awk '$1 == "cpu" { total += $5 } END { print total + 0 }' "$profile")
 	[ "$samples" -gt 0 ] || problems+=("no samples")
 	[ "$stray" -eq 0 ] || problems+=("$stray stray non-maskable interrupts")
+	grep -q "^0x[0-9a-f]*,0x" "$profile" || problems+=("no sample with its callers")
 	local named="" build=debug
 	[ -n "${PROFILE:-}" ] && build=release
-	local elf="${CARGO_TARGET_DIR:-target}/x86_64-unknown-hermit/$build/examples/bench"
+	local elf="$target/x86_64-unknown-hermit/$build/examples/bench"
 	if command -v "${LLVM_SYMBOLIZER:-llvm-symbolizer}" >/dev/null; then
 		named=$(python3 -I bench/profile.py "$elf" "$profile" --top 10 2>&1) || problems+=("naming failed: $(tail -1 <<<"$named")")
 		grep -q "base_kernel" <<<"$named" || problems+=("no function of the kernel's named")
 	fi
 	if [ ${#problems[@]} -eq 0 ]; then
-		echo "ok   profile on 2 CPUs: $samples samples, $(grep -c '^cpu' "$profile") CPUs, none stray${named:+; named}"
+		echo "ok   profile on 2 CPUs: $samples samples, $(grep -c '^cpu' "$profile") CPUs, none stray, $(grep -c '^0x[0-9a-f]*,0x' "$profile") stacks with callers${named:+; named}"
 	else
 		echo "FAIL profile: ${problems[*]}"
 		head -8 "$profile" | sed 's/^/     /'
@@ -477,6 +479,8 @@ LOAD
 }
 
 PROFILE="${1:-}"
+# Frame pointers, for the profiler's stacks: added to the hermit target's flags (.cargo/config.toml), which cargo keeps.
+FRAME_POINTERS="-C force-frame-pointers=yes"
 # Each check says which image it builds; one given from outside would build some of them differently from the rest.
 unset BASE_KERNEL_FEATURES
 TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"

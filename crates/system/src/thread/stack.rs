@@ -73,6 +73,8 @@ impl Stack {
                 }
             }
             slot.mapped = size;
+            #[cfg(feature = "profiler")]
+            MAPPED[slot.index].store(size as u64, core::sync::atomic::Ordering::Release);
         }
         Some(Self(slot))
     }
@@ -86,6 +88,23 @@ impl Stack {
         Self::top_of(&self.0)
     }
 }
+
+/// The mapped bottom and the top of the thread stack holding `address`, if it is in one: a slot is mapped from its top down, as far as its thread's stack goes, and between them.
+#[cfg(feature = "profiler")]
+pub(crate) fn bounds(address: u64) -> Option<(u64, u64)> {
+    let offset = address.checked_sub(STACK_REGION)?;
+    let index = usize::try_from(offset / SLOT_SIZE as u64).ok()?;
+    let mapped = MAPPED
+        .get(index)?
+        .load(core::sync::atomic::Ordering::Acquire);
+    let top = STACK_REGION + ((index + 1) * SLOT_SIZE) as u64;
+    Some((top - mapped, top))
+}
+
+/// Each slot's bytes mapped below its top, for the profiler, which reads a thread's stack only where it is mapped: a thread overflowing its stack has its stack pointer below them, until its stack probe faults.
+#[cfg(feature = "profiler")]
+static MAPPED: [core::sync::atomic::AtomicU64; SLOT_COUNT] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; SLOT_COUNT];
 
 impl Drop for Stack {
     fn drop(&mut self) {
