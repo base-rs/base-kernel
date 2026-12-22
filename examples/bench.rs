@@ -8,7 +8,7 @@
 //!
 //! Arguments: `echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
-//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel.
+//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS COUNT` line for each address sampled, the most sampled first, for `bench/profile.py` to name with the program's ELF. Without the profiler, they answer 404.
 
 // The shared code serves the Linux guest and ours; on the host, this example builds to a message.
 #![cfg_attr(
@@ -126,11 +126,21 @@ where
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
         {
-            if input[consumed..].starts_with(b"GET /cpu ") {
+            let request = &input[consumed..consumed + end];
+            if request.starts_with(b"GET /cpu ") {
                 let body = cpu_times();
                 output.extend_from_slice(
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if request.starts_with(b"GET /profile/") {
+                let (status, body) = profile(request);
+                output.extend_from_slice(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     )
                     .as_bytes(),
@@ -188,6 +198,62 @@ where
     let result = serve(scheduler, mode, port).await;
     drop(tasks);
     result
+}
+
+/// Begin or end a profile, as `request`, a `GET /profile/start?rate=N` or `GET /profile/stop`, asks: the status, and the body.
+#[cfg(all(target_os = "hermit", feature = "profiler"))]
+fn profile(request: &[u8]) -> (&'static str, String) {
+    use base_kernel_system::profile;
+    use std::fmt::Write;
+    let line = std::str::from_utf8(request)
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let path = line.split(' ').nth(1).unwrap_or("");
+    let failed = |error: &str| ("409 Conflict", format!("{error}\n"));
+    if let Some(query) = path.strip_prefix("/profile/start") {
+        let rate = query
+            .strip_prefix("?rate=")
+            .and_then(|rate| rate.parse().ok())
+            .unwrap_or(1000);
+        return match profile::start(rate) {
+            Ok(()) => ("200 OK", format!("started at {rate} samples a second\n")),
+            Err(error) => failed(error),
+        };
+    }
+    if path != "/profile/stop" {
+        return ("404 Not Found", String::from("no such profile request\n"));
+    }
+    let report = match profile::stop() {
+        Ok(report) => report,
+        Err(error) => return failed(error),
+    };
+    let mut body = format!("rate {}\nnanoseconds {}\n", report.rate, report.nanoseconds);
+    for (index, ((samples, dropped), stray)) in report
+        .samples
+        .iter()
+        .zip(&report.dropped)
+        .zip(&report.stray)
+        .enumerate()
+    {
+        let _ = writeln!(body, "cpu {index} {samples} {dropped} {stray}");
+    }
+    let mut addresses: Vec<_> = report.addresses.into_iter().collect();
+    addresses.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (address, count) in addresses {
+        let _ = writeln!(body, "{address:#x} {count}");
+    }
+    ("200 OK", body)
+}
+
+/// Without the profiler, there is none to begin or end.
+#[cfg(not(all(target_os = "hermit", feature = "profiler")))]
+fn profile(_request: &[u8]) -> (&'static str, String) {
+    (
+        "404 Not Found",
+        String::from("this server has no profiler\n"),
+    )
 }
 
 /// The CPUs, the time now by a monotonic clock, how long they have been idle all told, and how long the hypervisor took from them, in nanoseconds, as JSON.

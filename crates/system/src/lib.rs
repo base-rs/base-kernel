@@ -40,6 +40,8 @@ pub mod interrupt;
 pub mod memory;
 pub mod network;
 pub mod power;
+#[cfg(feature = "profiler")]
+pub mod profile;
 pub mod signal;
 pub mod thread;
 pub mod time;

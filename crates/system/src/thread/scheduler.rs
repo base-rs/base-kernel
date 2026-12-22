@@ -146,6 +146,9 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
     // Whether the last wait for work ended without any, so that the next one halts at once.
     let mut polled = false;
     loop {
+        // The profiler, started or stopped since the last pass, arms or disarms this CPU's counter.
+        #[cfg(feature = "profiler")]
+        crate::profile::attend(index);
         // Device interrupts raised since the last pass wake their threads onto this queue.
         crate::interrupt::dispatch(cpu);
         let now = time::monotonic_nanoseconds();

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and by hand, with and without IPv4 built in, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, profile one under load, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and by hand, with and without IPv4 built in, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -408,6 +408,74 @@ image_check() {
 	rm -rf "$directory"
 }
 
+# profile_check: profile the bench example under load, on QEMU's user-mode network, through its HTTP port: each CPU's performance counter must sample, by non-maskable interrupts, none of them stray, and the samples be named with the program's ELF, where llvm-symbolizer is found; skipped where the CPU, as KVM gives it, has no counter the profiler uses.
+profile_check() {
+	local log profile
+	log=$(mktemp)
+	profile=$(mktemp)
+	BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:45177-:7,hostfwd=tcp:127.0.0.1:45178-:8" \
+		timeout 300 cargo boot -q ${PROFILE:-} --features profiler --example bench -- both 7 >"$log" 2>&1 </dev/null &
+	local vm=$!
+	for _ in $(seq 1 1200); do
+		grep -q "serving Http" "$log" && break
+		sleep 0.1
+	done
+	local started
+	started=$(curl -s --max-time 10 "http://127.0.0.1:45178/profile/start?rate=2000")
+	if [[ "$started" != started* ]]; then
+		kill "$vm" 2>/dev/null
+		wait "$vm" 2>/dev/null
+		if grep -q "serving Http" "$log"; then
+			echo "skip profile: ${started:-no answer}"
+		else
+			echo "FAIL profile: the bench example did not start"
+			tail -20 "$log" | sed 's/^/     /'
+			failures=$((failures + 1))
+		fi
+		rm -f "$log" "$profile"
+		return
+	fi
+	# Requests on four connections, pipelined, for 3 s, to keep both CPUs busy.
+	python3 -I - <<'LOAD'
+import socket, threading, time
+def load():
+    connection = socket.create_connection(("127.0.0.1", 45178), timeout=10)
+    end = time.time() + 3
+    while time.time() < end:
+        connection.sendall(b"GET / HTTP/1.1\r\nHost: bench\r\n\r\n" * 8)
+        answered = 0
+        while answered < 8:
+            answered += connection.recv(65536).count(b"Hello, world!")
+threads = [threading.Thread(target=load) for _ in range(4)]
+[thread.start() for thread in threads]
+[thread.join() for thread in threads]
+LOAD
+	curl -s --max-time 10 "http://127.0.0.1:45178/profile/stop" >"$profile"
+	kill "$vm" 2>/dev/null
+	wait "$vm" 2>/dev/null
+	local problems=() samples stray
+	samples=$(awk '$1 == "cpu" { total += $3 } END { print total + 0 }' "$profile")
+	stray=$(awk '$1 == "cpu" { total += $5 } END { print total + 0 }' "$profile")
+	[ "$samples" -gt 0 ] || problems+=("no samples")
+	[ "$stray" -eq 0 ] || problems+=("$stray stray non-maskable interrupts")
+	local named="" build=debug
+	[ -n "${PROFILE:-}" ] && build=release
+	local elf="${CARGO_TARGET_DIR:-target}/x86_64-unknown-hermit/$build/examples/bench"
+	if command -v "${LLVM_SYMBOLIZER:-llvm-symbolizer}" >/dev/null; then
+		named=$(python3 -I bench/profile.py "$elf" "$profile" --top 10 2>&1) || problems+=("naming failed: $(tail -1 <<<"$named")")
+		grep -q "base_kernel" <<<"$named" || problems+=("no function of the kernel's named")
+	fi
+	if [ ${#problems[@]} -eq 0 ]; then
+		echo "ok   profile on 2 CPUs: $samples samples, $(grep -c '^cpu' "$profile") CPUs, none stray${named:+; named}"
+	else
+		echo "FAIL profile: ${problems[*]}"
+		head -8 "$profile" | sed 's/^/     /'
+		tail -10 "$log" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	rm -f "$log" "$profile"
+}
+
 PROFILE="${1:-}"
 # Each check says which image it builds; one given from outside would build some of them differently from the rest.
 unset BASE_KERNEL_FEATURES
@@ -462,6 +530,7 @@ dhcp_check "as on GCE" "legacy configuration ports|virtio-net: a legacy device, 
 	BASE_KERNEL_FEATURES="--no-default-features --features platform-gce" BASE_KERNEL_MACHINE=pc BASE_KERNEL_VIRTIO=legacy BASE_KERNEL_NET_OPTIONS=any_layout=off,mrg_rxbuf=off BASE_KERNEL_CPU_FEATURES=-tsc-deadline
 mismatch_check
 stop_check
+profile_check
 lossy_check
 ipv6_check
 dns_check

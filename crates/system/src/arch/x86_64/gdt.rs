@@ -14,6 +14,8 @@ const TSS_SELECTOR: u16 = 0x18;
 pub const FAULT_STACK: u16 = 1;
 /// The interrupt stack table entry that interrupts run on, so that they never write below the interrupted code's stack pointer, where its red zone may be.
 pub const INTERRUPT_STACK: u16 = 2;
+/// The interrupt stack table entry that non-maskable interrupts run on, which the profiler's arrive as, anywhere, a fault's handling included, whose stack they must not overwrite.
+pub const NMI_STACK: u16 = 3;
 const STACK_SIZE: usize = 32 * 1024;
 
 const CODE_64: u64 = 0x00AF_9A00_0000_FFFF;
@@ -45,8 +47,12 @@ struct Pointer {
 /// Build and load this CPU's descriptor tables.
 pub fn init() -> Result<(), &'static str> {
     let layout = Layout::from_size_align(STACK_SIZE, 16).map_err(|_| "stack layout")?;
-    let (fault_stack, interrupt_stack) = (memory::allocate(layout), memory::allocate(layout));
-    if fault_stack.is_null() || interrupt_stack.is_null() {
+    let (fault_stack, interrupt_stack, nmi_stack) = (
+        memory::allocate(layout),
+        memory::allocate(layout),
+        memory::allocate(layout),
+    );
+    if fault_stack.is_null() || interrupt_stack.is_null() || nmi_stack.is_null() {
         return Err("out of memory for the interrupt stacks");
     }
     let tables = Box::leak(Box::new(Tables {
@@ -58,7 +64,7 @@ pub fn init() -> Result<(), &'static str> {
             interrupt_stacks: [
                 fault_stack as u64 + STACK_SIZE as u64,
                 interrupt_stack as u64 + STACK_SIZE as u64,
-                0,
+                nmi_stack as u64 + STACK_SIZE as u64,
                 0,
                 0,
                 0,
