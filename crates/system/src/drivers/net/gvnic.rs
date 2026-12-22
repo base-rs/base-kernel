@@ -255,9 +255,14 @@ pub fn restart() -> Result<Vec<QueuePair>, String> {
         device.msix.entries(),
         device.pairs,
     );
-    for (pointer, layout) in old {
-        // SAFETY: Allocated by `allocate`, with this layout, and reached by the device no more, which is reset.
-        unsafe { memory::deallocate(pointer as *mut u8, layout) };
+    // A device that did not say it was reset may still reach its memory, which is kept, to be freed after a reset it does say.
+    if started.as_ref().err() == Some(&gvnic::Error::NotReset) {
+        ALLOCATIONS.lock().extend(old);
+    } else {
+        for (pointer, layout) in old {
+            // SAFETY: Allocated by `allocate`, with this layout, and reached by the device no more, which is reset.
+            unsafe { memory::deallocate(pointer as *mut u8, layout) };
+        }
     }
     let started = started.map_err(|error| alloc::format!("{error}"))?;
     kprintln!(

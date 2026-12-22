@@ -496,6 +496,20 @@ fn gives_up_on_a_reset_that_never_completes() {
 }
 
 #[test]
+fn does_not_start_again_when_the_device_is_not_reset() {
+    for revision in [0, 1] {
+        let model = device(Descriptor::default());
+        let gvnic = start(model.clone(), revision, 5, 1).unwrap();
+        drop(gvnic);
+        model.state().stuck = true;
+        assert_eq!(
+            crate::restart(model.clone(), revision, 5, 1).err(),
+            Some(Error::NotReset)
+        );
+    }
+}
+
+#[test]
 fn refuses_a_counter_the_device_does_not_have() {
     let model = device(Descriptor::default());
     model.state().counter_offset = 4;
@@ -726,6 +740,10 @@ fn says_why_it_cannot_be_used() {
                 limit: 0x400,
             },
             "the device named doorbell 0x400, beyond its BAR's 0x400",
+        ),
+        (
+            Error::NotReset,
+            "the device did not say in time that it was reset, so may still reach its memory",
         ),
     ];
     for (error, message) in messages {

@@ -122,6 +122,8 @@ pub enum Error {
     Unusable(&'static str),
     /// The device named a doorbell at this index, beyond the BAR's doorbells, of which there are this many.
     Doorbell { index: u32, limit: u32 },
+    /// The device did not say in time that it was reset, so it may still reach the memory it was given.
+    NotReset,
 }
 
 impl core::fmt::Display for Error {
@@ -139,6 +141,9 @@ impl core::fmt::Display for Error {
                 admin::name(command)
             ),
             Error::Unusable(reason) => formatter.write_str(reason),
+            Error::NotReset => formatter.write_str(
+                "the device did not say in time that it was reset, so may still reach its memory",
+            ),
             Error::Doorbell { index, limit } => write!(
                 formatter,
                 "the device named doorbell {index:#x}, beyond its BAR's {limit:#x}"
@@ -196,7 +201,9 @@ pub fn start<H: Hardware + Clone>(
         blocks,
         pairs,
     };
-    configure(&hardware, &mut admin, limits).inspect_err(|_| reset(&hardware, revision))
+    configure(&hardware, &mut admin, limits).inspect_err(|_| {
+        reset(&hardware, revision);
+    })
 }
 
 /// What bounds the queue pairs: the device's queues of each kind, its notification blocks, and how many the kernel asks for.
@@ -333,14 +340,16 @@ pub fn reset_requested<H: Hardware>(hardware: &H) -> bool {
     u32::from_be(hardware.read32(DEVICE_STATUS)) & DEVICE_RESET_REQUESTED != 0
 }
 
-/// Reset the device at `hardware`, so that it reaches none of the memory it was given, and set it up again, as `start` does, with new queues: as Linux's `gve_reset` does when the device asks. The old queue pairs are not to be used after; their memory, once this returns, the device does not reach.
+/// Reset the device at `hardware`, so that it reaches none of the memory it was given, and set it up again, as `start` does, with new queues: as Linux's `gve_reset` does when the device asks. The old queue pairs are not to be used after; their memory, unless this fails with `Error::NotReset`, the device reaches no more, whether or not it then sets up.
 pub fn restart<H: Hardware + Clone>(
     hardware: H,
     revision: u8,
     entries: u16,
     pairs: usize,
 ) -> Result<Gvnic<H>, Error> {
-    reset(&hardware, revision);
+    if !reset(&hardware, revision) {
+        return Err(Error::NotReset);
+    }
     start(hardware, revision, entries, pairs)
 }
 
@@ -351,8 +360,8 @@ pub(crate) fn allocate<H: Hardware>(hardware: &H, size: usize) -> Result<Memory,
         .ok_or(Error::NoMemory)
 }
 
-/// Reset the device, so that it reaches no memory after, waiting for it to say it has; if it does not in time, there is nothing more to do.
-fn reset<H: Hardware>(hardware: &H, revision: u8) {
+/// Reset the device, so that it reaches no memory after, waiting for it to say it has; returns whether it did in time.
+fn reset<H: Hardware>(hardware: &H, revision: u8) -> bool {
     let done = if revision == 0 {
         hardware.write32(ADMIN_QUEUE_PAGE, 0);
         |hardware: &H| hardware.read32(ADMIN_QUEUE_PAGE) == 0
@@ -362,8 +371,9 @@ fn reset<H: Hardware>(hardware: &H, revision: u8) {
     };
     for _ in 0..POLLS {
         if done(hardware) {
-            return;
+            return true;
         }
         hardware.pause();
     }
+    false
 }
