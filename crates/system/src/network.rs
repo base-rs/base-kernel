@@ -365,7 +365,12 @@ pub fn home() -> usize {
 }
 
 /// Each CPU's vectors that `with` gathers the wakers it wakes, and the buffers it releases, into, once the shard is unlocked: lent and given back, so that they keep their capacity, rather than being allocated each time, as nearly every call has someone to wake. A thread runs on its own CPU alone and does not block within `with`, and no interrupt handler calls it, so a CPU's are only ever lent to one call at once; a call within another finds them lent, and allocates its own.
-struct Scratch(Box<[core::cell::Cell<Lent>]>);
+struct Scratch(Box<[Slot]>);
+
+/// A CPU's vectors, on cache lines of their own, which no other CPU's share: each CPU writes its own on every call, and CPUs writing one line between them would pass it back and forth on every call (two lines, as Intel's processors fetch lines in adjacent pairs).
+#[repr(align(128))]
+#[derive(Default)]
+struct Slot(core::cell::Cell<Lent>);
 
 /// The wakers to wake, and the buffers to release.
 type Lent = (Vec<Waker>, Vec<Owner>);
@@ -378,27 +383,21 @@ static SCRATCH: Once<Scratch> = Once::new();
 /// This CPU's vectors, empty, or new ones if they are lent.
 fn lend() -> Lent {
     SCRATCH
-        .call_once(|| {
-            Scratch(
-                (0..cpu::count())
-                    .map(|_| core::cell::Cell::new((Vec::new(), Vec::new())))
-                    .collect(),
-            )
-        })
+        .call_once(|| Scratch((0..cpu::count()).map(|_| Slot::default()).collect()))
         .0
         .get(cpu::current_index())
-        .map(core::cell::Cell::take)
+        .map(|slot| slot.0.take())
         .unwrap_or_default()
 }
 
 /// Give this CPU's vectors back, emptied.
 fn give_back(wakers: Vec<Waker>, released: Vec<Owner>) {
     debug_assert!(wakers.is_empty() && released.is_empty());
-    if let Some(cell) = SCRATCH
+    if let Some(slot) = SCRATCH
         .get()
         .and_then(|scratch| scratch.0.get(cpu::current_index()))
     {
-        cell.set((wakers, released));
+        slot.0.set((wakers, released));
     }
 }
 
