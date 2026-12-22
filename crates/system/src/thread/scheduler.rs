@@ -3,7 +3,7 @@
 
 //! Per-CPU scheduling: each thread stays on the CPU it was placed on, and gives up the CPU only when it blocks, yields or exits.
 //!
-//! A blocking thread switches to its CPU's idle loop, which runs the next ready thread, or fires expired timers, or waits. It polls for work for `POLL_NANOSECONDS` first, since waking a halted virtual CPU costs a VM exit on both sides, then halts until an interrupt: the TSC-deadline timer for the earliest timed wait, or a wake-up from another CPU that gave it work.
+//! A blocking thread switches to its CPU's idle loop, which runs the next ready thread, or fires expired timers, or waits. It polls for work for `POLL_NANOSECONDS` first, since waking a halted virtual CPU costs a VM exit on both sides, then halts until an interrupt: the TSC-deadline timer for the earliest timed wait, or a wake-up from another CPU that gave it work. Where the CPU has MWAIT, as GCE's C4 machines and KVM with `-overcommit cpu-pm=on` give guests, to wait in without exiting, the idle loop, having polled, waits in it instead of halting, since a wait's waking, on C4, costs the work after it cycles, as though its caches had gone cold, which a CPU given work while it polls is spared: on the line of its count of threads made ready, which a CPU giving it work writes, ending the wait without an interrupt, so that it is woken as a polling CPU is, at no cost to either; or until an interrupt, as a halted one is; or for 10 ms at most (`MWAIT_NANOSECONDS`), so that a hypervisor that advertised MONITOR but waits in MWAIT as in HLT, without its monitor, which no wake-up interrupt then ends, delays a CPU's work no longer. The kernel parameter `idle=halt` keeps to polling and halting.
 //!
 //! Blocking is `park`, and ending a block is `unpark`, with the semantics of `std::thread::park`: an `unpark` before the `park` makes the `park` return at once, and `park` may return spuriously, so callers re-check their condition. Because a thread's own CPU is the only one that runs it, a thread that parks has always finished switching away before its idle loop can run it again.
 
@@ -24,6 +24,29 @@ pub(crate) const HALTED: u8 = 2;
 
 /// How long an idle CPU polls for work before halting.
 const POLL_NANOSECONDS: u64 = 50_000;
+
+/// The longest wait in MWAIT, after which the CPU looks again.
+const MWAIT_NANOSECONDS: u64 = 10_000_000;
+
+/// Whether idle CPUs wait in MWAIT, rather than halting, having polled (`configure`).
+static MWAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Choose how idle CPUs wait, before any idles: in MWAIT, where the CPU has it, unless the kernel parameters say `idle=halt`.
+pub fn configure<'a>(mut parameters: impl Iterator<Item = &'a [u8]>) {
+    let halt = parameters.any(|word| word == b"idle=halt");
+    let mwait = arch::has_mwait() && !halt;
+    MWAIT.store(mwait, Ordering::Relaxed);
+    crate::kprintln!(
+        "base-kernel: idle CPUs {}",
+        if mwait {
+            "wait in MWAIT"
+        } else if halt {
+            "poll, then halt, as `idle=halt` asks"
+        } else {
+            "poll, then halt, as the CPU has no MWAIT"
+        }
+    );
+}
 
 /// Running, or ready to run.
 pub(crate) const RUNNING: u8 = 0;
@@ -145,6 +168,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
     let mut expired = Vec::new();
     // Whether the last wait for work ended without any, so that the next one halts at once.
     let mut polled = false;
+    let mwait = MWAIT.load(Ordering::Relaxed);
     loop {
         // The profiler, started or stopped since the last pass, arms or disarms this CPU's counter.
         #[cfg(feature = "profiler")]
@@ -152,7 +176,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
         // Device interrupts raised since the last pass wake their threads onto this queue.
         crate::interrupt::dispatch(cpu);
         let now = time::monotonic_nanoseconds();
-        let (next, deadline) = {
+        let (next, deadline, enqueued) = {
             let mut queue = cpu.queue.lock();
             while let Some(entry) = queue.timers.first_entry() {
                 if entry.key().0 > now {
@@ -163,8 +187,11 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
             if expired.is_empty() {
                 let next = queue.ready.pop_front();
                 if next.is_none() {
-                    cpu.idle
-                        .store(if polled { HALTED } else { POLLING }, Ordering::SeqCst);
+                    // Waiting in MWAIT, a CPU is woken by the count's write, as a polling one is.
+                    cpu.idle.store(
+                        if polled && !mwait { HALTED } else { POLLING },
+                        Ordering::SeqCst,
+                    );
                 }
                 (
                     next,
@@ -172,9 +199,11 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                         .timers
                         .first_key_value()
                         .map(|((deadline, _), _)| *deadline),
+                    // The count as the queue was found empty, under its lock, so that a thread made ready since, even before the monitor is armed, ends the wait.
+                    cpu.enqueued.load(Ordering::Acquire),
                 )
             } else {
-                (None, None)
+                (None, None, 0)
             }
         };
         if !expired.is_empty() {
@@ -212,6 +241,24 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 arch::disable_interrupts();
                 cpu.end_idle(since);
                 polled = quiet();
+                cpu.idle.store(BUSY, Ordering::SeqCst);
+            }
+            None if mwait => {
+                // Having polled: until work arrives, a device interrupts, or a timer is due, the monitor armed first, so that a write after the check below still ends the wait.
+                let longest = time::monotonic_nanoseconds() + MWAIT_NANOSECONDS;
+                apic::set_deadline(Some(
+                    deadline.map_or(longest, |deadline| deadline.min(longest)),
+                ));
+                let since = cpu.begin_idle();
+                arch::monitor((&raw const cpu.enqueued).cast());
+                if cpu.enqueued.load(Ordering::Acquire) == enqueued
+                    && cpu.interrupts.load(Ordering::Relaxed) == 0
+                {
+                    arch::wait_for_write_or_interrupt();
+                }
+                cpu.end_idle(since);
+                // Woken, it polls first again when next idle, as after halting.
+                polled = false;
                 cpu.idle.store(BUSY, Ordering::SeqCst);
             }
             None => {

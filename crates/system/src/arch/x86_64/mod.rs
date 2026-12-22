@@ -216,6 +216,27 @@ pub fn disable_interrupts() {
 
 /// Enable interrupts for exactly one `hlt`, then disable them again.
 ///
+/// Whether the CPU has MONITOR and MWAIT: which GCE's C4 machines, and KVM with `-overcommit cpu-pm=on`, give guests to wait in without exiting; others may advertise them without (see `scheduler`).
+pub fn has_mwait() -> bool {
+    cpuid(1, 0).ecx & (1 << 3) != 0
+}
+
+/// Arm the CPU's monitor on the cache line holding `address`, a write to which ends `wait_for_write_or_interrupt`.
+#[inline]
+pub fn monitor(address: *const u8) {
+    // SAFETY: MONITOR only arms address monitoring; the address need only be mapped, which a reference's is.
+    unsafe {
+        asm!("monitor", in("rax") address, in("ecx") 0, in("edx") 0, options(nostack, preserves_flags))
+    };
+}
+
+/// As `wait_for_interrupt`, but in MWAIT, which a write to the line `monitor` armed ends too, so that another CPU wakes this one by writing, without an interrupt; and which, under a hypervisor that lets it, waits without exiting to it. In C1, the shallowest of its states.
+#[inline(never)]
+pub fn wait_for_write_or_interrupt() {
+    // SAFETY: As for `wait_for_interrupt`.
+    unsafe { asm!("sti", "mwait", "cli", in("eax") 0, in("ecx") 0) };
+}
+
 /// Threads always run with interrupts disabled: a CPU takes interrupts only here, while idle. `sti` takes effect after the following instruction, so an interrupt that became pending before this call still ends the halt. A separate function, so that no caller keeps data in the red zone that the interrupt frame would overwrite.
 #[inline(never)]
 pub fn wait_for_interrupt() {

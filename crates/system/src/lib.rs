@@ -274,6 +274,7 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
             .filter(|word| !word.is_empty())
     };
     let parameters = words(&command_line[..split]);
+    thread::scheduler::configure(parameters.clone());
     start_network(parameters.clone());
     let arguments = words(command_line.get(split + 2..).unwrap_or(&[]));
     let program: &'static [u8] = b"base-kernel";
