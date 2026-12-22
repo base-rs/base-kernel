@@ -6,13 +6,14 @@
 //! A socket's readers and writers register wakers, which are woken when it may be read or written again, and collected for the caller to wake once it has released the stack. Output that a writer hands over, owned, is copied into the connection's send buffer as room appears, so that it progresses without the writer; spent owners are collected likewise, to be dropped outside the stack. A socket that is closed while its connection is still open leaves the connection to finish on its own.
 
 use super::connection::Connection;
-use super::send_queue::Fragment;
+use super::send_queue::{Chunk, Fragment, release_held};
 use super::{Flags, Header, Sequence};
 use crate::Error;
 use crate::address;
 use crate::siphash::siphash;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -303,6 +304,8 @@ pub struct TcpSockets {
     earliest: Option<u64>,
     wakers: Vec<Waker>,
     released: Vec<Owner>,
+    /// The chunks of owners, of connections gone, that a device still holds, released once it does not.
+    held: Vec<Arc<Chunk>>,
     /// Resets sent for segments for no connection.
     pub(crate) resets: u64,
 }
@@ -429,8 +432,8 @@ impl TcpSockets {
         let mut socket = slot.socket.take().expect("a released slot holds a socket");
         if let Kind::Connection { connection, .. } = &mut socket.kind {
             self.granted -= connection.grown();
-            // Its adopted output released, as far as no device holds it; what one does goes when the device lets it go.
-            connection.discard_sending();
+            // Its adopted output released, as far as no device holds it, and the rest once none does.
+            connection.discard_sending(&mut self.held);
             connection.take_released(&mut self.released);
         }
         self.released.extend(socket.submissions);
@@ -876,6 +879,9 @@ impl TcpSockets {
 
     /// Take the wakers of operations that may now proceed, and the owners of output that has been copied or abandoned, for the caller to wake and drop once it has released the stack.
     pub fn take_effects(&mut self, wakers: &mut Vec<Waker>, released: &mut Vec<Owner>) {
+        if !self.held.is_empty() {
+            release_held(&mut self.held, &mut self.released);
+        }
         wakers.append(&mut self.wakers);
         released.append(&mut self.released);
     }

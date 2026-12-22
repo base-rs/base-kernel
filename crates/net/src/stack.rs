@@ -58,6 +58,44 @@ pub trait FrameSink {
         })
     }
 
+    /// Transmit a frame of the `headers` bytes `write` writes, which it may be asked to more than once, Ethernet's, IP's and TCP's, and `payload`'s fragments after them, as `send_checksummed` does, its checksum partial, `offset` bytes into the TCP segment `start` bytes in; with `segmentation`, a burst, as `send_segmented` does. A device that transmits from memory, rather than copying, keeps the fragments' chunks until it is done; by default, they are copied after the headers (`send_gathered_copied`).
+    fn send_gathered(
+        &mut self,
+        start: usize,
+        offset: usize,
+        segmentation: Option<Segmentation>,
+        headers: usize,
+        write: impl Fn(&mut [u8]),
+        payload: &[tcp::send_queue::Fragment<'_>],
+    ) -> bool {
+        self.send_gathered_copied(start, offset, segmentation, headers, write, payload)
+    }
+
+    /// Transmit a frame as `send_gathered` does, copying its payload after its headers, as a device that cannot transmit from memory needs.
+    fn send_gathered_copied(
+        &mut self,
+        start: usize,
+        offset: usize,
+        segmentation: Option<Segmentation>,
+        headers: usize,
+        write: impl Fn(&mut [u8]),
+        payload: &[tcp::send_queue::Fragment<'_>],
+    ) -> bool {
+        let frame = |frame: &mut [u8]| {
+            write(&mut frame[..headers]);
+            let mut at = headers;
+            for fragment in payload {
+                frame[at..at + fragment.len()].copy_from_slice(fragment);
+                at += fragment.len();
+            }
+            Some(at)
+        };
+        match segmentation {
+            Some(segmentation) => self.send_segmented(segmentation, frame),
+            None => self.send_checksummed(start, offset, frame),
+        }
+    }
+
     /// Transmit a frame as `send_checksummed` does, whose TCP segment the device cuts as `segmentation` says, each piece with its checksum completed. `write` is given room for up to the burst passed to `Stack::set_segmentation`, and only a sink that can do this is given one there: the default panics.
     fn send_segmented(
         &mut self,
@@ -179,18 +217,15 @@ impl<S: FrameSink> Router<'_, S> {
             header: header.length(),
         };
         let (source, destination) = (local.ip(), remote.ip());
-        let sent = link.send(source, destination, &segment, false, |bytes, partial| {
+        // The header alone, its checksum partial, for the device to complete, or whole, over the payload, which the link puts after it.
+        let write = |bytes: &mut [u8], partial: bool| {
             if partial {
                 header.write_partial(bytes, source, destination, length);
             } else {
                 header.write(bytes, source, destination, payload);
             }
-            let mut offset = header.length();
-            for piece in payload {
-                bytes[offset..offset + piece.len()].copy_from_slice(piece);
-                offset += piece.len();
-            }
-        });
+        };
+        let sent = link.send(source, destination, &segment, false, write, payload);
         match sent {
             Outcome::Sent | Outcome::Held => true,
             Outcome::Full => false,
@@ -591,18 +626,25 @@ impl Stack {
         };
         let (from, to) = (source.ip(), destination.ip());
         let mut link = self.link(sink, now);
-        let sent = link.send(from, to, &segment, dont_route, |bytes, partial| {
-            let mut end = udp::HEADER_LENGTH;
-            for piece in payload {
-                bytes[end..end + piece.len()].copy_from_slice(piece);
-                end += piece.len();
-            }
-            if partial {
-                header.write_partial(bytes, from, to);
-            } else {
-                header.write(bytes, from, to);
-            }
-        });
+        let sent = link.send(
+            from,
+            to,
+            &segment,
+            dont_route,
+            |bytes, partial| {
+                let mut end = udp::HEADER_LENGTH;
+                for piece in payload {
+                    bytes[end..end + piece.len()].copy_from_slice(piece);
+                    end += piece.len();
+                }
+                if partial {
+                    header.write_partial(bytes, from, to);
+                } else {
+                    header.write(bytes, from, to);
+                }
+            },
+            &[],
+        );
         match sent {
             Outcome::Sent | Outcome::Held => Ok(()),
             // Nothing was sent: the sender may wait for the queue to drain and try again.

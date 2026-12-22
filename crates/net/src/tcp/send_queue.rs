@@ -284,6 +284,12 @@ impl SendQueue {
         released.append(&mut self.released);
     }
 
+    /// Hand the chunks of owners that a device still holds to `held`, as a queue going away does, for `release_held` to release once no device does, so that their owners are still dropped where the stack's caller drops the others; kernel buffers the device frees itself.
+    pub fn give_up_held(&mut self, held: &mut Vec<Arc<Chunk>>) {
+        self.release();
+        held.extend(self.retired.drain(..).filter(|chunk| !chunk.kernel));
+    }
+
     /// Whether chunks wait for a device to release them.
     pub fn is_held(&self) -> bool {
         !self.retired.is_empty()
@@ -314,14 +320,30 @@ impl SendQueue {
     /// A chunk no one else holds: an owner, released; a kernel buffer, kept to write into next, emptied, or freed if one is kept already.
     fn recycle(&mut self, chunk: Arc<Chunk>) {
         if !chunk.kernel {
-            let mut chunk = Arc::try_unwrap(chunk)
-                .ok()
-                .expect("held by the queue alone");
-            self.released
-                .push(chunk.owner.take().expect("an owner's chunk"));
+            self.released.push(owner(chunk));
         } else if self.spare.is_none() {
             chunk.filled.store(0, Ordering::Relaxed);
             self.spare = Some(chunk);
+        }
+    }
+}
+
+/// The owner of `chunk`, an owner's, which no one else holds.
+fn owner(chunk: Arc<Chunk>) -> Owner {
+    let mut chunk = Arc::try_unwrap(chunk)
+        .ok()
+        .expect("held by the queue alone");
+    chunk.owner.take().expect("an owner's chunk")
+}
+
+/// Release to `released` the owners of the chunks in `held`, given up by queues gone (`give_up_held`), that no device holds now.
+pub fn release_held(held: &mut Vec<Arc<Chunk>>, released: &mut Vec<Owner>) {
+    let mut index = 0;
+    while index < held.len() {
+        if Arc::strong_count(&held[index]) == 1 {
+            released.push(owner(held.swap_remove(index)));
+        } else {
+            index += 1;
         }
     }
 }

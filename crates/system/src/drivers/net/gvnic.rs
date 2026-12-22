@@ -15,6 +15,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base_kernel_gvnic::{self as gvnic, Hardware, Memory};
+use base_kernel_net::tcp::send_queue::{Chunk, FRAGMENTS, Fragment};
 use core::alloc::Layout;
 use core::ptr::{read_volatile, write_volatile};
 use spin::{Mutex, Once};
@@ -417,4 +418,55 @@ impl Transmitter<'_> {
     pub fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
         self.0.send(write)
     }
+
+    /// Transmit a TCP frame of the `headers` bytes `write` writes and `payload`'s fragments, which the device reads where they are, keeping their chunks until it completes the frame, as `FrameSink::send_gathered` asks; a burst, with `segmentation`. `None` if it is not a frame to send so, for the caller to copy: a payload shorter than `COPYBREAK`, which costs less to copy than to describe; one not all in chunks, or in memory the device reaches at its address; or one spanning more descriptors than the device takes, or a queue that takes none, as GQI's; and before `write` is asked.
+    pub fn send_gathered(
+        &mut self,
+        segmentation: Option<base_kernel_net::Segmentation>,
+        headers: usize,
+        write: impl Fn(&mut [u8]),
+        payload: &[Fragment<'_>],
+    ) -> Option<bool> {
+        if payload.iter().map(|fragment| fragment.len()).sum::<usize>() < COPYBREAK {
+            return None;
+        }
+        let mut pieces = [(0, 0); FRAGMENTS];
+        for (piece, fragment) in pieces.iter_mut().zip(payload) {
+            fragment.chunk?;
+            *piece = (memory::device_address(fragment.bytes)?, fragment.len());
+        }
+        // Each chunk once, which fragments next to each other may share.
+        let mut previous: Option<&Arc<Chunk>> = None;
+        let holds = payload.iter().filter_map(|fragment| {
+            let chunk = fragment
+                .chunk
+                .expect("every fragment's chunk, as checked above");
+            let repeated = previous.is_some_and(|previous| Arc::ptr_eq(previous, chunk));
+            previous = Some(chunk);
+            (!repeated).then(|| chunk.clone() as gvnic::Hold)
+        });
+        let segmentation = segmentation.map(|segmentation| {
+            (
+                segmentation.headers,
+                segmentation.size,
+                segmentation.start,
+                segmentation.offset,
+            )
+        });
+        let written = |buffer: &mut [u8]| {
+            write(&mut buffer[..headers]);
+            headers
+        };
+        match self
+            .0
+            .send_gathered(written, &pieces[..payload.len()], holds, segmentation)
+        {
+            gvnic::Gathered::Sent => Some(true),
+            gvnic::Gathered::Full => Some(false),
+            gvnic::Gathered::Unfit => None,
+        }
+    }
 }
+
+/// The shortest payload the device reads where it is: a shorter one costs less to copy than its descriptor and its chunk's keeping do.
+const COPYBREAK: usize = 512;

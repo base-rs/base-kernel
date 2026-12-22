@@ -341,4 +341,22 @@ impl Transmitter<'_> {
     pub fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
         each!(self, transmitter => transmitter.send(write))
     }
+
+    /// Transmit a TCP frame whose payload's fragments the device reads where they are, as `FrameSink::send_gathered` asks: `None` if this device does not, or not this frame, for the caller to copy it. Only for a device that `completes_checksums`.
+    pub fn send_gathered(
+        &mut self,
+        segmentation: Option<base_kernel_net::Segmentation>,
+        headers: usize,
+        write: impl Fn(&mut [u8]),
+        payload: &[base_kernel_net::tcp::send_queue::Fragment<'_>],
+    ) -> Option<bool> {
+        match self {
+            #[cfg(feature = "gvnic")]
+            Self::Gvnic(transmitter) => {
+                transmitter.send_gathered(segmentation, headers, write, payload)
+            }
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
 }

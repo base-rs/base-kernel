@@ -645,3 +645,132 @@ fn hands_the_device_bursts_to_cut() {
     assert_eq!(sent.frame.len(), 65_536);
     assert_eq!(sent.segmentation, Some((65_536 - 54, 1400, 54, 5)));
 }
+
+#[test]
+fn takes_frames_whose_pieces_span_the_descriptors_it_allows() {
+    use crate::dqo::fits;
+    // A frame: its headers and nine pieces, ten descriptors; one more piece is too many.
+    assert_eq!(fits([100; 9], None), Some(9));
+    assert_eq!(fits([100; 10], None), None);
+    // A piece longer than a descriptor gives takes two.
+    assert_eq!(fits([20_000], None), Some(2));
+    // A burst: each segment's payload spans at most nine descriptors, however many the burst has.
+    assert_eq!(fits([4096; 16], Some(1400)), Some(16));
+    assert_eq!(fits([100; 30], Some(1400)), None);
+    assert_eq!(fits([150; 30], Some(1400)), None);
+    assert_eq!(fits([200; 30], Some(1400)), Some(30));
+    // A piece across segments: the one it ends in spans it first, and those it covers whole, it alone.
+    assert_eq!(fits([100, 3000, 100, 100], Some(1400)), Some(4));
+    assert_eq!(
+        fits(
+            [1300, 3000, 100, 100, 100, 100, 100, 100, 100, 100, 100],
+            Some(1400)
+        ),
+        None
+    );
+    assert_eq!(
+        fits(
+            [1300, 3000, 100, 100, 100, 100, 100, 100, 100, 100],
+            Some(1400)
+        ),
+        Some(10)
+    );
+}
+
+#[test]
+fn transmits_payloads_from_where_they_are_until_completed() {
+    use crate::{Gathered, Hardware, Hold};
+    use std::sync::Arc;
+    let ring = Descriptor {
+        transmit_entries: 256,
+        ..descriptor()
+    };
+    let model = Model::new(4, 4, ring.bytes());
+    let mut gvnic = started(&model, 1);
+    let pair = &mut gvnic.pairs[0];
+    // The payload, in memory the device reaches, in two pieces, held by an owner whose release is seen.
+    let memory = model.allocate(32 * 1024).unwrap();
+    let payload = frame(20_000, 3);
+    // SAFETY: Memory just allocated, which nothing else uses.
+    unsafe { memory.slice_mut(0, payload.len()) }.copy_from_slice(&payload);
+    let pieces = [
+        (memory.address(), 8_000),
+        (memory.address() + 8_000, 12_000),
+    ];
+    let owner = Arc::new(7u32);
+    let released = Arc::downgrade(&owner);
+    let headers = |buffer: &mut [u8]| {
+        buffer[..54].copy_from_slice(&frame(54, 100));
+        54
+    };
+    // A frame of them, and its checksum the device's to complete.
+    model.state().holding = true;
+    let hold: Hold = owner;
+    assert_eq!(
+        pair.transmitter()
+            .send_gathered(headers, &pieces[..1], [hold.clone()], None),
+        Gathered::Sent
+    );
+    pair.flush();
+    {
+        let state = model.state();
+        let sent = state.sent.last().unwrap();
+        assert_eq!(sent.frame[..54], frame(54, 100)[..]);
+        assert_eq!(sent.frame[54..], payload[..8_000]);
+        assert_ne!(sent.flags & (1 << 6), 0, "its checksum completed");
+        assert_eq!(sent.segmentation, None);
+    }
+    // A burst of them, its pseudo-header's sum less the burst's TCP length, as for a copied burst.
+    let sum = 0x1234u16;
+    let burst_headers = move |buffer: &mut [u8]| {
+        buffer[..54].copy_from_slice(&frame(54, 100));
+        buffer[50..52].copy_from_slice(&sum.to_be_bytes());
+        54
+    };
+    assert_eq!(
+        pair.transmitter()
+            .send_gathered(burst_headers, &pieces, [hold], Some((54, 1400, 34, 16))),
+        Gathered::Sent
+    );
+    pair.flush();
+    {
+        let state = model.state();
+        let sent = state.sent.last().unwrap();
+        // Its payload, segments' size, headers, and descriptors: the headers', and the pieces', the second in one of 12,000 bytes.
+        assert_eq!(sent.segmentation, Some((20_000, 1400, 54, 3)));
+        assert_eq!(sent.frame[54..], payload[..]);
+        assert_eq!(
+            sent.frame[50..52],
+            less(sum, (20_054 - 34) as u16).to_be_bytes()
+        );
+    }
+    // Held while the device holds the frames; released as it completes them: the small buffers' tags, from the first.
+    assert!(released.upgrade().is_some());
+    for tag in 0..2 {
+        model.state().complete_transmit(0, PACKET, tag);
+    }
+    model.state().holding = false;
+    pair.reclaim();
+    assert!(released.upgrade().is_none(), "released once completed");
+    assert_eq!(pair.statistics().bursts, 1);
+    // Pieces spanning more descriptors than the device allows: for the caller to copy.
+    let many = [(memory.address(), 100); 10];
+    assert_eq!(
+        pair.transmitter().send_gathered(headers, &many, [], None),
+        Gathered::Unfit
+    );
+    // No room, once the ring or the small buffers are all in flight.
+    model.state().holding = true;
+    let refused = pair.statistics().refused;
+    let outcome = loop {
+        match pair
+            .transmitter()
+            .send_gathered(headers, &pieces[..1], [], None)
+        {
+            Gathered::Sent => {}
+            outcome => break outcome,
+        }
+    };
+    assert_eq!(outcome, Gathered::Full);
+    assert_eq!(pair.statistics().refused, refused + 1);
+}

@@ -26,6 +26,13 @@ const NO_EXECUTE: u64 = 1 << 63;
 
 /// The end of the identity map built at boot.
 static IDENTITY_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The address a device reaches `bytes` at, where it may: in the identity-mapped memory, where an address is its physical one, as the heap's and the kernel image's are, and thread stacks' are not.
+pub fn device_address(bytes: &[u8]) -> Option<u64> {
+    let start = bytes.as_ptr() as u64;
+    let end = start.checked_add(bytes.len() as u64)?;
+    (end <= IDENTITY_END.load(core::sync::atomic::Ordering::Relaxed)).then_some(start)
+}
 const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// Virtual addresses for thread stacks: the last 512 GiB level-4 entry of the lower half, so that everything below it is free for identity-mapped RAM and device memory (QEMU's firmware places 64-bit BARs at tens of TiB).

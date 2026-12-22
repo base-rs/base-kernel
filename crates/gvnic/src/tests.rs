@@ -831,3 +831,16 @@ fn refuses_a_device_that_comes_back_otherwise() {
         ));
     }
 }
+
+#[test]
+fn copies_payloads_that_gqi_cannot_transmit_from_where_they_are() {
+    let model = device(Descriptor::default());
+    let mut gvnic = started(&model, 1);
+    // Its device reads only from its registered pages: the frame is the caller's to copy.
+    assert_eq!(
+        gvnic.pairs[0]
+            .transmitter()
+            .send_gathered(|_| 54, &[(0, 100)], [], None),
+        crate::Gathered::Unfit
+    );
+}

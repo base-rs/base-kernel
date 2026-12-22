@@ -9,6 +9,7 @@ use crate::ipv4;
 #[cfg(feature = "ipv4")]
 use crate::ipv4::Address;
 use crate::neighbors::{Neighbors, Resolution};
+use crate::tcp::send_queue::Fragment;
 use crate::{Interface, ipv6, slaac};
 use alloc::vec;
 use core::net::{IpAddr, Ipv6Addr};
@@ -106,6 +107,7 @@ impl<S: FrameSink> Link<'_, S> {
         segment: &Segment,
         dont_route: bool,
         write: impl Fn(&mut [u8], bool),
+        payload: &[Fragment<'_>],
     ) -> Outcome {
         let Some(hop) = self.hop(destination, dont_route) else {
             return Outcome::Unreachable;
@@ -114,26 +116,33 @@ impl<S: FrameSink> Link<'_, S> {
         let length = header + segment.length;
         let start = ethernet::HEADER_LENGTH + header;
         let hop_limit = self.ipv6.hop_limit;
-        let write_packet = |packet: &mut [u8], partial: bool| {
-            match (source, destination) {
-                (IpAddr::V4(source), IpAddr::V4(destination)) => ipv4::Header::write(
-                    packet,
-                    segment.protocol,
-                    ipv4::Address(source.octets()),
-                    ipv4::Address(destination.octets()),
-                    segment.length,
-                ),
-                (IpAddr::V6(source), IpAddr::V6(destination)) => ipv6::Header {
-                    payload_length: segment.length,
-                    next: segment.protocol,
-                    hop_limit,
-                    source,
-                    destination,
-                }
-                .write(packet),
-                _ => unreachable!("a packet from {source} to {destination} mixes families"),
+        let write_ip = |packet: &mut [u8]| match (source, destination) {
+            (IpAddr::V4(source), IpAddr::V4(destination)) => ipv4::Header::write(
+                packet,
+                segment.protocol,
+                ipv4::Address(source.octets()),
+                ipv4::Address(destination.octets()),
+                segment.length,
+            ),
+            (IpAddr::V6(source), IpAddr::V6(destination)) => ipv6::Header {
+                payload_length: segment.length,
+                next: segment.protocol,
+                hop_limit,
+                source,
+                destination,
             }
+            .write(packet),
+            _ => unreachable!("a packet from {source} to {destination} mixes families"),
+        };
+        let write_packet = |packet: &mut [u8], partial: bool| {
+            write_ip(packet);
             write(&mut packet[header..length], partial);
+            // The payload, after the segment's header, which `write` alone wrote.
+            let mut at = header + segment.header;
+            for fragment in payload {
+                packet[at..at + fragment.len()].copy_from_slice(fragment);
+                at += fragment.len();
+            }
         };
         let segmentation = segment.burst.map(|size| Segmentation {
             start,
@@ -154,22 +163,40 @@ impl<S: FrameSink> Link<'_, S> {
         });
         if let Some(mac) = mac {
             let interface = self.interface;
+            let ethernet = ethernet::Header {
+                destination: mac,
+                source: interface.mac,
+                kind,
+            };
+            // A payload of fragments, for the device to transmit from where they are, after the headers alone.
+            if !payload.is_empty() {
+                let headers = ethernet::HEADER_LENGTH + header + segment.header;
+                let write = |frame: &mut [u8]| {
+                    ethernet.write(frame);
+                    let packet = &mut frame[ethernet::HEADER_LENGTH..];
+                    write_ip(packet);
+                    write(&mut packet[header..header + segment.header], true);
+                };
+                let sent = self.sink.send_gathered(
+                    start,
+                    segment.checksum_offset,
+                    segmentation,
+                    headers,
+                    write,
+                    payload,
+                );
+                return if sent { Outcome::Sent } else { Outcome::Full };
+            }
+            // A segment alone, which no burst is, as a burst carries a payload.
+            debug_assert!(segmentation.is_none(), "a burst without its payload");
             let frame = |frame: &mut [u8]| {
-                ethernet::Header {
-                    destination: mac,
-                    source: interface.mac,
-                    kind,
-                }
-                .write(frame);
+                ethernet.write(frame);
                 write_packet(&mut frame[ethernet::HEADER_LENGTH..], true);
                 Some(ethernet::HEADER_LENGTH + length)
             };
-            let sent = match segmentation {
-                Some(segmentation) => self.sink.send_segmented(segmentation, frame),
-                None => self
-                    .sink
-                    .send_checksummed(start, segment.checksum_offset, frame),
-            };
+            let sent = self
+                .sink
+                .send_checksummed(start, segment.checksum_offset, frame);
             return if sent { Outcome::Sent } else { Outcome::Full };
         }
         // Held whole, to send as it is when the neighbor answers: a burst with its checksum partial, for the device to cut and complete; any other with its checksum. Up to `PENDING_LIMIT` packets per neighbor: held packets have no byte budget yet.

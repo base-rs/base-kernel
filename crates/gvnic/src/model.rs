@@ -422,8 +422,9 @@ impl State {
                 0x04,
                 "a general context descriptor before each frame"
             );
-            // The data, to the frame's end, each descriptor with the frame's tag.
+            // The data, to the frame's end, each descriptor with the frame's tag; where each is in the frame.
             let (mut frame, mut descriptors, mut tag) = (Vec::new(), 0, None);
+            let mut spans = Vec::new();
             let flags = loop {
                 index = (index + 1) % size;
                 let descriptor = self.read(at(index), 16);
@@ -433,21 +434,33 @@ impl State {
                 let this = u16::from_le_bytes([descriptor[12], descriptor[13]]);
                 assert_eq!(*tag.get_or_insert(this), this, "one tag for the frame");
                 let length = u16::from_le_bytes([descriptor[14], descriptor[15]]) & 0x3FFF;
+                spans.push((frame.len(), frame.len() + usize::from(length)));
                 frame.extend(self.read(address, usize::from(length)));
                 descriptors += 1;
                 if flags & (1 << 5) != 0 {
                     break flags;
                 }
-                assert!(
-                    segmentation.is_some(),
-                    "a frame of one descriptor, but a burst"
-                );
                 assert_eq!(
                     flags & (1 << 7),
                     0,
                     "a descriptor completion asked on the last alone"
                 );
             };
+            // The device's limits on descriptors (Linux's `GVE_TX_MAX_DATA_DESCS` and `gve_can_send_tso`): a frame's, and a burst's segments' payloads' each.
+            match segmentation {
+                None => assert!(descriptors <= 10, "a frame of {descriptors} descriptors"),
+                Some((total, mss, headers)) => {
+                    let (headers, mss) = (usize::from(headers), usize::from(mss));
+                    for start in (headers..headers + total as usize).step_by(mss) {
+                        let end = (start + mss).min(headers + total as usize);
+                        let spanned = spans
+                            .iter()
+                            .filter(|&&(from, to)| from < end && start < to)
+                            .count();
+                        assert!(spanned <= 9, "a segment spanning {spanned} descriptors");
+                    }
+                }
+            }
             let tag = tag.unwrap();
             self.sent.push(Sent {
                 queue: transmit.index,

@@ -10,11 +10,13 @@ use crate::tcp::{Flags, Header, Sequence};
 
 const BURST: usize = 64_000;
 
-/// A device that segments: frames sent whole, and bursts with how it was asked to cut them.
+/// A device that segments: frames sent whole, and bursts with how it was asked to cut them; holding, if asked, the chunks of payloads it is given, as one that transmits from them does.
 #[derive(Default)]
 struct Segmenting {
     sent: Vec<Vec<u8>>,
     bursts: Vec<(Segmentation, Vec<u8>)>,
+    holding: bool,
+    held: Vec<alloc::sync::Arc<crate::tcp::send_queue::Chunk>>,
 }
 
 fn written(write: impl FnOnce(&mut [u8]) -> Option<usize>, room: usize) -> Option<Vec<u8>> {
@@ -41,6 +43,24 @@ impl FrameSink for Segmenting {
         );
         self.bursts.extend(frame.map(|frame| (segmentation, frame)));
         true
+    }
+
+    fn send_gathered(
+        &mut self,
+        start: usize,
+        offset: usize,
+        segmentation: Option<Segmentation>,
+        headers: usize,
+        write: impl Fn(&mut [u8]),
+        payload: &[crate::tcp::send_queue::Fragment<'_>],
+    ) -> bool {
+        if self.holding {
+            let chunks = payload
+                .iter()
+                .filter_map(|fragment| fragment.chunk.cloned());
+            self.held.extend(chunks);
+        }
+        self.send_gathered_copied(start, offset, segmentation, headers, write, payload)
     }
 }
 
@@ -240,4 +260,52 @@ fn refuses_bursts_for_a_sink_that_cannot_cut_them() {
 #[should_panic(expected = "does not fit an IPv4 packet")]
 fn refuses_bursts_larger_than_a_packet() {
     Stack::default().set_segmentation(65_535, false);
+}
+
+#[test]
+fn releases_owners_a_device_holds_once_it_does_not_after_their_connection_goes() {
+    let mut stack = neighborly_stack();
+    stack.set_segmentation(BURST, false);
+    let mut device = Segmenting {
+        holding: true,
+        ..Segmenting::default()
+    };
+    let client = connected(&mut stack, &mut device);
+    stack
+        .tcp_submit(
+            client,
+            alloc::boxed::Box::new(vec![7; 4096]),
+            1,
+            &mut device,
+        )
+        .map_err(|(error, _)| error)
+        .unwrap();
+    assert_eq!(
+        device.bursts.pop().unwrap().1.len(),
+        SEGMENT_START + crate::tcp::header::HEADER_LENGTH + 4096
+    );
+    assert!(
+        !device.held.is_empty(),
+        "the device holds the owner's chunk"
+    );
+    // The peer resets the connection, and its owner closes it: gone, with the device holding its output still.
+    let local = stack.tcp_local_address(client).unwrap().unwrap();
+    let reset = Header {
+        source_port: 80,
+        destination_port: local.port(),
+        sequence: Sequence(5_001),
+        flags: Flags::RST,
+        ..Header::default()
+    };
+    stack.receive(&tcp_frame(&reset, &[]), 2, &mut device, &mut Vec::new());
+    stack.tcp_close(client, 2, &mut device).unwrap();
+    let (_, released) = super::tcp::effects(&mut stack);
+    assert!(released.is_empty(), "held by the device");
+    // Released, to be dropped where the stack's caller drops owners, once the device lets it go.
+    device.held.clear();
+    let (_, released) = super::tcp::effects(&mut stack);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].bytes(), &[7; 4096][..]);
+    let (_, released) = super::tcp::effects(&mut stack);
+    assert!(released.is_empty());
 }

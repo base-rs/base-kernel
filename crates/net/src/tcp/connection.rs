@@ -704,9 +704,13 @@ impl Connection {
         self.send_buffer.adopt(owner);
     }
 
-    /// Give up the output not yet acknowledged, as a connection going away does.
-    pub(crate) fn discard_sending(&mut self) {
+    /// Give up the output not yet acknowledged, as a connection going away does: the chunks of owners a device still holds, to `held` (see `SendQueue::give_up_held`).
+    pub(crate) fn discard_sending(
+        &mut self,
+        held: &mut Vec<alloc::sync::Arc<super::send_queue::Chunk>>,
+    ) {
         self.send_buffer.clear();
+        self.send_buffer.give_up_held(held);
     }
 
     /// Hand the owners of adopted output that are released to `released`.

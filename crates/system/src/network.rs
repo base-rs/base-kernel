@@ -289,6 +289,26 @@ impl FrameSink for Sink<'_, '_> {
         }
     }
 
+    fn send_gathered(
+        &mut self,
+        start: usize,
+        offset: usize,
+        segmentation: Option<base_kernel_net::Segmentation>,
+        headers: usize,
+        write: impl Fn(&mut [u8]),
+        payload: &[base_kernel_net::tcp::send_queue::Fragment<'_>],
+    ) -> bool {
+        // From where the payload is, if the device reads it there and completes the checksums; otherwise copied.
+        if let Some(transmitter) = self.0.as_mut()
+            && OFFLOAD.load(Ordering::Relaxed)
+            && transmitter.completes_checksums()
+            && let Some(sent) = transmitter.send_gathered(segmentation, headers, &write, payload)
+        {
+            return sent;
+        }
+        self.send_gathered_copied(start, offset, segmentation, headers, write, payload)
+    }
+
     fn send_segmented(
         &mut self,
         segmentation: base_kernel_net::Segmentation,
