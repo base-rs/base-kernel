@@ -706,8 +706,10 @@ impl Shard {
         if let Some(device) = &mut self.device {
             device.flush();
         }
+        // The owner itself, running, looks again before it parks, so needs no waking.
         if let (Some(after), Some(owner)) = (self.stack.next_deadline(), &self.owner)
             && self.waited.is_none_or(|waited| after < waited)
+            && Arc::as_ptr(owner) != cpu::current().current.get()
         {
             self.waited = Some(after);
             scheduler::unpark(owner);
