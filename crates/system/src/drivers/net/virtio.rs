@@ -390,7 +390,12 @@ impl QueuePair {
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
+        mut handle: impl FnMut(
+            &[u8],
+            bool,
+            Transmitter<'_>,
+            &mut dyn base_kernel_net::tcp::receive_queue::Lender,
+        ),
     ) -> usize {
         let mut count = 0;
         let mut posted = false;
@@ -418,7 +423,7 @@ impl QueuePair {
                 gather.remaining -= 1;
                 if gather.remaining == 0 {
                     if gather.fits {
-                        handle(&gather.frame, gather.verified, transmitter);
+                        handle(&gather.frame, gather.verified, transmitter, &mut ());
                     }
                     count += 1;
                 }
@@ -434,7 +439,8 @@ impl QueuePair {
                 };
                 if spread <= 1 {
                     // The device-written buffer is not touched by the device again until it is posted below.
-                    handle(frame, verified, transmitter);
+                    // Its buffers are the queue's, which it lends none of.
+                    handle(frame, verified, transmitter, &mut ());
                     count += 1;
                 } else {
                     let mut gathered = core::mem::take(&mut self.gathered);

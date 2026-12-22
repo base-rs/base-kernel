@@ -263,10 +263,15 @@ impl QueuePair {
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
+        mut handle: impl FnMut(
+            &[u8],
+            bool,
+            Transmitter<'_>,
+            &mut dyn base_kernel_net::tcp::receive_queue::Lender,
+        ),
     ) -> usize {
-        each!(self, pair, wrap => pair.receive(limit, |frame, verified, transmitter| {
-            handle(frame, verified, wrap(transmitter))
+        each!(self, pair, wrap => pair.receive(limit, |frame, verified, transmitter, lender| {
+            handle(frame, verified, wrap(transmitter), lender)
         }))
     }
 

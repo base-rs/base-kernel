@@ -173,7 +173,7 @@ pub struct Connection {
     /// Whether this side offers selective acknowledgments, and whether both sides take them (RFC 2018, section 2).
     offer_sack: bool,
     sack: bool,
-    receive_buffer: VecDeque<u8>,
+    receive_buffer: super::receive_queue::ReceiveQueue,
     /// The receive buffer's capacity, which the window offers: `BUFFER`, grown as far as the socket table grants towards `receive_wanted`.
     receive_capacity: usize,
     /// The capacity dynamic right-sizing asks for, as Linux's `tcp_rcv_space_adjust`: twice what the application read in a round trip, and more while that grows.
@@ -305,7 +305,7 @@ impl Connection {
             last_acknowledgment: Sequence(0),
             offer_sack: true,
             sack: false,
-            receive_buffer: VecDeque::new(),
+            receive_buffer: super::receive_queue::ReceiveQueue::default(),
             receive_capacity: BUFFER,
             receive_wanted: BUFFER,
             read_total: 0,
@@ -643,21 +643,13 @@ impl Connection {
         }
         let mut copied = 0;
         for buffer in buffers {
-            let length = buffer.len().min(self.receive_buffer.len() - copied);
-            // The bytes from `copied`, of the buffer's two slices.
-            let (front, back) = self.receive_buffer.as_slices();
-            let (start, end) = (copied, copied + length);
-            let first = &front[start.min(front.len())..end.min(front.len())];
-            let second = &back[start.saturating_sub(front.len())..end.saturating_sub(front.len())];
-            buffer[..first.len()].copy_from_slice(first);
-            buffer[first.len()..length].copy_from_slice(second);
-            copied += length;
+            copied += self.receive_buffer.copy_out(copied, buffer);
             if copied == self.receive_buffer.len() {
                 break;
             }
         }
         if !peek {
-            self.receive_buffer.drain(..copied);
+            self.receive_buffer.drain(copied);
             self.read_total += copied as u64;
             // Advertise the opened window once it has grown enough to be worth a segment (RFC 1122, section 4.2.3.3); and, as Linux does, acknowledge at once data whose acknowledgment was delayed once the reader has taken it all, since the sender may be waiting for it.
             let opened = self.receive_window() - self.advertised.min(self.receive_window())
@@ -860,6 +852,17 @@ impl Connection {
 
     /// Handle a segment for this connection, received at `now`.
     pub fn receive(&mut self, segment: &Header, payload: &[u8], now: u64) {
+        self.receive_leased(segment, payload, now, &mut ());
+    }
+
+    /// Handle a segment as `receive` does, whose payload, if long enough and in order, is kept in the buffer it arrived in, if `lender` lends it, rather than copied.
+    pub fn receive_leased(
+        &mut self,
+        segment: &Header,
+        payload: &[u8],
+        now: u64,
+        lender: &mut dyn super::receive_queue::Lender,
+    ) {
         let flags = segment.flags;
         match self.state {
             // A closed connection whose socket is still open answers with a reset (RFC 9293, section 3.10.7.1).
@@ -964,7 +967,7 @@ impl Connection {
             self.recent = timestamp.value;
             self.recent_at = now;
         }
-        self.receive_payload(segment, payload, now);
+        self.receive_payload(segment, payload, now, lender);
     }
 
     fn receive_in_syn_sent(&mut self, segment: &Header, now: u64) {
@@ -1280,7 +1283,13 @@ impl Connection {
         true
     }
 
-    fn receive_payload(&mut self, segment: &Header, payload: &[u8], now: u64) {
+    fn receive_payload(
+        &mut self,
+        segment: &Header,
+        payload: &[u8],
+        now: u64,
+        lender: &mut dyn super::receive_queue::Lender,
+    ) {
         let receiving = matches!(
             self.state,
             State::Established | State::FinWait1 | State::FinWait2
@@ -1315,7 +1324,14 @@ impl Connection {
                 // Nothing new: a retransmission, to acknowledge again.
                 self.ack_pending = true;
             } else if sequence == self.receive_next {
-                self.receive_buffer.extend(data);
+                // Kept where it arrived, if long enough, and the device lends its buffer; otherwise copied.
+                if data.len() >= super::receive_queue::LEND_AT
+                    && let Some(lease) = lender.lend()
+                {
+                    self.receive_buffer.lend(lease, data);
+                } else {
+                    self.receive_buffer.extend(data);
+                }
                 self.receive_next = self.receive_next + data.len() as u32;
                 self.unacknowledged_received += data.len();
                 let filled = self.reassemble();

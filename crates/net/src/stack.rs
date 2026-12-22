@@ -977,7 +977,7 @@ impl Stack {
         sink: &mut impl FrameSink,
         wakers: &mut Vec<Waker>,
     ) {
-        self.receive_frame(frame, false, now, sink, wakers);
+        self.receive_frame(frame, false, now, sink, wakers, &mut ());
     }
 
     /// Handle a frame as `receive` does, whose TCP or UDP checksum a device has verified, or which has none to verify, coming from the device's host with the checksum left for its receiver's device to complete.
@@ -988,7 +988,20 @@ impl Stack {
         sink: &mut impl FrameSink,
         wakers: &mut Vec<Waker>,
     ) {
-        self.receive_frame(frame, true, now, sink, wakers);
+        self.receive_frame(frame, true, now, sink, wakers, &mut ());
+    }
+
+    /// Handle a frame as `receive` does, or as `receive_verified` does if `verified`, whose buffer `lender` may lend, once, for a TCP payload to be kept in rather than copied: `frame` must be within the buffer it lends.
+    pub fn receive_leased(
+        &mut self,
+        frame: &[u8],
+        verified: bool,
+        lender: &mut dyn tcp::receive_queue::Lender,
+        now: u64,
+        sink: &mut impl FrameSink,
+        wakers: &mut Vec<Waker>,
+    ) {
+        self.receive_frame(frame, verified, now, sink, wakers, lender);
     }
 
     fn receive_frame(
@@ -998,6 +1011,7 @@ impl Stack {
         now: u64,
         sink: &mut impl FrameSink,
         wakers: &mut Vec<Waker>,
+        lender: &mut dyn tcp::receive_queue::Lender,
     ) {
         let (Some(interface), Some(header)) = (self.interface, ethernet::Header::parse(frame))
         else {
@@ -1021,6 +1035,7 @@ impl Stack {
                     now,
                     sink,
                     wakers,
+                    lender,
                 );
             }
             return;
@@ -1034,7 +1049,9 @@ impl Stack {
             #[cfg(feature = "ipv4")]
             ethernet::TYPE_IPV4 => {
                 let source = header.source;
-                self.receive_ipv4(&interface, source, payload, verified, now, sink, wakers)
+                self.receive_ipv4(
+                    &interface, source, payload, verified, now, sink, wakers, lender,
+                )
             }
             _ => {}
         }
@@ -1064,6 +1081,7 @@ impl Stack {
                     now,
                     sink,
                     &mut Vec::new(),
+                    &mut (),
                 );
             }
             #[cfg(feature = "ipv4")]
@@ -1089,6 +1107,7 @@ impl Stack {
         now: u64,
         sink: &mut impl FrameSink,
         wakers: &mut Vec<Waker>,
+        lender: &mut dyn tcp::receive_queue::Lender,
     ) {
         match protocol {
             crate::ipv4::PROTOCOL_UDP => {
@@ -1124,7 +1143,7 @@ impl Stack {
                 let remote = SocketAddr::new(source, segment.source_port);
                 let limit = self.segment_limit(source);
                 self.tcp(now, sink, |tcp, emit| {
-                    tcp.receive(local, remote, &segment, data, limit, now, emit)
+                    tcp.receive_leased(local, remote, &segment, data, limit, now, emit, lender)
                 });
             }
             _ => {}

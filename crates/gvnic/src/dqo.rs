@@ -16,10 +16,104 @@ use crate::description::Description;
 use crate::memory::Memory;
 use crate::queue::{Doorbells, Placement, doorbell};
 use crate::{Error, Hardware, allocate};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 pub use crate::Hold;
+
+/// The receive buffers given back by their leases, a bit each, which the driver takes back before it posts buffers again; and whether any is.
+struct Returned {
+    bits: Vec<AtomicU64>,
+    any: AtomicBool,
+}
+
+impl Returned {
+    fn give_back(&self, id: usize) {
+        self.bits[id / 64].fetch_or(1 << (id % 64), Ordering::Release);
+        self.any.store(true, Ordering::Release);
+    }
+}
+
+/// A receive buffer lent, holding a frame the device wrote, until dropped, when the driver may post it again (`Lending::take`).
+pub struct Lease {
+    returned: Arc<Returned>,
+    id: u16,
+    bytes: *const u8,
+    length: usize,
+}
+
+// SAFETY: The buffer is only read, and the device does not write it until the lease gives it back; `Returned` is shared by atomics.
+unsafe impl Send for Lease {}
+
+impl Lease {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: The frame the device wrote, which no one writes until the lease is dropped.
+        unsafe { core::slice::from_raw_parts(self.bytes, self.length) }
+    }
+
+    /// The lease as its parts, the frame's bytes, and what `release` gives it back by, which must be called once, as dropping the lease would.
+    pub fn into_raw(self) -> (*const u8, usize, *const (), usize) {
+        let this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: Read once, from a lease that is not dropped.
+        let returned = unsafe { core::ptr::read(&this.returned) };
+        (
+            this.bytes,
+            this.length,
+            Arc::into_raw(returned).cast(),
+            usize::from(this.id),
+        )
+    }
+}
+
+/// Give back a lease's buffer from the parts `Lease::into_raw` gave.
+///
+/// # Safety
+///
+/// Once, with what `Lease::into_raw` gave.
+pub unsafe fn release(context: *const (), id: usize) {
+    // SAFETY: The `Arc` that `into_raw` gave up, taken back once.
+    let returned = unsafe { Arc::from_raw(context.cast::<Returned>()) };
+    returned.give_back(id);
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.returned.give_back(usize::from(self.id));
+    }
+}
+
+/// What a received frame's handler may take its buffer by, once, to keep its bytes where they are, if the driver has buffers to spare (`take`).
+pub struct Lending<'a> {
+    returned: Option<&'a Arc<Returned>>,
+    id: u16,
+    frame: &'a [u8],
+    taken: bool,
+}
+
+impl Lending<'_> {
+    /// Lending nothing, for a frame in a buffer the driver keeps.
+    pub fn none() -> Lending<'static> {
+        Lending {
+            returned: None,
+            id: 0,
+            frame: &[],
+            taken: false,
+        }
+    }
+
+    /// The frame's buffer, lent, if it may be and has not been.
+    pub fn take(&mut self) -> Option<Lease> {
+        let returned = self.returned.filter(|_| !self.taken)?;
+        self.taken = true;
+        Some(Lease {
+            returned: returned.clone(),
+            id: self.id,
+            bytes: self.frame.as_ptr(),
+            length: self.frame.len(),
+        })
+    }
+}
 
 /// What became of a frame offered to `post_gathered`: posted; refused for want of room, to offer again; or not one the device takes so, to send by copying instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,10 +288,12 @@ struct Receive {
     tail: u32,
     head: u32,
     completions: Completions,
+    /// The receive buffers, twice as many as the queue posts, so that frames' handlers may keep some (`Lending`).
     buffers: Memory,
-    /// Buffers not posted, and whether each is.
+    /// Buffers neither posted nor lent, and whether each is posted; and those lent and given back.
     free: Vec<u16>,
     posted: Vec<bool>,
+    returned: Arc<Returned>,
     doorbell: u32,
     /// Whether the frame being received spans buffers, and so is dropped to its last.
     dropping: bool,
@@ -280,9 +376,15 @@ impl<H: Hardware> QueuePair<H> {
                 allocate(receive as usize * RECEIVE_COMPLETION)?,
                 receive,
             ),
-            buffers: allocate(receive as usize * BUFFER)?,
-            free: (0..receive as u16).rev().collect(),
-            posted: alloc::vec![false; receive as usize],
+            buffers: allocate(2 * receive as usize * BUFFER)?,
+            free: (0..2 * receive as u16).rev().collect(),
+            posted: alloc::vec![false; 2 * receive as usize],
+            returned: Arc::new(Returned {
+                bits: (0..(2 * receive as usize).div_ceil(64))
+                    .map(|_| AtomicU64::new(0))
+                    .collect(),
+                any: AtomicBool::new(false),
+            }),
             doorbell: 0,
             dropping: false,
             resources: allocate(crate::queue::RESOURCES)?,
@@ -354,6 +456,18 @@ impl<H: Hardware> QueuePair<H> {
     /// Post every free buffer the buffer queue has room for, ringing its doorbell as its tail reaches each multiple of 32.
     fn post(&mut self) {
         let receive = &mut self.receive;
+        // The buffers lent and given back, free again.
+        if receive.returned.any.swap(false, Ordering::Acquire) {
+            for (word, bits) in receive.returned.bits.iter().enumerate() {
+                let mut bits = bits.swap(0, Ordering::Acquire);
+                while bits != 0 {
+                    receive
+                        .free
+                        .push((word * 64) as u16 + bits.trailing_zeros() as u16);
+                    bits &= bits - 1;
+                }
+            }
+        }
         let mask = receive.size - 1;
         while receive.tail.wrapping_sub(receive.head) & mask < mask
             && let Some(buffer) = receive.free.pop()
@@ -406,7 +520,7 @@ impl<H: Hardware> QueuePair<H> {
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
+        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>, &mut Lending<'_>),
     ) -> usize {
         let mut taken = 0;
         while taken < limit && self.received() {
@@ -463,19 +577,32 @@ impl<H: Hardware> QueuePair<H> {
             };
             *posted = false;
             receive.dropping = !end;
+            let mut lent = false;
             if whole {
                 let buffers = receive.buffers;
-                // SAFETY: The device does not write the buffer until the driver posts it again, below.
+                // SAFETY: The device does not write the buffer until the driver posts it again, below, or once its lease gives it back.
                 let frame = unsafe { buffers.slice(usize::from(buffer) * BUFFER, length) };
+                // Lent only while a quarter of the queue's buffers are free besides, so that the device is never short of them.
+                let spare = receive.free.len() >= receive.size as usize / 4;
+                let mut lending = Lending {
+                    returned: spare.then_some(&receive.returned),
+                    id: buffer,
+                    frame,
+                    taken: false,
+                };
                 handle(
                     frame,
                     verified,
                     Transmitter {
                         transmit: &mut self.transmit,
                     },
+                    &mut lending,
                 );
+                lent = lending.taken;
             }
-            self.receive.free.push(buffer);
+            if !lent {
+                self.receive.free.push(buffer);
+            }
         }
         if taken > 0 {
             self.post();

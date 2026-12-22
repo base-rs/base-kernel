@@ -1039,6 +1039,31 @@ impl TcpSockets {
         now: u64,
         emit: &mut (impl Emit + ?Sized),
     ) {
+        self.receive_leased(
+            local,
+            remote,
+            segment,
+            payload,
+            segment_limit,
+            now,
+            emit,
+            &mut (),
+        );
+    }
+
+    /// Handle a segment as `receive` does, whose payload a connection may keep in the buffer it arrived in, if `lender` lends it (`Connection::receive_leased`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn receive_leased(
+        &mut self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        segment: &Header,
+        payload: &[u8],
+        segment_limit: usize,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+        lender: &mut dyn super::receive_queue::Lender,
+    ) {
         if let Some(index) = self.connections.get(&(local, remote)) {
             let socket = at(&mut self.slots, index);
             let open = socket.open;
@@ -1046,7 +1071,7 @@ impl TcpSockets {
                 unreachable!("the connection table names connections");
             };
             if open || !connection.accepts_new_syn(segment) {
-                connection.receive(segment, payload, now);
+                connection.receive_leased(segment, payload, now, lender);
                 if connection.growth() > 0 {
                     self.grant(index);
                 }

@@ -66,14 +66,20 @@ impl<H: Hardware> QueuePair<H> {
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
+        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>, &mut crate::dqo::Lending<'_>),
     ) -> usize {
         match self {
+            // GQI's buffers are its registered pages, which it lends none of.
             Self::Gqi(pair) => pair.receive(limit, |frame, transmitter| {
-                handle(frame, false, Transmitter::Gqi(transmitter))
+                handle(
+                    frame,
+                    false,
+                    Transmitter::Gqi(transmitter),
+                    &mut crate::dqo::Lending::none(),
+                )
             }),
-            Self::Dqo(pair) => pair.receive(limit, |frame, verified, transmitter| {
-                handle(frame, verified, Transmitter::Dqo(transmitter))
+            Self::Dqo(pair) => pair.receive(limit, |frame, verified, transmitter, lending| {
+                handle(frame, verified, Transmitter::Dqo(transmitter), lending)
             }),
         }
     }

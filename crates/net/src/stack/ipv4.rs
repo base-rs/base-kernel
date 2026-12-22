@@ -173,6 +173,7 @@ impl Stack {
         now: u64,
         sink: &mut impl FrameSink,
         wakers: &mut Vec<Waker>,
+        lender: &mut dyn crate::tcp::receive_queue::Lender,
     ) {
         let Some(header) = ipv4::Header::parse(packet) else {
             return;
@@ -247,6 +248,7 @@ impl Stack {
                     now,
                     sink,
                     wakers,
+                    lender,
                 );
             }
             ipv4::PROTOCOL_TCP if !broadcast => {
@@ -261,6 +263,7 @@ impl Stack {
                     now,
                     sink,
                     wakers,
+                    lender,
                 );
             }
             _ => {}

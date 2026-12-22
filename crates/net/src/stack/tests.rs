@@ -25,6 +25,8 @@ mod checksums;
 mod dhcp;
 mod ipv6;
 #[cfg(feature = "ipv4")]
+mod lending;
+#[cfg(feature = "ipv4")]
 mod segmentation;
 #[cfg(feature = "ipv4")]
 mod shards;

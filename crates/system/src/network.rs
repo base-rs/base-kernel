@@ -910,14 +910,17 @@ impl Shard {
         }
         // With offloads off, the device is not trusted to have verified checksums either.
         let offload = OFFLOAD.load(Ordering::Relaxed);
-        let received = device.receive(BATCH, |frame, verified, mut transmitter| {
+        let received = device.receive(BATCH, |frame, verified, mut transmitter, lender| {
             let verified = verified && offload;
             #[cfg(feature = "ipv4")]
             trace_dhcp(frame, Some(index));
             let steering = stack.steer(frame);
-            if matches!(steering, Steering::Here | Steering::Everywhere) {
-                let sink = &mut Sink(Some(&mut transmitter));
-                receive_into(stack, frame, verified, now, sink, wakers);
+            let sink = &mut Sink(Some(&mut transmitter));
+            match steering {
+                // A TCP payload may be kept in the buffer it arrived in, if the device lends it.
+                Steering::Here => stack.receive_leased(frame, verified, lender, now, sink, wakers),
+                Steering::Everywhere => receive_into(stack, frame, verified, now, sink, wakers),
+                _ => {}
             }
             if steering != Steering::Here {
                 forwards.push((steering, frame.to_vec(), verified));

@@ -340,11 +340,22 @@ impl QueuePair {
     pub fn receive(
         &mut self,
         limit: usize,
-        mut handle: impl FnMut(&[u8], bool, Transmitter<'_>),
+        mut handle: impl FnMut(
+            &[u8],
+            bool,
+            Transmitter<'_>,
+            &mut dyn base_kernel_net::tcp::receive_queue::Lender,
+        ),
     ) -> usize {
-        self.pair.receive(limit, |frame, verified, transmitter| {
-            handle(frame, verified, Transmitter(transmitter))
-        })
+        self.pair
+            .receive(limit, |frame, verified, transmitter, lending| {
+                handle(
+                    frame,
+                    verified,
+                    Transmitter(transmitter),
+                    &mut Lending(lending),
+                )
+            })
     }
 
     pub fn transmitter(&mut self) -> Transmitter<'_> {
@@ -468,6 +479,25 @@ impl Transmitter<'_> {
             gvnic::Gathered::Full => Some(false),
             gvnic::Gathered::Unfit => None,
         }
+    }
+}
+
+/// A received frame's buffer, as the driver lends it (`gvnic::Lending`), lent to the stack as its own leases.
+struct Lending<'a, 'b>(&'a mut gvnic::Lending<'b>);
+
+impl base_kernel_net::tcp::receive_queue::Lender for Lending<'_, '_> {
+    fn lend(&mut self) -> Option<base_kernel_net::tcp::receive_queue::Lease> {
+        let lease = self.0.take()?;
+        let (bytes, length, context, id) = lease.into_raw();
+        // SAFETY: The frame the device wrote, which no one writes until `gvnic::release` gives its buffer back, once, from any thread, as the stack's lease does when dropped.
+        Some(unsafe {
+            base_kernel_net::tcp::receive_queue::Lease::new(
+                core::slice::from_raw_parts(bytes, length),
+                context,
+                id,
+                gvnic::release,
+            )
+        })
     }
 }
 

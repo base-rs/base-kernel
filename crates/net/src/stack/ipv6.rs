@@ -278,6 +278,7 @@ impl Stack {
         now: u64,
         sink: &mut impl FrameSink,
         wakers: &mut Vec<Waker>,
+        lender: &mut dyn crate::tcp::receive_queue::Lender,
     ) {
         let Some(header) = Header::parse(packet) else {
             return;
@@ -326,6 +327,7 @@ impl Stack {
                     now,
                     sink,
                     wakers,
+                    lender,
                 );
             }
             return;

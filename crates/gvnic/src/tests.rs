@@ -288,14 +288,14 @@ fn receives_frames_round_its_ring() {
     let pair = &mut gvnic.pairs[0];
     let mut received = Vec::new();
     assert_eq!(
-        pair.receive(64, |frame, _, _| received.push(frame.to_vec())),
+        pair.receive(64, |frame, _, _, _| received.push(frame.to_vec())),
         0
     );
     // Past the ring's 8 descriptors and the sequence numbers' 7, more than twice.
     for index in 0..20u8 {
         assert!(model.state().deliver(0, &frame(64, index), 0));
         assert_eq!(
-            pair.receive(64, |frame, verified, _| {
+            pair.receive(64, |frame, verified, _, _| {
                 // GQI's device never says a checksum needs no verifying.
                 assert!(!verified);
                 received.push(frame.to_vec())
@@ -320,8 +320,8 @@ fn receives_no_more_than_its_limit_or_its_pages() {
     }
     // The device has no page left until the driver returns some.
     assert!(!model.state().deliver(0, &frame(80, 8), 0));
-    assert_eq!(pair.receive(3, |_, _, _| {}), 3);
-    assert_eq!(pair.receive(64, |_, _, _| {}), 5);
+    assert_eq!(pair.receive(3, |_, _, _, _| {}), 3);
+    assert_eq!(pair.receive(64, |_, _, _, _| {}), 5);
     assert!(model.state().deliver(0, &frame(80, 8), 0));
 }
 
@@ -331,7 +331,7 @@ fn answers_through_the_transmitter_it_is_given() {
     let mut gvnic = started(&model, 1);
     let pair = &mut gvnic.pairs[0];
     model.state().deliver(0, &frame(70, 1), 0);
-    pair.receive(64, |frame, _, mut transmitter| {
+    pair.receive(64, |frame, _, mut transmitter, _| {
         assert!(transmitter.send(|buffer| {
             buffer[..frame.len()].copy_from_slice(frame);
             Some(frame.len())
@@ -361,7 +361,7 @@ fn drops_frames_with_errors_or_spanning_descriptors() {
     }
     let mut received = Vec::new();
     assert_eq!(
-        pair.receive(64, |frame, _, _| received.push(frame.to_vec())),
+        pair.receive(64, |frame, _, _, _| received.push(frame.to_vec())),
         7
     );
     assert_eq!(received, [frame(64, 5)]);

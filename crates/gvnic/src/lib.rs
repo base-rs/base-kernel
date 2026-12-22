@@ -28,7 +28,7 @@ mod tests;
 mod tests_dqo;
 
 pub use description::{Description, Format};
-pub use dqo::Gathered;
+pub use dqo::{Gathered, Lease, Lending, release};
 
 /// Memory a frame's payload is read from where it is, which its transmitter keeps until the device completes the frame (`Transmitter::send_gathered`): any shared owner, which dropping releases.
 pub type Hold = alloc::sync::Arc<dyn core::any::Any + Send + Sync>;
