@@ -900,7 +900,7 @@ impl Transmitter<'_> {
 }
 
 /// `sum` less `value`, in ones' complement.
-pub(crate) fn subtract(sum: u16, value: u16) -> u16 {
+fn subtract(sum: u16, value: u16) -> u16 {
     let total = u32::from(sum) + u32::from(!value);
     ((total & 0xFFFF) + (total >> 16)) as u16
 }

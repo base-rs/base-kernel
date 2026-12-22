@@ -3,7 +3,7 @@
 
 //! GQI's queues with queue page lists (Linux's `gve_tx.c` and `gve_rx.c`): each queue's buffers are pages registered with the device, which descriptors name by their offsets into them, and frames are copied into and out of them.
 //!
-//! A transmit queue's frames each take a descriptor of 16 bytes and a buffer of 2048 bytes of its pages, in order; the driver rings its doorbell with its count of descriptors posted, and the device counts those it finished in its counter. A receive queue has a page for each descriptor of 64 bytes, at the offset its data ring names; the device writes a frame 2 bytes into the page, and a descriptor whose 3-bit sequence number is the next expected, from 1 to 7 and round again, is the driver's; the driver rings its doorbell with its count of pages handed to the device.
+//! A transmit queue's frames each take a descriptor of 16 bytes, or a burst of TCP segments, for the device to cut, two, and room in its pages, used as a ring of bytes, in order (Linux's `gve_tx_fifo`); the driver rings its doorbell with its count of descriptors posted, and the device counts those it finished in its counter. A receive queue has a page for each descriptor of 64 bytes, at the offset its data ring names; the device writes a frame 2 bytes into the page, and a descriptor whose 3-bit sequence number is the next expected, from 1 to 7 and round again, is the driver's; the driver rings its doorbell with its count of pages handed to the device.
 //!
 //! Each queue raises the MSI-X entry of its notification block, which its interrupt doorbell masks and unmasks.
 
@@ -74,7 +74,7 @@ struct Transmit {
     room: usize,
     head: usize,
     free: usize,
-    /// For each descriptor, what its frame gives back when the device finishes it, on a frame's first descriptor, and 0 on others.
+    /// For each descriptor, what its frame gives back when the device finishes it, on a frame's last descriptor, and 0 on others.
     spans: Vec<u32>,
     /// Descriptors posted, and finished, counting on past the ring's size.
     posted: u32,
@@ -539,7 +539,13 @@ impl Transmitter<'_> {
             return true;
         };
         let length = match burst {
-            Some(_) => written.min(reserve),
+            Some((headers, ..)) => {
+                debug_assert!(
+                    headers < written && written <= usize::from(u16::MAX),
+                    "a burst of {written} bytes, after {headers} of headers"
+                );
+                written.min(reserve)
+            }
             // A short frame padded with zeros, which leave its checksums as they are.
             None => {
                 let length = written.clamp(MINIMUM_FRAME, TRANSMIT_BUFFER);
@@ -551,7 +557,9 @@ impl Transmitter<'_> {
         transmit.head = (transmit.head + taken) % transmit.room;
         transmit.free -= taken;
         let mask = transmit.size - 1;
-        transmit.spans[(transmit.posted & mask) as usize] = taken as u32;
+        // Given back when the device finishes the frame's last descriptor, so none of it is reused while the device may still read it.
+        let last = transmit.posted.wrapping_add(descriptors - 1);
+        transmit.spans[(last & mask) as usize] = taken as u32;
         let descriptor = transmit.ring.part(
             (transmit.posted & mask) as usize * TRANSMIT_DESCRIPTOR,
             TRANSMIT_DESCRIPTOR,
@@ -575,12 +583,7 @@ impl Transmitter<'_> {
             // One descriptor for the frame, all of it.
             None => descriptor.write16(6, length as u16),
             Some((headers, size, ipv6)) => {
-                // The device counts each segment's length into its pseudo-header's sum, where the stack counted the burst's: taken out, as for DQO's bursts. A burst's checksum is always the device's, within its headers.
-                let (start, within) = checksum.unwrap_or_default();
-                let field = &mut buffer[start + within..start + within + 2];
-                let sum = u16::from_be_bytes([field[0], field[1]]);
-                let segment = length.saturating_sub(start) as u16;
-                field.copy_from_slice(&crate::dqo::subtract(sum, segment).to_be_bytes());
+                // The pseudo-header's sum as the stack left it, over the burst's whole length, as Linux's stack gives it to GQI's device, which Linux's driver leaves as it is, unlike DQO's, from which it takes the length out.
                 // The headers, in the first descriptor; the payload in the next, with how to cut it.
                 descriptor.write16(6, headers as u16);
                 let next = transmit.ring.part(

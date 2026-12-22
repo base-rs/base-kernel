@@ -903,13 +903,13 @@ fn hands_bursts_to_the_device_to_cut_where_its_pages_hold_them() {
         };
         assert_eq!(ipv4.segmentation, Some((20_000, 1448, 54, 1)));
         assert_eq!(ipv6.segmentation, Some((30_000, 1428, 74, 1)));
-        // Cut with their checksums completed, at offsets in 2-byte units, the stack's sum less each burst's TCP length.
+        // Cut with their checksums completed, at offsets in 2-byte units, from the stack's sum over each burst's whole TCP length, as Linux gives it to GQI's device.
         for (sent, start, length) in [(ipv4, 34, 20_054), (ipv6, 54, 30_074)] {
             assert_eq!(sent.flags, 0x11);
             assert_eq!((sent.checksum, sent.segment), (8, (start / 2) as u8));
             let at = start + 16;
             let field = u16::from_be_bytes([sent.frame[at], sent.frame[at + 1]]);
-            assert_eq!(field, crate::dqo::subtract(sum, (length - start) as u16));
+            assert_eq!(field, sum);
             assert_eq!(sent.frame.len(), length);
             assert!(sent.frame[start + 20..] == frame(length - start - 20, 7)[..]);
         }
@@ -951,4 +951,74 @@ fn hands_bursts_to_the_device_to_cut_where_its_pages_hold_them() {
         (statistics.sent, statistics.bursts, statistics.refused),
         (9, 9, 1)
     );
+}
+
+#[test]
+fn makes_room_for_bursts_among_frames_in_order() {
+    let model = device(Descriptor {
+        transmit_pages: 64,
+        ..Descriptor::default()
+    });
+    let mut gvnic = started(&model, 1);
+    let pair = &mut gvnic.pairs[0];
+    model.state().holding = true;
+    let burst = |buffer: &mut [u8]| {
+        buffer[..54].copy_from_slice(&frame(54, 1));
+        buffer[54..60_054].copy_from_slice(&frame(60_000, 2));
+        Some(60_054)
+    };
+    let short = |buffer: &mut [u8]| {
+        buffer[..1514].copy_from_slice(&frame(1514, 3));
+        Some(1514)
+    };
+    // Three bursts of 60,096 bytes, a frame of 1536, a burst, and a frame: 243,456 bytes in all, in 10 descriptors.
+    for _ in 0..3 {
+        assert!(
+            pair.transmitter()
+                .send_segmented(54, 1448, 34, 16, false, burst)
+        );
+    }
+    assert!(pair.transmitter().send(short));
+    assert!(
+        pair.transmitter()
+            .send_segmented(54, 1448, 34, 16, false, burst)
+    );
+    assert!(pair.transmitter().send(short));
+    pair.flush();
+    // A burst would start at the pages' beginning, past the 18,688 bytes before their end: room the first burst's finishing does not make enough of, but the second's does.
+    assert!(
+        !pair
+            .transmitter()
+            .send_segmented(54, 1448, 34, 16, false, burst)
+    );
+    model.state().finish_to(0, 1);
+    assert_eq!(
+        pair.reclaim(),
+        0,
+        "a burst finished with its last descriptor"
+    );
+    model.state().finish_to(0, 2);
+    assert_eq!(pair.reclaim(), 1);
+    assert!(
+        !pair
+            .transmitter()
+            .send_segmented(54, 1448, 34, 16, false, burst)
+    );
+    model.state().finish_to(0, 4);
+    assert_eq!(pair.reclaim(), 1);
+    assert!(
+        pair.transmitter()
+            .send_segmented(54, 1448, 34, 16, false, burst)
+    );
+    pair.flush();
+    let state = model.state();
+    assert_eq!(state.sent.len(), 7);
+    for sent in &state.sent {
+        let expected: Vec<u8> = if sent.segmentation.is_some() {
+            frame(54, 1).into_iter().chain(frame(60_000, 2)).collect()
+        } else {
+            frame(1514, 3)
+        };
+        assert!(sent.frame == expected);
+    }
 }
