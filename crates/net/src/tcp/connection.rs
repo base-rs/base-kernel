@@ -1897,15 +1897,10 @@ impl Connection {
 
     /// When `poll` next has work.
     pub fn next_deadline(&self) -> Option<u64> {
-        [
-            self.ack_deadline,
-            self.retransmit_deadline,
-            self.close_deadline,
-            self.keepalive_deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        crate::earlier(
+            crate::earlier(self.ack_deadline, self.retransmit_deadline),
+            crate::earlier(self.close_deadline, self.keepalive_deadline()),
+        )
     }
 
     /// Count a segment of `length` bytes of data from `sequence`, sent again if it starts before the highest sequence number sent.
