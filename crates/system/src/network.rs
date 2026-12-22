@@ -538,7 +538,7 @@ pub(crate) fn attend() {
     }
 }
 
-/// Reset the network device and set it up again, as it asks or as a test does, with every shard held: each shard's queue pair replaced by a new one, its interrupts routed as the old one's were, and its senders waiting for room woken. Connections carry on, what was in flight lost, which TCP sends again. Without a new pair, a shard has none, and its frames go nowhere.
+/// Reset the network device and set it up again, as it asks or as a test does, with every shard held: each shard's queue pair replaced by a new one, its interrupts routed as the old one's were; then each shard's senders waiting for room are woken, and its owner, to poll the new pair, arm its interrupts, and retry connections that found the old one full. Connections carry on, what was in flight lost, which TCP sends again; each pair's counts start again from nothing. Every shard's network work waits meanwhile, for seconds if the device is slow to reset or set up. If the device cannot be set up again, the shards have no pair, and their frames go nowhere, until it asks to be reset again.
 pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
     // A device that cannot be reset keeps its queue pairs.
     if !crate::drivers::net::resettable() {
@@ -548,6 +548,7 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
     }
     kprintln!("base-kernel: network: resetting the device: {why}");
     let mut wakers = Vec::new();
+    let mut owners = Vec::new();
     let result = {
         // Every shard, in order, as no holder of one waits for another.
         let mut shards: Vec<MutexGuard<'static, Shard>> = (0..count()).map(lock).collect();
@@ -564,13 +565,20 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
                     );
                 }
                 shard.device = Some(pair);
-                wakers.append(&mut shard.transmit_waiters);
             }
         });
+        // Whether or not the device is set up again: without a pair, senders find room, their frames going nowhere.
+        for shard in shards.iter_mut() {
+            wakers.append(&mut shard.transmit_waiters);
+            owners.extend(shard.owner.clone());
+        }
         drop(old);
         result
     };
     wake(&mut wakers);
+    for owner in &owners {
+        scheduler::unpark(owner);
+    }
     if let Err(message) = &result {
         kprintln!("base-kernel: network: the device could not be set up again: {message}");
     }

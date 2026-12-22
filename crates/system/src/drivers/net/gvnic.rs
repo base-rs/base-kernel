@@ -19,13 +19,18 @@ use core::alloc::Layout;
 use core::ptr::{read_volatile, write_volatile};
 use spin::{Mutex, Once};
 
-/// The device, kept so that it can be reset and set up again: its BARs, its revision, its MSI-X table, and the queue pairs asked of it.
+/// The device, kept so that it can be reset and set up again as it was: its BARs, its revision, its MSI-X table, its description, the queue pairs it was set up with, one for each shard, and where its management interrupt is routed, its CPU's APIC ID and vector.
 struct Device {
     bars: Bars,
     revision: u8,
     msix: Arc<Msix>,
+    description: gvnic::Description,
     pairs: usize,
+    management: Option<(u32, u8)>,
 }
+
+/// The device's status when its management interrupt was last looked into, and how many times it has been, to say each change.
+static STATUS: Mutex<(u64, Option<u32>)> = Mutex::new((0, None));
 
 static DEVICE: Once<Device> = Once::new();
 
@@ -189,26 +194,27 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
         );
     }
     // The management interrupt, after the notification blocks' entries, to a handler on this, the boot, CPU, kept for the machine's life.
-    match interrupt::register_handler(cpu::current_index(), management) {
+    let management = match interrupt::register_handler(cpu::current_index(), management) {
         Some(registration) => {
-            if let Err(message) =
-                msix.route(device.blocks, registration.apic_id, registration.vector)
-            {
-                kprintln!(
-                    "base-kernel: gVNIC: its management interrupt cannot be routed: {message}"
-                );
-            }
+            let route = (registration.apic_id, registration.vector);
+            route_management(&msix, device.blocks, route);
             core::mem::forget(registration);
+            Some(route)
         }
-        None => kprintln!(
-            "base-kernel: gVNIC: no vector for its management interrupt; it cannot ask to be reset"
-        ),
-    }
+        None => {
+            kprintln!(
+                "base-kernel: gVNIC: no vector for its management interrupt; it cannot ask to be reset"
+            );
+            None
+        }
+    };
     DEVICE.call_once(|| Device {
         bars,
         revision,
         msix: msix.clone(),
-        pairs,
+        description: device.description.clone(),
+        pairs: device.pairs.len(),
+        management,
     });
     Ok(Gvnic {
         mac: device.description.mac,
@@ -237,11 +243,29 @@ pub fn resettable() -> bool {
     DEVICE.get().is_some()
 }
 
-/// Whether the device asks to be reset.
+/// Route the device's management interrupt, its MSI-X entry after its notification blocks', to `(apic_id, vector)`.
+fn route_management(msix: &Msix, blocks: u16, (apic_id, vector): (u32, u8)) {
+    if let Err(message) = msix.route(blocks, apic_id, vector) {
+        kprintln!("base-kernel: gVNIC: its management interrupt cannot be routed: {message}");
+    }
+}
+
+/// Whether the device asks to be reset, for the network to ask once the management interrupt has fired: its status said when it is first looked into and each time it changes, since what the device says through it has yet to be seen.
 pub fn reset_requested() -> bool {
-    DEVICE
-        .get()
-        .is_some_and(|device| gvnic::reset_requested(&device.bars))
+    let Some(device) = DEVICE.get() else {
+        return false;
+    };
+    let status = gvnic::status(&device.bars);
+    let mut seen = STATUS.lock();
+    seen.0 += 1;
+    if seen.1 != Some(status) {
+        kprintln!(
+            "base-kernel: gVNIC: management interrupt {}, status {status:#x}",
+            seen.0
+        );
+        seen.1 = Some(status);
+    }
+    gvnic::reset_requested(status)
 }
 
 /// Reset the device, free the memory it was given, which it reaches no more, and set it up again: its new queue pairs, which take the old ones' places, with their interrupts routed as theirs were. The old pairs are not to be used after.
@@ -254,6 +278,7 @@ pub fn restart() -> Result<Vec<QueuePair>, String> {
         device.revision,
         device.msix.entries(),
         device.pairs,
+        &device.description,
     );
     // A device that did not say it was reset may still reach its memory, which is kept, to be freed after a reset it does say.
     if started.as_ref().err() == Some(&gvnic::Error::NotReset) {
@@ -265,6 +290,10 @@ pub fn restart() -> Result<Vec<QueuePair>, String> {
         }
     }
     let started = started.map_err(|error| alloc::format!("{error}"))?;
+    // Routed again, as Linux requests it again, though the device's reset leaves its MSI-X table as it was.
+    if let Some(route) = device.management {
+        route_management(&device.msix, started.blocks, route);
+    }
     kprintln!(
         "base-kernel: gVNIC: set up again, with {} queue pairs; link {}",
         started.pairs.len(),

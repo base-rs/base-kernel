@@ -124,6 +124,8 @@ pub enum Error {
     Doorbell { index: u32, limit: u32 },
     /// The device did not say in time that it was reset, so it may still reach the memory it was given.
     NotReset,
+    /// The device came back from a reset other than it was: of another format, MTU or MAC address, or with fewer queue pairs.
+    Changed,
 }
 
 impl core::fmt::Display for Error {
@@ -141,6 +143,9 @@ impl core::fmt::Display for Error {
                 admin::name(command)
             ),
             Error::Unusable(reason) => formatter.write_str(reason),
+            Error::Changed => formatter.write_str(
+                "the device came back from its reset with another format, MTU, MAC address or number of queue pairs",
+            ),
             Error::NotReset => formatter.write_str(
                 "the device did not say in time that it was reset, so may still reach its memory",
             ),
@@ -335,22 +340,39 @@ fn describe<H: Hardware>(hardware: &H, admin: &mut AdminQueue) -> Result<Descrip
     Ok(description)
 }
 
-/// Whether the device at `hardware` asks to be reset, as its status register says when it raises its management interrupt (Linux's `gve_handle_status`).
-pub fn reset_requested<H: Hardware>(hardware: &H) -> bool {
-    u32::from_be(hardware.read32(DEVICE_STATUS)) & DEVICE_RESET_REQUESTED != 0
+/// The device at `hardware`'s status register, which says, when it raises its management interrupt, whether it asks to be reset (`reset_requested`), its link is up, or it asks for statistics (Linux's `gve_handle_status`).
+pub fn status<H: Hardware>(hardware: &H) -> u32 {
+    u32::from_be(hardware.read32(DEVICE_STATUS))
+}
+
+/// Whether the device's `status` asks for it to be reset.
+pub fn reset_requested(status: u32) -> bool {
+    status & DEVICE_RESET_REQUESTED != 0
 }
 
 /// Reset the device at `hardware`, so that it reaches none of the memory it was given, and set it up again, as `start` does, with new queues: as Linux's `gve_reset` does when the device asks. The old queue pairs are not to be used after; their memory, unless this fails with `Error::NotReset`, the device reaches no more, whether or not it then sets up.
+///
+/// The device must be as it was, as the network was set up for it: of the format, MTU and MAC address in `previous`, with `pairs` queue pairs; one that comes back otherwise is reset again, and refused (`Error::Changed`).
 pub fn restart<H: Hardware + Clone>(
     hardware: H,
     revision: u8,
     entries: u16,
     pairs: usize,
+    previous: &Description,
 ) -> Result<Gvnic<H>, Error> {
     if !reset(&hardware, revision) {
         return Err(Error::NotReset);
     }
-    start(hardware, revision, entries, pairs)
+    let started = start(hardware.clone(), revision, entries, pairs)?;
+    let now = &started.description;
+    if (now.format, now.mtu, now.mac) != (previous.format, previous.mtu, previous.mac)
+        || started.pairs.len() != pairs
+    {
+        drop(started);
+        reset(&hardware, revision);
+        return Err(Error::Changed);
+    }
+    Ok(started)
 }
 
 /// At least `size` bytes of the device's memory, in whole pages.

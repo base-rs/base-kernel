@@ -196,7 +196,6 @@ impl State {
         }
     }
 
-    /// Finish the commands the driver made, until one hangs or must wait.
     /// Reset: forget the admin queue, its commands' count, and the queues, as the device does, and answer any request for a reset.
     fn forget(&mut self) {
         self.reset = true;
@@ -208,6 +207,7 @@ impl State {
         self.receive.clear();
     }
 
+    /// Finish the commands the driver made, until one hangs or must wait.
     fn run_commands(&mut self) {
         while self.finished != self.made {
             if self.waiting > 0 {
