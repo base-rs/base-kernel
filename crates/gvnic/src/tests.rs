@@ -228,38 +228,57 @@ fn sends_frames_padded_and_checksummed() {
 }
 
 #[test]
-fn sends_no_more_than_its_buffers_hold() {
+fn sends_no_more_than_its_ring_and_pages_hold() {
     let model = device(Descriptor::default());
     let mut gvnic = started(&model, 1);
     let pair = &mut gvnic.pairs[0];
-    // GQI's queues cut no bursts.
+    // Its 4 pages hold too few bursts for it to cut them.
     assert!(!pair.segments());
     model.state().holding = true;
-    for _ in 0..8 {
+    // Short frames, 64 bytes of the pages each: as many as the ring's 16 descriptors.
+    for _ in 0..16 {
         assert!(pair.transmitter().send(|_| Some(60)));
     }
     assert!(!pair.transmitter().send(|_| Some(60)));
     pair.flush();
     assert_eq!(pair.reclaim(), 0);
     model.state().finish(0);
-    assert_eq!(pair.reclaim(), 8);
+    assert_eq!(pair.reclaim(), 16);
+    // Full frames, 1536 bytes each, from the pages' beginning again, as none is in flight: ten, and an eleventh would need the 1024 bytes before the pages' end, and 2048 from their beginning, of the 1024 left.
+    for index in 0..10 {
+        assert!(pair.transmitter().send(|buffer| {
+            buffer[..1514].copy_from_slice(&frame(1514, index));
+            Some(1514)
+        }));
+    }
+    assert!(!pair.transmitter().send(|_| Some(1514)));
+    pair.flush();
+    // Five of them finished, of the 26 descriptors sent: their room back, and the next frame, past what is left before the pages' end, from their beginning, after the others still in flight.
+    model.state().finish_to(0, 21);
+    assert_eq!(pair.reclaim(), 5);
+    assert!(pair.transmitter().send(|buffer| {
+        buffer[..1514].copy_from_slice(&frame(1514, 10));
+        Some(1514)
+    }));
     // A frame not written sends nothing, and one written too long is cut to its buffer.
     assert!(pair.transmitter().send(|_| None));
     assert!(pair.transmitter().send(|_| Some(3000)));
     pair.flush();
-    // Nine sent, one refused, eight completed; nothing received.
     assert_eq!(
         pair.statistics(),
         crate::Statistics {
-            sent: 9,
-            refused: 1,
-            completed: 8,
+            sent: 28,
+            refused: 2,
+            completed: 21,
             ..crate::Statistics::default()
         }
     );
     let state = model.state();
-    assert_eq!(state.sent.len(), 9);
-    assert_eq!(state.sent[8].frame.len(), 2048);
+    assert_eq!(state.sent.len(), 28);
+    for index in 0..11 {
+        assert_eq!(state.sent[16 + index].frame, frame(1514, index as u8));
+    }
+    assert_eq!(state.sent[27].frame.len(), 2048);
 }
 
 #[test]
@@ -843,4 +862,163 @@ fn copies_payloads_that_gqi_cannot_transmit_from_where_they_are() {
             .send_gathered(|_| 54, &[(0, 100)], [], None),
         crate::Gathered::Unfit
     );
+}
+
+#[test]
+fn hands_bursts_to_the_device_to_cut_where_its_pages_hold_them() {
+    // 64 pages: four bursts' room, the least a queue cuts bursts with.
+    let model = device(Descriptor {
+        transmit_pages: 64,
+        ..Descriptor::default()
+    });
+    let mut gvnic = started(&model, 1);
+    let pair = &mut gvnic.pairs[0];
+    assert!(pair.segments());
+    model.state().holding = true;
+    // A burst's headers, of the family `ethertype` says, its pseudo-header's sum where its TCP checksum goes, `start + 16` bytes in, and its payload.
+    let sum = 0x1234u16;
+    let burst = |ethertype: u16, start: usize, payload: usize| {
+        move |buffer: &mut [u8]| {
+            let headers = start + 20;
+            buffer[..headers].copy_from_slice(&frame(headers, 1));
+            buffer[12..14].copy_from_slice(&ethertype.to_be_bytes());
+            buffer[start + 16..start + 18].copy_from_slice(&sum.to_be_bytes());
+            buffer[headers..headers + payload].copy_from_slice(&frame(payload, 7));
+            Some(headers + payload)
+        }
+    };
+    assert!(
+        pair.transmitter()
+            .send_segmented(54, 1448, 34, 16, false, burst(0x0800, 34, 20_000))
+    );
+    assert!(
+        pair.transmitter()
+            .send_segmented(74, 1428, 54, 16, true, burst(0x86DD, 54, 30_000))
+    );
+    pair.flush();
+    {
+        let state = model.state();
+        let [ipv4, ipv6] = &state.sent[..] else {
+            panic!("two bursts sent")
+        };
+        assert_eq!(ipv4.segmentation, Some((20_000, 1448, 54, 1)));
+        assert_eq!(ipv6.segmentation, Some((30_000, 1428, 74, 1)));
+        // Cut with their checksums completed, at offsets in 2-byte units, from the stack's sum over each burst's whole TCP length, as Linux gives it to GQI's device.
+        for (sent, start, length) in [(ipv4, 34, 20_054), (ipv6, 54, 30_074)] {
+            assert_eq!(sent.flags, 0x11);
+            assert_eq!((sent.checksum, sent.segment), (8, (start / 2) as u8));
+            let at = start + 16;
+            let field = u16::from_be_bytes([sent.frame[at], sent.frame[at + 1]]);
+            assert_eq!(field, sum);
+            assert_eq!(sent.frame.len(), length);
+            assert!(sent.frame[start + 20..] == frame(length - start - 20, 7)[..]);
+        }
+    }
+    // As many as the pages hold: each takes a burst's room to be written into, and keeps what it was written into.
+    let mut sent = 2;
+    while pair
+        .transmitter()
+        .send_segmented(54, 1448, 34, 16, false, burst(0x0800, 34, 60_000))
+    {
+        sent += 1;
+    }
+    // 20,096 and 30,080 bytes, and three of 60,096: the sixth would start again at the pages' beginning, past the 31,680 bytes left before their end.
+    assert_eq!(sent, 5);
+    pair.flush();
+    // The device finished: their room back, and from the pages' beginning again.
+    model.state().finish(0);
+    assert_eq!(pair.reclaim(), 5);
+    for _ in 0..4 {
+        assert!(pair.transmitter().send_segmented(
+            54,
+            1448,
+            34,
+            16,
+            false,
+            burst(0x0800, 34, 60_000)
+        ));
+    }
+    // A burst not written sends nothing.
+    pair.flush();
+    model.state().finish(0);
+    pair.reclaim();
+    assert!(
+        pair.transmitter()
+            .send_segmented(54, 1448, 34, 16, false, |_| None)
+    );
+    let statistics = pair.statistics();
+    assert_eq!(
+        (statistics.sent, statistics.bursts, statistics.refused),
+        (9, 9, 1)
+    );
+}
+
+#[test]
+fn makes_room_for_bursts_among_frames_in_order() {
+    let model = device(Descriptor {
+        transmit_pages: 64,
+        ..Descriptor::default()
+    });
+    let mut gvnic = started(&model, 1);
+    let pair = &mut gvnic.pairs[0];
+    model.state().holding = true;
+    let burst = |buffer: &mut [u8]| {
+        buffer[..54].copy_from_slice(&frame(54, 1));
+        buffer[54..60_054].copy_from_slice(&frame(60_000, 2));
+        Some(60_054)
+    };
+    let short = |buffer: &mut [u8]| {
+        buffer[..1514].copy_from_slice(&frame(1514, 3));
+        Some(1514)
+    };
+    // Three bursts of 60,096 bytes, a frame of 1536, a burst, and a frame: 243,456 bytes in all, in 10 descriptors.
+    for _ in 0..3 {
+        assert!(
+            pair.transmitter()
+                .send_segmented(54, 1448, 34, 16, false, burst)
+        );
+    }
+    assert!(pair.transmitter().send(short));
+    assert!(
+        pair.transmitter()
+            .send_segmented(54, 1448, 34, 16, false, burst)
+    );
+    assert!(pair.transmitter().send(short));
+    pair.flush();
+    // A burst would start at the pages' beginning, past the 18,688 bytes before their end: room the first burst's finishing does not make enough of, but the second's does.
+    assert!(
+        !pair
+            .transmitter()
+            .send_segmented(54, 1448, 34, 16, false, burst)
+    );
+    model.state().finish_to(0, 1);
+    assert_eq!(
+        pair.reclaim(),
+        0,
+        "a burst finished with its last descriptor"
+    );
+    model.state().finish_to(0, 2);
+    assert_eq!(pair.reclaim(), 1);
+    assert!(
+        !pair
+            .transmitter()
+            .send_segmented(54, 1448, 34, 16, false, burst)
+    );
+    model.state().finish_to(0, 4);
+    assert_eq!(pair.reclaim(), 1);
+    assert!(
+        pair.transmitter()
+            .send_segmented(54, 1448, 34, 16, false, burst)
+    );
+    pair.flush();
+    let state = model.state();
+    assert_eq!(state.sent.len(), 7);
+    for sent in &state.sent {
+        let expected: Vec<u8> = if sent.segmentation.is_some() {
+            frame(54, 1).into_iter().chain(frame(60_000, 2)).collect()
+        } else {
+            frame(1514, 3)
+        };
+        assert!(sent.frame == expected);
+    }
 }

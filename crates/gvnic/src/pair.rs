@@ -101,9 +101,12 @@ impl<H: Hardware> QueuePair<H> {
         each!(self, pair => pair.statistics())
     }
 
-    /// Whether the pair cuts bursts of TCP segments (`Transmitter::send_segmented`): DQO's do; GQI's do not yet.
+    /// Whether the pair cuts bursts of TCP segments (`Transmitter::send_segmented`): DQO's do; GQI's do if their pages hold enough of them.
     pub fn segments(&self) -> bool {
-        matches!(self, Self::Dqo(_))
+        match self {
+            Self::Gqi(pair) => pair.segments(),
+            Self::Dqo(_) => true,
+        }
     }
 
     /// Ask for an interrupt when frames arrive. Returns `false` if frames arrived already, so the caller must not wait.
@@ -144,19 +147,24 @@ impl Transmitter<'_> {
         }
     }
 
-    /// Transmit a burst of TCP segments, for the device to cut, as `dqo::Transmitter::post_segmented` does. Only for a pair that `segments`.
+    /// Transmit a burst of TCP segments, for the device to cut, as `dqo::Transmitter::post_segmented` and `queue::Transmitter::send_segmented` do; over IPv6 if `ipv6`. Only for a pair that `segments`.
     pub fn send_segmented(
         &mut self,
         headers: usize,
         size: usize,
         start: usize,
         offset: usize,
+        ipv6: bool,
         write: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> bool {
-        let Self::Dqo(transmitter) = self else {
-            unreachable!("GQI's queue pairs cut no TCP segments")
-        };
-        transmitter.post_segmented(headers, size, start, offset, write)
+        match self {
+            Self::Gqi(transmitter) => {
+                transmitter.send_segmented(headers, size, start, offset, ipv6, write)
+            }
+            Self::Dqo(transmitter) => {
+                transmitter.post_segmented(headers, size, start, offset, write)
+            }
+        }
     }
 
     /// Transmit a frame whose payload the device reads where it is, as `dqo::Transmitter::post_gathered` does: DQO's queues do; GQI's, whose device reads only from their registered pages, answer `Unfit`, for the frame to be copied.

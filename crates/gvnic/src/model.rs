@@ -544,24 +544,43 @@ impl State {
             let descriptor =
                 transmit.ring + u64::from(transmit.sent % u32::from(transmit.size)) * 16;
             let bytes = self.read(descriptor, 16);
-            assert_eq!(bytes[3], 1, "a frame in one descriptor");
             let length = u16::from_be_bytes([bytes[4], bytes[5]]);
-            assert_eq!(
-                u16::from_be_bytes([bytes[6], bytes[7]]),
-                length,
-                "the segment is the frame"
-            );
+            let first = u16::from_be_bytes([bytes[6], bytes[7]]);
             let offset = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-            let frame = self.read(self.page_list(transmit.list, offset), usize::from(length));
+            let mut frame = self.read(self.page_list(transmit.list, offset), usize::from(first));
+            // A burst, for the device to cut: its headers in this descriptor, and its payload in the next, with its segments' size (Linux's `GVE_TXD_TSO` and `GVE_TXD_SEG`).
+            let segmentation = if bytes[0] & 0xF0 == 0x10 {
+                assert_eq!(bytes[3], 2, "a burst in two descriptors");
+                let next =
+                    transmit.ring + u64::from((transmit.sent + 1) % u32::from(transmit.size)) * 16;
+                let more = self.read(next, 16);
+                assert_eq!(more[0] & 0xF0, 0x20, "the burst's payload's descriptor");
+                assert_eq!(
+                    more[1], 7,
+                    "the IP header, after Ethernet's, in 2-byte units"
+                );
+                let ipv6 = u16::from_be_bytes([frame[12], frame[13]]) == 0x86DD;
+                assert_eq!(more[0] & 0x02 != 0, ipv6, "the flag for a burst over IPv6");
+                let size = u16::from_be_bytes([more[4], more[5]]);
+                let payload = u16::from_be_bytes([more[6], more[7]]);
+                let at = u64::from_be_bytes(more[8..16].try_into().unwrap());
+                frame.extend(self.read(self.page_list(transmit.list, at), usize::from(payload)));
+                assert_eq!(usize::from(length), frame.len(), "the burst's length");
+                Some((u32::from(payload), size, first as u8, 1))
+            } else {
+                assert_eq!(bytes[3], 1, "a frame in one descriptor");
+                assert_eq!(first, length, "the segment is the frame");
+                None
+            };
             self.sent.push(Sent {
                 queue: transmit.index,
                 frame,
                 flags: bytes[0],
                 checksum: bytes[1],
                 segment: bytes[2],
-                segmentation: None,
+                segmentation,
             });
-            self.transmit[queue].sent += 1;
+            self.transmit[queue].sent += u32::from(bytes[3]);
         }
         if !self.holding {
             self.finish(queue);
@@ -570,10 +589,15 @@ impl State {
 
     /// Count transmit queue `queue`'s sent frames finished, in its counter.
     pub fn finish(&mut self, queue: usize) {
+        let sent = self.transmit[queue].sent;
+        self.finish_to(queue, sent);
+    }
+
+    /// Count transmit queue `queue`'s first `descriptors` finished, in its counter.
+    pub fn finish_to(&mut self, queue: usize, descriptors: u32) {
         let (counters, ..) = self.resources.expect("resources");
         let counter = counters + u64::from((self.transmit[queue].index + self.counter_offset) * 4);
-        let sent = self.transmit[queue].sent;
-        self.write(counter, &sent.to_be_bytes());
+        self.write(counter, &descriptors.to_be_bytes());
     }
 
     /// Deliver `frame` to receive queue `queue`, with `flags` in its descriptor, as the device would; `false` if the driver has handed over no page for it.

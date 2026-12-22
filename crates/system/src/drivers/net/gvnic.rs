@@ -3,7 +3,7 @@
 
 //! gVNIC, Google Compute Engine's virtual NIC (`base_kernel_gvnic`), on the kernel's PCI, memory and time: its registers and doorbells mapped from its BARs, the memory it reaches from the heap, which is identity-mapped, and its notification blocks' MSI-X entries routed to the shard's owner, both of a queue pair's to the same vector.
 //!
-//! Its queues, DQO's with raw addressing, as machines from C3 on have them, or else GQI's with queue page lists, copy frames into and out of buffers, which GQI's register with the device: they cut no TCP segments; the device completes transmitted checksums; and, of received ones, DQO's says which need no verifying, as Linux takes it, and GQI's gives a partial sum, which the driver does not use, so the stack verifies those.
+//! Its queues, DQO's with raw addressing, as machines from C3 on have them, or else GQI's with queue page lists, copy frames into and out of buffers, which GQI's register with the device: they cut bursts of TCP segments, GQI's where their pages hold four; the device completes transmitted checksums; and, of received ones, DQO's says which need no verifying, as Linux takes it, and GQI's gives a partial sum, which the driver does not use, so the stack verifies those.
 //!
 //! At boot, it says what the device said of itself, its options, and each queue pair's doorbells, since a first run on a machine's gVNIC is otherwise hard to read when it fails.
 //!
@@ -351,12 +351,12 @@ impl QueuePair {
         Transmitter(self.pair.transmitter())
     }
 
-    /// The most payload of a burst the device cuts into TCP segments, over either family, if the pair's queues do: DQO's.
+    /// The most payload of a burst the device cuts into TCP segments, over either family, if the pair's queues do: DQO's, and GQI's whose pages hold four.
     pub fn segmentation(&self, _ipv6: bool) -> Option<usize> {
         self.pair.segments().then_some(base_kernel_gvnic::BURST)
     }
 
-    /// The segment sizes the device cuts bursts into, at least and at most.
+    /// The segment sizes the device cuts bursts into, at least and at most: DQO's limits (Linux's `GVE_TX_MIN_TSO_MSS_DQO` and `GVE_TX_MAX_TSO_MSS_DQO`), which GQI's are given too, though Linux sets none for them, so that a connection with segments under 88 bytes is sent in them, uncut.
     pub fn segmentation_sizes(&self) -> Option<(usize, usize)> {
         self.pair
             .segments()
@@ -413,6 +413,7 @@ impl Transmitter<'_> {
             segmentation.size,
             segmentation.start,
             segmentation.offset,
+            segmentation.ipv6,
             write,
         )
     }

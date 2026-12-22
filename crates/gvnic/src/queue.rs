@@ -3,7 +3,7 @@
 
 //! GQI's queues with queue page lists (Linux's `gve_tx.c` and `gve_rx.c`): each queue's buffers are pages registered with the device, which descriptors name by their offsets into them, and frames are copied into and out of them.
 //!
-//! A transmit queue's frames each take a descriptor of 16 bytes and a buffer of 2048 bytes of its pages, in order; the driver rings its doorbell with its count of descriptors posted, and the device counts those it finished in its counter. A receive queue has a page for each descriptor of 64 bytes, at the offset its data ring names; the device writes a frame 2 bytes into the page, and a descriptor whose 3-bit sequence number is the next expected, from 1 to 7 and round again, is the driver's; the driver rings its doorbell with its count of pages handed to the device.
+//! A transmit queue's frames each take a descriptor of 16 bytes, or a burst of TCP segments, for the device to cut, two, and room in its pages, used as a ring of bytes, in order (Linux's `gve_tx_fifo`); the driver rings its doorbell with its count of descriptors posted, and the device counts those it finished in its counter. A receive queue has a page for each descriptor of 64 bytes, at the offset its data ring names; the device writes a frame 2 bytes into the page, and a descriptor whose 3-bit sequence number is the next expected, from 1 to 7 and round again, is the driver's; the driver rings its doorbell with its count of pages handed to the device.
 //!
 //! Each queue raises the MSI-X entry of its notification block, which its interrupt doorbell masks and unmasks.
 
@@ -11,6 +11,7 @@ use crate::admin::{AdminQueue, RECEIVE_BUFFER, ReceiveQueue, TransmitQueue};
 use crate::description::Description;
 use crate::memory::Memory;
 use crate::{Error, Hardware, PAGE};
+use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 /// Each notification block's interrupt doorbell index, which the device writes, in a cache line of its own.
@@ -31,6 +32,17 @@ pub(crate) const RESOURCES: usize = 64;
 /// A transmit descriptor's type, a packet's first, in its high 4 bits; and its flag asking the device to complete the checksum of TCP or UDP.
 const PACKET: u8 = 0x00;
 const CHECKSUM: u8 = 0x01;
+/// A transmit descriptor's types beside `PACKET`: a burst's first, for the device to cut into TCP segments, and one for more of a frame's bytes (Linux's `GVE_TXD_TSO` and `GVE_TXD_SEG`); and, in the latter's, the flag that says the burst is over IPv6 (`GVE_TXSF_IPV6`).
+const SEGMENTED: u8 = 0x10;
+const MORE: u8 = 0x20;
+const IPV6: u8 = 0x02;
+/// Where a frame's IP header starts, after its Ethernet header, which a burst's second descriptor gives in 2-byte units.
+const NETWORK: usize = 14;
+/// Each frame's room in the transmit queue's pages starts on a boundary of this many bytes.
+const ALIGNMENT: usize = 64;
+/// The room a burst is written into; and the least room in the transmit queue's pages with which a queue cuts bursts: four bursts', so that a burst seldom waits for the device to finish those before it.
+const BURST_ROOM: usize = crate::dqo::LARGE;
+const SEGMENTING_PAGES: usize = 4 * BURST_ROOM;
 
 /// The buffer each transmitted frame has in the transmit queue's pages, and the shortest frame sent, padded with zeros to it.
 pub const TRANSMIT_BUFFER: usize = 2048;
@@ -57,9 +69,13 @@ struct Transmit {
     /// The descriptors, as many as the device said, a power of two.
     ring: Memory,
     size: u32,
-    /// The queue's pages, cut into buffers of `TRANSMIT_BUFFER` bytes, and how many: a power of two, within the ring, so that a frame's descriptor and buffer are both free when fewer than that are in flight.
+    /// The queue's pages, as a ring of bytes, `room` of them: each frame takes what it was written into, from `head`, starting again at their beginning rather than wrap, and gives it back when the device has finished its descriptors; `free` of them are a frame's to take.
     buffers: Memory,
-    slots: u32,
+    room: usize,
+    head: usize,
+    free: usize,
+    /// For each descriptor, what its frame gives back when the device finishes it, on a frame's last descriptor, and 0 on others.
+    spans: Vec<u32>,
     /// Descriptors posted, and finished, counting on past the ring's size.
     posted: u32,
     done: u32,
@@ -70,8 +86,9 @@ struct Transmit {
     /// Descriptors posted since the doorbell was last rung.
     pending: bool,
     resources: Memory,
-    /// Frames sent, refused, and completed.
+    /// Frames sent, the bursts among them, refused, and completed.
     sent: u64,
+    bursts: u64,
     refused: u64,
     completed: u64,
 }
@@ -149,10 +166,10 @@ impl<H: Hardware> QueuePair<H> {
             ring: allocate(transmit_entries as usize * TRANSMIT_DESCRIPTOR)?,
             size: transmit_entries,
             buffers: allocate(pages * PAGE)?,
-            slots: 1
-                << (pages * PAGE / TRANSMIT_BUFFER)
-                    .min(transmit_entries as usize)
-                    .ilog2(),
+            room: pages * PAGE,
+            head: 0,
+            free: pages * PAGE,
+            spans: alloc::vec![0; transmit_entries as usize],
             posted: 0,
             done: 0,
             // Its own, until the device names one of `counters` when it creates the queue.
@@ -162,6 +179,7 @@ impl<H: Hardware> QueuePair<H> {
             pending: false,
             resources: allocate(RESOURCES)?,
             sent: 0,
+            bursts: 0,
             refused: 0,
             completed: 0,
         };
@@ -383,21 +401,38 @@ impl<H: Hardware> QueuePair<H> {
         }
     }
 
-    /// Return transmitted frames' buffers. Returns how many.
+    /// Take back the room of the frames whose descriptors the device has finished, as far as it says, which is never past those posted. Returns how many frames.
     pub fn reclaim(&mut self) -> usize {
         let transmit = &mut self.transmit;
         let finished = transmit.counter.read32(0);
-        let count = finished.wrapping_sub(transmit.done);
-        transmit.done = finished;
-        transmit.completed += u64::from(count);
-        count as usize
+        let count = finished
+            .wrapping_sub(transmit.done)
+            .min(transmit.posted.wrapping_sub(transmit.done));
+        let mut frames = 0;
+        for _ in 0..count {
+            let span = &mut transmit.spans[(transmit.done & (transmit.size - 1)) as usize];
+            frames += usize::from(*span != 0);
+            transmit.free += core::mem::take(span) as usize;
+            transmit.done = transmit.done.wrapping_add(1);
+        }
+        // With nothing in flight, the next frame starts at the pages' beginning, rather than skip what is left before their end.
+        if transmit.done == transmit.posted {
+            transmit.head = 0;
+        }
+        transmit.completed += frames as u64;
+        frames
+    }
+
+    /// Whether the queue cuts bursts of TCP segments: if its pages hold enough of them.
+    pub fn segments(&self) -> bool {
+        self.transmit.room >= SEGMENTING_PAGES
     }
 
     /// What the pair has done since it started.
     pub fn statistics(&self) -> crate::Statistics {
         crate::Statistics {
             sent: self.transmit.sent,
-            bursts: 0,
+            bursts: self.transmit.bursts,
             refused: self.transmit.refused,
             completed: self.transmit.completed,
             received: self.receive.frames,
@@ -454,51 +489,118 @@ impl Transmitter<'_> {
         offset: usize,
         write: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> bool {
-        self.post(write, Some((start, offset)))
+        self.post(write, Some((start, offset)), None)
+    }
+
+    /// Transmit a burst of TCP segments, which `write` writes into room of `BURST_ROOM` bytes, returning its length: for the device to cut its payload into segments of `size` bytes, each after a copy of its first `headers` bytes, completing each one's checksum, where `write` left the sum of the burst's pseudo-header, for its whole length, `offset` bytes into its TCP segment, which starts `start` bytes in; over IPv6 if `ipv6`. As `dqo::Transmitter::post_segmented` does, but in two descriptors: the headers', and the payload's. Only for a queue that `segments`.
+    pub fn send_segmented(
+        &mut self,
+        headers: usize,
+        size: usize,
+        start: usize,
+        offset: usize,
+        ipv6: bool,
+        write: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        self.post(write, Some((start, offset)), Some((headers, size, ipv6)))
     }
 
     /// Transmit the frame that `write` writes into the buffer it is given, of `TRANSMIT_BUFFER` bytes, returning its length; `write` returning `None` sends nothing. Returns `false` if no buffer is free.
     pub fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
-        self.post(write, None)
+        self.post(write, None, None)
     }
 
     fn post(
         &mut self,
         write: impl FnOnce(&mut [u8]) -> Option<usize>,
         checksum: Option<(usize, usize)>,
+        burst: Option<(usize, usize, bool)>,
     ) -> bool {
         let transmit = &mut *self.transmit;
-        if transmit.posted.wrapping_sub(transmit.done) >= transmit.slots {
+        let (reserve, descriptors) = match burst {
+            Some(_) => (BURST_ROOM, 2),
+            None => (TRANSMIT_BUFFER, 1),
+        };
+        // The room from `head`, or, if too little is left before the pages' end, from their beginning, what is left before it taken too.
+        let skip = if transmit.head + reserve > transmit.room {
+            transmit.room - transmit.head
+        } else {
+            0
+        };
+        let posted = transmit.posted.wrapping_sub(transmit.done);
+        if transmit.size - posted < descriptors || transmit.free < skip + reserve {
             transmit.refused += 1;
             return false;
         }
-        let offset = (transmit.posted & (transmit.slots - 1)) as usize * TRANSMIT_BUFFER;
-        // SAFETY: A buffer no frame in flight has, which the device does not read until it is posted.
-        let buffer = unsafe { transmit.buffers.slice_mut(offset, TRANSMIT_BUFFER) };
+        let offset = (transmit.head + skip) % transmit.room;
+        // SAFETY: Room no frame in flight has, which the device does not read until it is posted.
+        let buffer = unsafe { transmit.buffers.slice_mut(offset, reserve) };
         let Some(written) = write(buffer) else {
             return true;
         };
-        // A short frame padded with zeros, which leave its checksums as they are.
-        let length = written.clamp(MINIMUM_FRAME, TRANSMIT_BUFFER);
-        buffer[written.min(length)..length].fill(0);
+        let length = match burst {
+            Some((headers, ..)) => {
+                debug_assert!(
+                    headers < written && written <= usize::from(u16::MAX),
+                    "a burst of {written} bytes, after {headers} of headers"
+                );
+                written.min(reserve)
+            }
+            // A short frame padded with zeros, which leave its checksums as they are.
+            None => {
+                let length = written.clamp(MINIMUM_FRAME, TRANSMIT_BUFFER);
+                buffer[written.min(length)..length].fill(0);
+                length
+            }
+        };
+        let taken = skip + length.next_multiple_of(ALIGNMENT);
+        transmit.head = (transmit.head + taken) % transmit.room;
+        transmit.free -= taken;
+        let mask = transmit.size - 1;
+        // Given back when the device finishes the frame's last descriptor, so none of it is reused while the device may still read it.
+        let last = transmit.posted.wrapping_add(descriptors - 1);
+        transmit.spans[(last & mask) as usize] = taken as u32;
         let descriptor = transmit.ring.part(
-            (transmit.posted & (transmit.size - 1)) as usize * TRANSMIT_DESCRIPTOR,
+            (transmit.posted & mask) as usize * TRANSMIT_DESCRIPTOR,
             TRANSMIT_DESCRIPTOR,
         );
         // Offsets in 2-byte units: the checksum's into its segment, and the segment's into the frame.
-        let (flags, checksum, segment) = match checksum {
-            Some((start, offset)) => (PACKET | CHECKSUM, (offset / 2) as u8, (start / 2) as u8),
-            None => (PACKET, 0, 0),
+        let (flags, field, segment) = match (checksum, burst) {
+            (Some((start, offset)), Some(_)) => {
+                (SEGMENTED | CHECKSUM, (offset / 2) as u8, (start / 2) as u8)
+            }
+            (Some((start, offset)), None) => {
+                (PACKET | CHECKSUM, (offset / 2) as u8, (start / 2) as u8)
+            }
+            (None, _) => (PACKET, 0, 0),
         };
         descriptor.write8(0, flags);
-        descriptor.write8(1, checksum);
+        descriptor.write8(1, field);
         descriptor.write8(2, segment);
-        // One descriptor for the frame, all of it.
-        descriptor.write8(3, 1);
+        descriptor.write8(3, descriptors as u8);
         descriptor.write16(4, length as u16);
-        descriptor.write16(6, length as u16);
+        match burst {
+            // One descriptor for the frame, all of it.
+            None => descriptor.write16(6, length as u16),
+            Some((headers, size, ipv6)) => {
+                // The pseudo-header's sum as the stack left it, over the burst's whole length, as Linux's stack gives it to GQI's device, which Linux's driver leaves as it is, unlike DQO's, from which it takes the length out.
+                // The headers, in the first descriptor; the payload in the next, with how to cut it.
+                descriptor.write16(6, headers as u16);
+                let next = transmit.ring.part(
+                    (transmit.posted.wrapping_add(1) & mask) as usize * TRANSMIT_DESCRIPTOR,
+                    TRANSMIT_DESCRIPTOR,
+                );
+                next.write8(0, MORE | if ipv6 { IPV6 } else { 0 });
+                next.write8(1, (NETWORK / 2) as u8);
+                next.write16(2, 0);
+                next.write16(4, size as u16);
+                next.write16(6, length.saturating_sub(headers) as u16);
+                next.write64(8, (offset + headers) as u64);
+                transmit.bursts += 1;
+            }
+        }
         descriptor.write64(8, offset as u64);
-        transmit.posted = transmit.posted.wrapping_add(1);
+        transmit.posted = transmit.posted.wrapping_add(descriptors);
         transmit.pending = true;
         transmit.sent += 1;
         true
