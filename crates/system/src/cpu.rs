@@ -34,6 +34,8 @@ pub struct Cpu {
     /// The time the idle loop has spent waiting for work, polling or halted, in nanoseconds, to the end of its last wait: what of the CPU no thread or device used; and when the wait it is in began, or 0 while it is not waiting. Written by this CPU alone.
     pub(crate) idle_nanoseconds: AtomicU64,
     pub(crate) idle_since: AtomicU64,
+    /// The TSC deadline its timer is armed for, 0 for none, as its idle loop last armed it: a deadline yet to come is armed still, and not written again, since a write to the timer is an exit to the hypervisor. Its own CPU's alone.
+    pub(crate) timer_deadline: Cell<u64>,
     /// The thread to wake, or handler to run, for each device vector.
     pub(crate) interrupt_threads:
         Mutex<[Option<crate::interrupt::Target>; crate::interrupt::DEVICE_VECTORS]>,
@@ -66,6 +68,7 @@ pub fn init(apic_ids: Vec<u32>) {
                 late_eoi: AtomicU64::new(0),
                 idle_nanoseconds: AtomicU64::new(0),
                 idle_since: AtomicU64::new(0),
+                timer_deadline: Cell::new(0),
                 interrupt_threads: Mutex::new([const { None }; crate::interrupt::DEVICE_VECTORS]),
             })
             .collect()

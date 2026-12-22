@@ -140,12 +140,20 @@ pub fn end_of_interrupt() {
     unsafe { wrmsr(0x80B, 0) };
 }
 
-/// Interrupt this CPU when the monotonic clock reaches `deadline`, in nanoseconds, never before; `None` disarms the timer. The one-shot timer, armed for at most its counter's range, may wake the CPU earlier, which then arms it again.
+/// Interrupt this CPU when the monotonic clock reaches `deadline`, in nanoseconds, never before; `None` disarms the timer. The one-shot timer, armed for at most its counter's range, may wake the CPU earlier, which then arms it again. The TSC-deadline timer is not written again for the deadline it is armed for, while it is yet to come, nor disarmed again, since each write is an exit to the hypervisor; it disarms itself as it fires.
 pub fn set_deadline(deadline: Option<u64>) {
     let rate = TICKS_PER_NANOSECOND.load(Ordering::Relaxed);
     if cfg!(feature = "timer-tsc-deadline") && rate == 0 {
+        let tsc = deadline.map_or(0, time::tsc_at);
+        let armed = &crate::cpu::current().timer_deadline;
+        let current = armed.get();
+        // Armed for this deadline, which the TSC has not reached; or disarmed, by a write or by firing.
+        if tsc == current && (tsc == 0 || super::rdtsc() < tsc) {
+            return;
+        }
+        armed.set(tsc);
         // SAFETY: Arming the timer only delivers `TIMER_VECTOR`.
-        unsafe { wrmsr(IA32_TSC_DEADLINE, deadline.map_or(0, time::tsc_at)) };
+        unsafe { wrmsr(IA32_TSC_DEADLINE, tsc) };
         return;
     }
     // A count of ticks rounded up, so as not to be early, and at least one, which fires at once for a deadline passed; zero stops the timer.
