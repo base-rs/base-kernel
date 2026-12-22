@@ -16,13 +16,32 @@ use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-/// Wakers to wake at deadlines, in nanoseconds of the monotonic clock.
-#[derive(Default)]
+/// Wakers to wake at deadlines, in nanoseconds of the monotonic clock; and the earliest of them, `u64::MAX` for none, kept as they change, under the lock, so that a turn with none due, as nearly every turn is, since only DNS's exchanges wait on them, looks without locking or allocating.
 pub(super) struct Timers {
     waiting: Mutex<Vec<(u64, Waker)>>,
+    earliest: AtomicU64,
+}
+
+impl Default for Timers {
+    fn default() -> Self {
+        Self {
+            waiting: Mutex::new(Vec::new()),
+            earliest: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+/// The earliest of `waiting`'s deadlines, or `u64::MAX`.
+fn earliest(waiting: &[(u64, Waker)]) -> u64 {
+    waiting
+        .iter()
+        .map(|&(deadline, _)| deadline)
+        .min()
+        .unwrap_or(u64::MAX)
 }
 
 impl Timers {
@@ -32,10 +51,11 @@ impl Timers {
             .waiting
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let earliest = waiting.iter().all(|&(other, _)| deadline < other);
+        let first = waiting.iter().all(|&(other, _)| deadline < other);
         waiting.retain(|(_, waiting)| !waiting.will_wake(waker));
         waiting.push((deadline, waker.clone()));
-        earliest
+        self.earliest.store(earliest(&waiting), Ordering::Release);
+        first
     }
 
     /// Forget `waker`'s registration, if it has one.
@@ -45,28 +65,31 @@ impl Timers {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         waiting.retain(|(_, waiting)| !waiting.will_wake(waker));
+        self.earliest.store(earliest(&waiting), Ordering::Release);
     }
 
-    /// Wake those due at `now`, returning whether there were any, and the earliest deadline left.
+    /// Wake those due at `now`, returning whether there were any, and the earliest deadline left: at once, without the lock, if none is due.
     pub(super) fn fire(&self, now: u64) -> (bool, Option<u64>) {
-        let due: Vec<Waker> = {
+        let first = self.earliest.load(Ordering::Acquire);
+        if first > now {
+            return (false, (first < u64::MAX).then_some(first));
+        }
+        let (due, left) = {
             let mut waiting = self
                 .waiting
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let (due, left) = waiting
+            let (due, left): (Vec<_>, Vec<_>) = waiting
                 .drain(..)
                 .partition(|&(deadline, _)| deadline <= now);
             *waiting = left;
-            due.into_iter().map(|(_, waker)| waker).collect()
+            let left = earliest(&waiting);
+            self.earliest.store(left, Ordering::Release);
+            (due, left)
         };
         let fired = !due.is_empty();
-        due.into_iter().for_each(Waker::wake);
-        let waiting = self
-            .waiting
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        (fired, waiting.iter().map(|&(deadline, _)| deadline).min())
+        due.into_iter().for_each(|(_, waker)| waker.wake());
+        (fired, (left < u64::MAX).then_some(left))
     }
 }
 
