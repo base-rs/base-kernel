@@ -709,7 +709,7 @@ impl Connection {
         &mut self,
         held: &mut Vec<alloc::sync::Arc<super::send_queue::Chunk>>,
     ) {
-        self.send_buffer.clear();
+        self.send_buffer.free();
         self.send_buffer.give_up_held(held);
     }
 
@@ -811,7 +811,7 @@ impl Connection {
 
     /// Free the memory that sending and reassembly hold, which a connection that is done with them needs no more.
     fn release_sending(&mut self) {
-        self.send_buffer.clear();
+        self.send_buffer.free();
         self.out_of_order = Vec::new();
     }
 

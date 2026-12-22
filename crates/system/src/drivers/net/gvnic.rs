@@ -269,8 +269,8 @@ pub fn reset_requested() -> bool {
     gvnic::reset_requested(status)
 }
 
-/// Reset the device, free the memory it was given, which it reaches no more, and set it up again: its new queue pairs, which take the old ones' places, with their interrupts routed as theirs were. The old pairs are not to be used after.
-pub fn restart() -> Result<Vec<QueuePair>, String> {
+/// Reset the device, free the memory it was given, which it reaches no more, and set it up again: its new queue pairs, which take the old ones' places, with their interrupts routed as theirs were. The old pairs, `pairs`, go with their memory: dropped, and the memory they keep for frames in flight, such as send queues' chunks, released, once the device is reset; or forgotten, with it, if the device did not say it was, as it may still read it.
+pub fn restart(pairs: Vec<super::QueuePair>) -> Result<Vec<QueuePair>, String> {
     let device = DEVICE.get().ok_or("no gVNIC device was set up")?;
     let old = core::mem::take(&mut *ALLOCATIONS.lock());
     // Reset first, within `restart`, so that the old memory is free to go once it returns, whether or not the device then sets up.
@@ -284,7 +284,9 @@ pub fn restart() -> Result<Vec<QueuePair>, String> {
     // A device that did not say it was reset may still reach its memory, which is kept, to be freed after a reset it does say.
     if started.as_ref().err() == Some(&gvnic::Error::NotReset) {
         ALLOCATIONS.lock().extend(old);
+        core::mem::forget(pairs);
     } else {
+        drop(pairs);
         for (pointer, layout) in old {
             // SAFETY: Allocated by `allocate`, with this layout, and reached by the device no more, which is reset.
             unsafe { memory::deallocate(pointer as *mut u8, layout) };

@@ -12,8 +12,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// A kernel buffer's size: a burst's, so that a burst seldom spans two.
+/// A kernel buffer's largest size, a burst's, so that a burst seldom spans two; and its smallest. Each is sized to what the queue holds, rounded up to a power of two between them, so that a connection sending little keeps little.
 pub const CHUNK: usize = 64 * 1024;
+pub const SMALLEST_CHUNK: usize = 4 * 1024;
 
 /// The most fragments one segment's payload is given in; a segment that would span more is cut short.
 pub const FRAGMENTS: usize = 16;
@@ -27,7 +28,7 @@ pub struct Chunk {
     filled: AtomicUsize,
 }
 
-// SAFETY: The bytes are read only below `filled` and written only above it, by the queue holding the chunk, which its `&mut` makes one at a time; an owner is only read through `start`, fixed as it was adopted, and dropped.
+// SAFETY: The bytes are read only below `filled` and written only above it, by the queue holding the chunk, which its `&mut` makes one at a time; an owner is only read through `start`, fixed as it was adopted, and dropped. A kernel buffer is written from its start again, once recycled, only when the queue sees itself its sole holder, by `Arc::strong_count`, a relaxed load: what orders that after a device's last read is that the device's clone is dropped, as it completes the frame, under the same shard's lock that the queue is used under (and a reset holds every shard's).
 unsafe impl Send for Chunk {}
 // SAFETY: As for `Send`.
 unsafe impl Sync for Chunk {}
@@ -198,7 +199,8 @@ impl SendQueue {
             let chunk = match self.chunks.back() {
                 Some(chunk) if chunk.room() > 0 => chunk,
                 _ => {
-                    let chunk = self.spare.take().unwrap_or_else(|| Chunk::kernel(CHUNK));
+                    let size = self.length.next_power_of_two().clamp(SMALLEST_CHUNK, CHUNK);
+                    let chunk = self.spare.take().unwrap_or_else(|| Chunk::kernel(size));
                     self.chunks.push_back(chunk);
                     self.chunks.back().expect("just pushed")
                 }
@@ -234,6 +236,16 @@ impl SendQueue {
         }
         self.head = left;
         self.release();
+        // Nothing to send: no spare kept, for a connection that may send nothing more for long.
+        if self.length == 0 {
+            self.spare = None;
+        }
+    }
+
+    /// Everything gone, as `clear` does, and the kernel buffers freed too, as for a connection done with sending, which needs none to write into.
+    pub fn free(&mut self) {
+        self.clear();
+        self.spare = None;
     }
 
     /// Everything gone, as when the connection resets: its owners released, as far as no device holds them.
@@ -365,13 +377,19 @@ mod tests {
     fn copies_borrowed_bytes_into_kernel_buffers() {
         let mut queue = SendQueue::default();
         let data: Vec<u8> = (0..CHUNK + 100).map(|index| index as u8).collect();
+        // A little, in a small buffer; much more, in buffers sized to what the queue holds, up to the largest.
         queue.extend(&data[..10]);
         queue.extend(&data[10..]);
         assert_eq!(queue.len(), data.len());
+        let sizes: Vec<usize> = queue.chunks.iter().map(|chunk| chunk.capacity).collect();
+        assert_eq!(sizes, [SMALLEST_CHUNK, CHUNK]);
         // Spanning two kernel buffers.
-        let payload = queue.payload(CHUNK - 5, 10);
+        let payload = queue.payload(SMALLEST_CHUNK - 5, 10);
         assert_eq!(payload.fragments().len(), 2);
-        assert_eq!(bytes(&payload), &data[CHUNK - 5..CHUNK + 5]);
+        assert_eq!(
+            bytes(&payload),
+            &data[SMALLEST_CHUNK - 5..SMALLEST_CHUNK + 5]
+        );
         assert_eq!(payload.len(), 10);
         assert!(
             payload
@@ -379,10 +397,31 @@ mod tests {
                 .iter()
                 .all(|fragment| fragment.chunk.is_some())
         );
-        queue.drain(CHUNK + 1);
-        assert_eq!(bytes(&queue.payload(0, 4)), &data[CHUNK + 1..CHUNK + 5]);
+        queue.drain(SMALLEST_CHUNK + 1);
+        assert_eq!(
+            bytes(&queue.payload(0, 4)),
+            &data[SMALLEST_CHUNK + 1..SMALLEST_CHUNK + 5]
+        );
         queue.clear();
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn keeps_no_spare_once_empty_and_frees_its_buffers() {
+        let mut queue = SendQueue::default();
+        queue.extend(&[1; SMALLEST_CHUNK]);
+        queue.extend(b"more");
+        // The first buffer, drained, is kept to write into next, while there is more to send.
+        queue.drain(SMALLEST_CHUNK);
+        assert!(queue.spare.is_some());
+        // None, once there is nothing to send; the buffer being written into stays.
+        queue.drain(4);
+        assert!(queue.spare.is_none());
+        assert_eq!(queue.chunks.len(), 1);
+        // Freed, as a connection done with sending is.
+        queue.extend(b"last");
+        queue.free();
+        assert!(queue.is_empty() && queue.chunks.is_empty() && queue.spare.is_none());
     }
 
     #[test]

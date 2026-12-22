@@ -746,9 +746,12 @@ fn transmits_payloads_from_where_they_are_until_completed() {
     }
     // Held while the device holds the frames; released as it completes them: the small buffers' tags, from the first.
     assert!(released.upgrade().is_some());
-    for tag in 0..2 {
-        model.state().complete_transmit(0, PACKET, tag);
-    }
+    // The first missed, which the device may still send: held until re-injected.
+    model.state().complete_transmit(0, MISS, 0);
+    model.state().complete_transmit(0, PACKET, 1);
+    pair.reclaim();
+    assert!(released.upgrade().is_some(), "held while missed");
+    model.state().complete_transmit(0, REINJECTION, 0);
     model.state().holding = false;
     pair.reclaim();
     assert!(released.upgrade().is_none(), "released once completed");

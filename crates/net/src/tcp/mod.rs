@@ -9,7 +9,7 @@ pub mod header;
 mod hystart;
 pub mod send_queue;
 mod sequence;
-mod sockets;
+pub(crate) mod sockets;
 
 pub use connection::{Connection, State, Statistics};
 pub use header::{Flags, Header, Options, SackBlocks, Timestamp};

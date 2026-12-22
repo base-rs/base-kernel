@@ -27,7 +27,9 @@ pub const HALF_OPEN_LIMIT: usize = 256;
 /// The most that connections' buffers, in one table, may grow beyond `connection::BUFFER` in all: room for two connections with both buffers at `connection::BUFFER_LIMIT`, or many more grown less far, per shard. A connection grows its receive buffer only while its application reads quickly, and its send buffer only while its peer acknowledges quickly, but either may stop after, so that what it was granted then fills.
 pub const BUFFER_MEMORY: usize = 32 * 1024 * 1024;
 
-/// Output handed over to a socket, owned until it has been copied: any owner of bytes, which its caller can take back by downcasting.
+/// Output handed over to a socket, owned until it has been copied, or, if it was taken whole without copying (`ADOPT_AT`), until its bytes are acknowledged and no device transmits from them: any owner of bytes, which its caller can take back by downcasting.
+///
+/// While the socket owns it, `bytes` must return the same bytes, at the same address, unchanged: a device may read them where they are, without the socket, which never asks for them mutably. Owners that only safe code changes keep this, as changing bytes needs `&mut`; one that changes them through interior mutability or `unsafe`, or moves them, must not.
 pub trait Output: Any + Send {
     fn bytes(&self) -> &[u8];
 }
@@ -347,7 +349,10 @@ fn at(slots: &mut [Slot], index: u32) -> &mut Socket {
         .expect("an index in the tables names a socket")
 }
 
-/// Take owned output into the connection's send queue while it has room: an owner whole, without copying it, where it fits, and otherwise copied, as far as it fits, releasing the owners copied in full; and hand on the owners of adopted output the connection has released. Returns whether this took the last of it.
+/// The shortest owned output taken whole, without copying it: shorter output is copied, as it costs less to copy than to keep apart, as a chunk of its own, which a segment's payload spans one fragment of, until acknowledged, and its owner with it.
+pub(crate) const ADOPT_AT: usize = 16 * 1024;
+
+/// Take owned output into the connection's send queue while it has room: an owner of `ADOPT_AT` bytes or more whole, without copying it, where it fits, and otherwise copied, as far as it fits, releasing the owners copied in full; and hand on the owners of adopted output the connection has released. Returns whether this took the last of it.
 fn fill(
     connection: &mut Connection,
     submissions: &mut VecDeque<Owner>,
@@ -357,7 +362,8 @@ fn fill(
     connection.take_released(released);
     let pending = !submissions.is_empty();
     while let Some(owner) = submissions.front() {
-        if *submitted == 0 && connection.can_adopt(owner.bytes().len()) {
+        let length = owner.bytes().len();
+        if *submitted == 0 && length >= ADOPT_AT && connection.can_adopt(length) {
             let owner = submissions.pop_front().expect("the front was found above");
             connection.adopt(owner);
             continue;

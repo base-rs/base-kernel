@@ -638,8 +638,11 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
     let result = {
         // Every shard, in order, as no holder of one waits for another.
         let mut shards: Vec<MutexGuard<'static, Shard>> = (0..count()).map(lock).collect();
-        let old: Vec<_> = shards.iter_mut().map(|shard| shard.device.take()).collect();
-        let result = crate::drivers::net::restart().map(|pairs| {
+        let old: Vec<_> = shards
+            .iter_mut()
+            .filter_map(|shard| shard.device.take())
+            .collect();
+        let result = crate::drivers::net::restart(old).map(|pairs| {
             for (shard, pair) in shards.iter_mut().zip(pairs) {
                 if let Some(registration) = &shard.registration
                     && let Err(message) =
@@ -658,7 +661,6 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
             wakers.append(&mut shard.transmit_waiters);
             owners.extend(shard.owner.clone());
         }
-        drop(old);
         result
     };
     wake(&mut wakers);
