@@ -111,7 +111,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The servers, for our kernel, as a disk image, and for Linux, as a program; the echo client; and oha. With `--baseline PATH`, our kernel from that checkout too, as a second image, the `baseline` guest, which the same client measures, between rounds of this checkout's, so that the two are compared on one client and placement, which differ more from run to run than a small change does.
+# The servers, for our kernel, as a disk image, and for Linux, as a program; the echo client; and oha. With `--baseline PATH`, our kernel from that checkout too, as a second image, the `baseline` guest, which the same client measures, between rounds of this checkout's, so that the two are compared on one client and placement, which differ more from run to run than a small change does. PATH, as `--scheduler`'s, is from this checkout's root; its kernel is packaged with this checkout's loader, which a baseline from before a change to how the two meet would not boot with.
 # With the profiler, line tables too, which name the samples' functions, inlined ones included, and change no code; and frame pointers, which give the samples their callers, at a little cost, in a target directory of their own, as the flags differ: added to the target's flags in .cargo/config.toml, which cargo keeps.
 # Build the bench from the checkout at $1, in target directory $2, to the ELF $3.
 build_kernel() {
