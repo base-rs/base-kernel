@@ -201,6 +201,14 @@ pub struct Shard {
 /// A frame a shard received for others, with where it goes, and whether its checksum needs no verifying.
 type Forward = (Steering, Vec<u8>, bool);
 
+/// A random number from the processor's generator; or, should it fail, as it is retried ten times, the time stamp counter, which is not secret, but differs between boots, where zero would be the same every boot.
+fn random() -> u64 {
+    arch::rdrand().unwrap_or_else(|| {
+        kprintln!("base-kernel: network: the processor's random number generator failed; using the time stamp counter");
+        arch::rdtsc()
+    })
+}
+
 /// Shard `index` of `count`.
 fn shard(
     index: usize,
@@ -224,7 +232,6 @@ fn shard(
         stack.set_segmentation_sizes(smallest, largest);
     }
     // Unpredictable ephemeral ports and TCP sequence numbers, from the processor's random number generator.
-    let random = || arch::rdrand().unwrap_or(0);
     stack.seed_ephemeral_ports(random());
     stack.seed_tcp([random(), random(), random()]);
     Mutex::new(Shard {
@@ -329,9 +336,9 @@ pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
             let stack = &mut shards[UDP].get_mut().stack;
             #[cfg(feature = "ipv4")]
             if parameters.ipv4 == Ipv4::Dhcp {
-                stack.start_dhcp(arch::rdrand().unwrap_or(0), now);
+                stack.start_dhcp(random(), now);
             }
-            let seed = arch::rdrand().unwrap_or(0);
+            let seed = random();
             match parameters.ipv6 {
                 Ipv6::Slaac => stack.start_slaac(seed, now),
                 Ipv6::Static {
@@ -376,7 +383,7 @@ pub fn home() -> usize {
     cpu::current_index() % count()
 }
 
-/// Each CPU's vectors that `with` gathers the wakers it wakes, and the buffers it releases, into, once the shard is unlocked: lent and given back, so that they keep their capacity, rather than being allocated each time, as nearly every call has someone to wake. A thread runs on its own CPU alone and does not block within `with`, and no interrupt handler calls it, so a CPU's are only ever lent to one call at once; a call within another finds them lent, and allocates its own.
+/// Each CPU's vectors that `with` gathers the wakers it wakes, and the buffers it releases, into, once the shard is unlocked: lent and given back, so that they keep their capacity, rather than being allocated each time, as nearly every call has someone to wake. A CPU's cell is only ever touched by code on that CPU, and never by two at once: a thread stays on the CPU it was made on, threads are not preempted, as they run with interrupts off, and the kernel's interrupt handlers run only in the idle loop, never within a thread's `with`. A call within another, or one after a thread parked within `with`, finds them lent, and allocates its own; the cell is only taken and set, never borrowed.
 struct Scratch(Box<[Slot]>);
 
 /// A CPU's vectors, on cache lines of their own, which no other CPU's share: each CPU writes its own on every call, and CPUs writing one line between them would pass it back and forth on every call (two lines, as Intel's processors fetch lines in adjacent pairs).
@@ -387,7 +394,7 @@ struct Slot(core::cell::Cell<Lent>);
 /// The wakers to wake, and the buffers to release.
 type Lent = (Vec<Waker>, Vec<Owner>);
 
-// SAFETY: Each CPU's cell is used by that CPU alone, by one call at a time, as above.
+// SAFETY: Each CPU's cell is touched by code on that CPU alone, never by two at once, as above.
 unsafe impl Sync for Scratch {}
 
 static SCRATCH: Once<Scratch> = Once::new();
@@ -402,9 +409,15 @@ fn lend() -> Lent {
         .unwrap_or_default()
 }
 
-/// Give this CPU's vectors back, emptied.
+/// The most room a CPU's vectors keep: a call that grew them past it, as waking every task at once does, gives its room back.
+const KEPT: usize = 1024;
+
+/// Give this CPU's vectors back, emptied, unless they grew past `KEPT`.
 fn give_back(wakers: Vec<Waker>, released: Vec<Owner>) {
     debug_assert!(wakers.is_empty() && released.is_empty());
+    if wakers.capacity() > KEPT || released.capacity() > KEPT {
+        return;
+    }
     if let Some(slot) = SCRATCH
         .get()
         .and_then(|scratch| scratch.0.get(cpu::current_index()))

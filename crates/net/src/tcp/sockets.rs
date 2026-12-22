@@ -164,6 +164,9 @@ struct Slot {
     socket: Option<Socket>,
 }
 
+/// The room for connections above which the table shrinks when it is mostly empty.
+const SHRINK_ABOVE: usize = 64;
+
 /// The address pair that names a connection.
 type Endpoints = (SocketAddr, SocketAddr);
 
@@ -184,7 +187,7 @@ impl ConnectionTable {
         }
     }
 
-    /// The hash of `endpoints` under `key`: each address as two words, an IPv4 one in the first, and the ports, folded in by multiplication, which spreads every bit of each word over the hash.
+    /// The hash of `endpoints` under `key`: each address as two words, an IPv4 one in the first, and the ports, folded in by multiplication, which spreads every bit of each word over the hash. Each multiplier has a constant of its own beside the key, so that none is zero for a key of zeros, an unseeded table's, as an IPv4 address's second word would make it: a zero multiplier would hash every pair by its ports alone.
     fn hash(key: &[u64; 3], (local, remote): &Endpoints) -> u64 {
         fn words(address: &SocketAddr) -> [u64; 2] {
             match address.ip() {
@@ -204,8 +207,14 @@ impl ConnectionTable {
         let ports = u64::from(local.port()) << 16
             | u64::from(remote.port())
             | u64::from(local.is_ipv6()) << 32;
-        let hash = fold(local_low ^ key[0], local_high ^ key[1]);
-        let hash = fold(hash ^ remote_low, remote_high ^ key[2]);
+        let hash = fold(
+            local_low ^ key[0],
+            local_high ^ key[1] ^ 0x243F_6A88_85A3_08D3,
+        );
+        let hash = fold(
+            hash ^ remote_low,
+            remote_high ^ key[2] ^ 0x1319_8A2E_0370_7345,
+        );
         fold(hash ^ ports, key[0] ^ 0x9E37_79B9_7F4A_7C15)
     }
 
@@ -221,8 +230,9 @@ impl ConnectionTable {
         self.get(endpoints).is_some()
     }
 
-    /// Name slot `index` by `endpoints`, which no other entry has.
+    /// Name slot `index` by `endpoints`, which no other entry has: the table would hold both, and find either.
     fn insert(&mut self, endpoints: Endpoints, index: u32) {
+        debug_assert!(!self.contains(&endpoints), "{endpoints:?} named twice");
         let key = self.key;
         self.table.insert_unique(
             Self::hash(&key, &endpoints),
@@ -231,14 +241,26 @@ impl ConnectionTable {
         );
     }
 
-    /// Forget `endpoints`, if they still name slot `index`, as a newer connection may have taken them since; returns whether they did.
+    /// Forget `endpoints`, if they still name slot `index`, as a newer connection may have taken them since; returns whether they did. A table left with an eighth of its room used gives back half of it, as the table never shrinks itself, so that a shard that once held many connections does not keep their room.
     fn remove(&mut self, endpoints: &Endpoints, index: u32) -> bool {
-        self.table
+        let removed = self
+            .table
             .find_entry(Self::hash(&self.key, endpoints), |entry| {
                 *entry == (*endpoints, index)
             })
             .map(|entry| entry.remove())
-            .is_ok()
+            .is_ok();
+        if self.table.capacity() > SHRINK_ABOVE && self.table.len() < self.table.capacity() / 8 {
+            let key = self.key;
+            self.table
+                .shrink_to(self.table.len() * 4, |(entry, _)| Self::hash(&key, entry));
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.table.capacity()
     }
 
     fn len(&self) -> usize {
@@ -354,12 +376,9 @@ impl TcpSockets {
     pub fn seed(&mut self, seed: [u64; 3]) {
         self.random = seed[0];
         self.key = [seed[1], seed[2]];
-        // The connection table's key, of the same randomness, but not the same words as the sequence numbers' key.
-        self.connections.rekey([
-            seed[1].rotate_left(17) ^ seed[0],
-            seed[2].rotate_left(29) ^ 0x6A09_E667_F3BC_C908,
-            seed[0].rotate_left(41) ^ seed[1] ^ seed[2],
-        ]);
+        // The connection table's key, derived from the sequence numbers' by SipHash under a name of its own, so that neither reveals the other, nor the ports' generator either.
+        let derive = |word: u8| siphash(self.key, &[b'c', b'o', b'n', b'n', word]);
+        self.connections.rekey([derive(0), derive(1), derive(2)]);
     }
 
     /// Let connections over IPv6 if `ipv6`, or else IPv4, over routes whose segments are smaller than `bytes`, emit segments of up to `bytes`, which the device cuts into segments of the connection's size (TCP segmentation offload; see `Connection::set_burst`). Connections made from then on take it.
@@ -1337,6 +1356,54 @@ mod tests {
             assert!(sockets.has_connection(local, remote));
             assert!(!sockets.has_connection(remote, local));
         }
+    }
+
+    #[test]
+    fn hashes_pairs_by_their_addresses_under_a_key_of_zeros() {
+        // An unseeded table's: IPv4 pairs that differ in their addresses alone hash differently.
+        let key = [0; 3];
+        let pair = |remote: [u8; 4]| {
+            (
+                SocketAddr::new(core::net::Ipv4Addr::new(10, 0, 0, 2).into(), 80),
+                SocketAddr::new(core::net::Ipv4Addr::from(remote).into(), 5000),
+            )
+        };
+        let hashes: Vec<u64> = (1..=4)
+            .map(|last| ConnectionTable::hash(&key, &pair([10, 0, 0, last])))
+            .collect();
+        for (index, hash) in hashes.iter().enumerate() {
+            assert!(!hashes[index + 1..].contains(hash), "{hashes:x?}");
+        }
+    }
+
+    #[test]
+    fn gives_back_room_once_mostly_empty() {
+        let mut table = ConnectionTable::default();
+        let pair = |port: u16| {
+            (
+                SocketAddr::new(core::net::Ipv4Addr::new(10, 0, 0, 2).into(), 80),
+                SocketAddr::new(core::net::Ipv4Addr::new(10, 0, 0, 1).into(), port),
+            )
+        };
+        for port in 0..1000 {
+            table.insert(pair(port), u32::from(port));
+        }
+        let full = table.capacity();
+        // Not for an entry that names another slot now.
+        assert!(!table.remove(&pair(0), 1));
+        for port in 0..990 {
+            assert!(table.remove(&pair(port), u32::from(port)));
+        }
+        assert!(table.capacity() < full / 4);
+        for port in 990..1000 {
+            assert_eq!(table.get(&pair(port)), Some(u32::from(port)));
+        }
+        // A small table keeps its room.
+        while table.len() > 0 {
+            let port = 990 + (10 - table.len()) as u16;
+            table.remove(&pair(port), u32::from(port));
+        }
+        assert!(table.capacity() > 0);
     }
 
     #[test]
