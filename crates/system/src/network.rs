@@ -403,46 +403,47 @@ pub fn home() -> usize {
     cpu::current_index() % count()
 }
 
-/// Each CPU's vectors that `with` gathers the wakers it wakes, and the buffers it releases, into, once the shard is unlocked: lent and given back, so that they keep their capacity, rather than being allocated each time, as nearly every call has someone to wake. A CPU's cell is only ever touched by code on that CPU, and never by two at once: a thread stays on the CPU it was made on, threads are not preempted, as they run with interrupts off, and the kernel's interrupt handlers run only in the idle loop, never within a thread's `with`. A call within another, or one after a thread parked within `with`, finds them lent, and allocates its own; the cell is only taken and set, never borrowed.
+/// Each CPU's vectors that `with` gathers the wakers it wakes, and the buffers it releases, into, once the shard is unlocked: borrowed where they are, and left empty, so that they keep their capacity, rather than being allocated each time, as nearly every call has someone to wake. A CPU's are only ever touched by code on that CPU: a thread stays on the CPU it was made on, threads are not preempted, as they run with interrupts off, and the kernel's interrupt handlers run only in the idle loop, never within a thread's `with`. A call within another, or on the same CPU while a thread that parked within `with` waits, finds them lent, and uses vectors of its own.
 struct Scratch(Box<[Slot]>);
 
-/// A CPU's vectors, on cache lines of their own, which no other CPU's share: each CPU writes its own on every call, and CPUs writing one line between them would pass it back and forth on every call (two lines, as Intel's processors fetch lines in adjacent pairs).
+/// A CPU's vectors, and whether they are lent: on cache lines of their own, which no other CPU's share, as each CPU writes its own on every call, and CPUs writing one line between them would pass it back and forth (two lines, as Intel's processors fetch lines in adjacent pairs). Borrowed in place, rather than moved in and out of a cell: a move copies them through the stack, in pieces that a later load may span, which the store buffer cannot forward, so that the load waits for every store before it to drain, the shard's unlocking among them; a profile on C4 put 5% of the samples on one such load.
 #[repr(align(128))]
 #[derive(Default)]
-struct Slot(core::cell::Cell<Lent>);
+struct Slot {
+    lent: core::cell::Cell<bool>,
+    vectors: core::cell::UnsafeCell<(Vec<Waker>, Vec<Owner>)>,
+}
 
-/// The wakers to wake, and the buffers to release.
-type Lent = (Vec<Waker>, Vec<Owner>);
-
-// SAFETY: Each CPU's cell is touched by code on that CPU alone, never by two at once, as above.
+// SAFETY: Each CPU's slot is touched by code on that CPU alone, as above, and its vectors by the one call `lent` says has them.
 unsafe impl Sync for Scratch {}
 
 static SCRATCH: Once<Scratch> = Once::new();
 
-/// This CPU's vectors, empty, or new ones if they are lent.
-fn lend() -> Lent {
-    SCRATCH
-        .call_once(|| Scratch((0..cpu::count()).map(|_| Slot::default()).collect()))
-        .0
-        .get(cpu::current_index())
-        .map(|slot| slot.0.take())
-        .unwrap_or_default()
-}
-
 /// The most room a CPU's vectors keep: a call that grew them past it, as waking every task at once does, gives its room back.
 const KEPT: usize = 1024;
 
-/// Give this CPU's vectors back, emptied, unless they grew past `KEPT`.
-fn give_back(wakers: Vec<Waker>, released: Vec<Owner>) {
-    debug_assert!(wakers.is_empty() && released.is_empty());
-    if wakers.capacity() > KEPT || released.capacity() > KEPT {
-        return;
-    }
-    if let Some(slot) = SCRATCH
-        .get()
-        .and_then(|scratch| scratch.0.get(cpu::current_index()))
-    {
-        slot.0.set((wakers, released));
+/// Run `work` with this CPU's vectors, empty, which it leaves empty; or with new ones, if they are lent to a call this one is within.
+fn with_lent<T>(work: impl FnOnce(&mut Vec<Waker>, &mut Vec<Owner>) -> T) -> T {
+    let slot = SCRATCH
+        .call_once(|| Scratch((0..cpu::count()).map(|_| Slot::default()).collect()))
+        .0
+        .get(cpu::current_index());
+    match slot {
+        Some(slot) if !slot.lent.replace(true) => {
+            // SAFETY: This CPU's, which no other CPU touches, and now lent to this call alone, until it sets `lent` back.
+            let (wakers, released) = unsafe { &mut *slot.vectors.get() };
+            let result = work(wakers, released);
+            debug_assert!(wakers.is_empty() && released.is_empty());
+            if wakers.capacity() > KEPT {
+                *wakers = Vec::new();
+            }
+            if released.capacity() > KEPT {
+                *released = Vec::new();
+            }
+            slot.lent.set(false);
+            result
+        }
+        _ => work(&mut Vec::new(), &mut Vec::new()),
     }
 }
 
@@ -458,24 +459,25 @@ pub fn wake(wakers: &mut Vec<Waker>) {
 
 /// Run `operation` on locked shard `index`; then, with the lock released, wake the tasks it made ready, and drop the owned output TCP has finished with.
 pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
-    let (mut wakers, mut released) = lend();
-    let (result, change) = {
-        let mut shard = lock(index);
-        let result = operation(&mut shard);
-        wakers.append(&mut shard.woken);
-        shard.stack.take_effects(&mut wakers, &mut released);
-        // Numbered while the shard that made them is locked, so in order.
-        let ipv6 = shard.stack.take_ipv6_change().map(|configuration| {
-            (
-                IPV6_CHANGES.fetch_add(1, Ordering::Relaxed) + 1,
-                configuration,
-            )
-        });
-        (result, (take_lease_change(&mut shard.stack), ipv6))
-    };
-    wake(&mut wakers);
-    released.clear();
-    give_back(wakers, released);
+    let (result, change) = with_lent(|wakers, released| {
+        let (result, change) = {
+            let mut shard = lock(index);
+            let result = operation(&mut shard);
+            wakers.append(&mut shard.woken);
+            shard.stack.take_effects(wakers, released);
+            // Numbered while the shard that made them is locked, so in order.
+            let ipv6 = shard.stack.take_ipv6_change().map(|configuration| {
+                (
+                    IPV6_CHANGES.fetch_add(1, Ordering::Relaxed) + 1,
+                    configuration,
+                )
+            });
+            (result, (take_lease_change(&mut shard.stack), ipv6))
+        };
+        wake(wakers);
+        released.clear();
+        (result, change)
+    });
     let (lease, ipv6) = change;
     hand_on_lease(index, lease);
     if let Some((number, configuration)) = ipv6 {
