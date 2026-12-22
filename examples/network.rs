@@ -63,13 +63,25 @@ fn main() -> std::io::Result<()> {
             let mut reader = scheduler.socket_packet_reader(&socket).expect("reader");
             let mut writer = scheduler.socket_packet_writer(&socket).expect("writer");
             let mut buffer = vec![0; 2048];
+            // A datagram not echoed is said, the first, and counted, so that a lost echo's side is known.
+            let mut unechoed = 0u64;
             while let Ok(received) = reader.read_into(&mut buffer, &stop).await {
-                if writer
+                match writer
                     .write(&buffer[..received.bytes], received.address, &stop)
                     .await
-                    .is_ok()
                 {
-                    echoed.fetch_add(1, Ordering::Relaxed);
+                    Ok(_) => {
+                        echoed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        unechoed += 1;
+                        if unechoed == 1 || unechoed.is_power_of_two() {
+                            eprintln!(
+                                "network: {unechoed} datagrams not echoed, the last to {:?}: {error}",
+                                received.address
+                            );
+                        }
+                    }
                 }
             }
         })
