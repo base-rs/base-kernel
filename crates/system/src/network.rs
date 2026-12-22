@@ -37,10 +37,17 @@ const BATCH: usize = 64;
 /// The shard that holds every UDP socket.
 pub const UDP: usize = 0;
 
-/// Frames received from the device, by every shard.
-pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
-/// Frames a shard received for another, and handed on.
-pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
+/// Frames received from the device, by every shard; and those a shard received for another, and handed on. Counted by each shard, under its lock, rather than in an atomic every CPU's polls write, which would pass its cache line between them on every poll.
+pub fn received() -> (u64, u64) {
+    (0..count())
+        .map(|index| {
+            let shard = lock(index);
+            (shard.received, shard.forwarded)
+        })
+        .fold((0, 0), |(received, forwarded), (more, handed)| {
+            (received + more, forwarded + handed)
+        })
+}
 
 /// Whether the device may complete checksums and cut TCP segments (`offload=`), as set up.
 static OFFLOAD: AtomicBool = AtomicBool::new(true);
@@ -186,6 +193,9 @@ pub struct Shard {
     transmit_waiters: Vec<Waker>,
     /// Tasks made ready, to wake once the lock is released.
     woken: Vec<Waker>,
+    /// Frames received from the device, and those handed on to other shards (see `received`).
+    received: u64,
+    forwarded: u64,
 }
 
 /// A frame a shard received for others, with where it goes, and whether its checksum needs no verifying.
@@ -227,6 +237,8 @@ fn shard(
         interrupted: false,
         transmit_waiters: Vec::new(),
         woken: Vec::new(),
+        received: 0,
+        forwarded: 0,
     })
 }
 
@@ -628,15 +640,20 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
 
 /// For shard `index`'s owner: poll it (see `Shard::poll`), then hand the frames it received for other shards to them, adding the readers they woke to `wakers`; shard 0's first resets the device, if it has asked. Returns whether frames arrived.
 pub fn poll(index: usize, wakers: &mut Vec<Waker>) -> bool {
+    // Read before it is taken, so that polls do not take its cache line from the CPUs that read it while it is clear, as it nearly always is.
     if index == 0
+        && ATTENTION.load(Ordering::Relaxed)
         && ATTENTION.swap(false, Ordering::AcqRel)
         && crate::drivers::net::reset_requested()
     {
         let _ = reset_device("the device asked");
     }
     let mut forwards = Vec::new();
-    let received = with(index, |shard| shard.poll(wakers, &mut forwards));
-    FORWARDED.fetch_add(forwards.len() as u64, Ordering::Relaxed);
+    let received = with(index, |shard| {
+        let received = shard.poll(wakers, &mut forwards);
+        shard.forwarded += forwards.len() as u64;
+        received
+    });
     for (steering, frame, verified) in forwards {
         forward(index, steering, &frame, verified, wakers);
     }
@@ -873,7 +890,7 @@ impl Shard {
             stack.poll(now, &mut Sink(Some(&mut device.transmitter())));
         }
         device.flush();
-        RECEIVED.fetch_add(received as u64, Ordering::Relaxed);
+        self.received += received as u64;
         received > 0
     }
 
