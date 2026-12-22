@@ -345,7 +345,8 @@ impl Transmitter<'_> {
         each!(self, transmitter => transmitter.send(write))
     }
 
-    /// Transmit a TCP frame whose payload's fragments the device reads where they are, as `FrameSink::send_gathered` asks: `None` if this device does not, or not this frame, for the caller to copy it. Only for a device that `completes_checksums`.
+    /// Transmit a TCP frame whose payload's fragments the device reads where they are, as `FrameSink::send_gathered` asks: `None` if this device does not, or not this frame, for the caller to copy it. Only for a device that `completes_checksums`. Only gVNIC's do; without it, every frame is copied.
+    #[cfg_attr(not(feature = "gvnic"), allow(unused_variables))]
     pub fn send_gathered(
         &mut self,
         segmentation: Option<base_kernel_net::Segmentation>,
