@@ -33,6 +33,8 @@ virtio-net = ["base-kernel-system/virtio-net"]
 virtio-modern = ["base-kernel-system/virtio-modern"]
 virtio-legacy = ["base-kernel-system/virtio-legacy"]
 gvnic = ["base-kernel-system/gvnic"]
+# The sampling profiler (see `base-kernel-system`'s `profile`), which `examples/bench.rs` serves.
+profiler = ["base-kernel-system/profiler"]
 # Platforms, as `base-kernel-system` defines them.
 platform-qemu = ["ipv4", "base-kernel-system/platform-qemu"]
 platform-firecracker = ["ipv4", "base-kernel-system/platform-firecracker"]

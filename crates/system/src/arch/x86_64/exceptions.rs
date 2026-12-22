@@ -17,6 +17,7 @@ exception_stub_1:
     push 0
     push 1
     jmp exception_common
+    .global exception_stub_2
 exception_stub_2:
     push 0
     push 2
@@ -204,6 +205,50 @@ exception_stubs:
     .quad exception_stub_29
     .quad exception_stub_30
     .quad exception_stub_31
+    .popsection
+    "#
+);
+
+#[cfg(feature = "profiler")]
+core::arch::global_asm!(
+    r#"
+    .pushsection .text.exceptions, "ax"
+    # A non-maskable interrupt, on its own stack: the profiler's, if `profile_nmi` takes it, which interrupts any code, so that every register it may change is kept, the SSE state too (the kernel enables no other); otherwise, as the exception it is.
+    .global nmi_entry
+nmi_entry:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    mov rdi, [rsp + 72]
+    push rbp
+    mov rbp, rsp
+    sub rsp, 512
+    and rsp, -16
+    fxsave [rsp]
+    # The direction the calling convention has, which the interrupted code, as a backward copy, may have reversed; `iretq` restores its flags.
+    cld
+    call profile_nmi
+    fxrstor [rsp]
+    mov rsp, rbp
+    pop rbp
+    test al, al
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    jz exception_stub_2
+    iretq
     .popsection
     "#
 );
@@ -408,11 +453,11 @@ pub fn init() {
     unsafe {
         let idt = &mut *IDT.get();
         for (vector, (entry, &stub)) in idt.iter_mut().zip(exception_stubs.iter()).enumerate() {
-            // Faults that may come from a broken stack run on the CPU's fault stack: non-maskable interrupt, double fault, page fault, machine check.
-            let stack = if matches!(vector, 2 | 8 | 14 | 18) {
-                super::gdt::FAULT_STACK
-            } else {
-                0
+            // Faults that may come from a broken stack run on the CPU's fault stack: double fault, page fault, machine check; and a non-maskable interrupt on a stack of its own, as it may arrive while a fault runs on that one.
+            let stack = match vector {
+                2 => super::gdt::NMI_STACK,
+                8 | 14 | 18 => super::gdt::FAULT_STACK,
+                _ => 0,
             };
             *entry = gate(stub, stack);
         }
@@ -425,6 +470,14 @@ pub fn init() {
         for index in 0..crate::interrupt::DEVICE_VECTORS {
             let stub = device_interrupt_stubs as *const () as u64 + 16 * index as u64;
             idt[usize::from(crate::interrupt::FIRST_DEVICE_VECTOR) + index] = gate(stub, interrupt);
+        }
+        // With the profiler, non-maskable interrupts may be its samples.
+        #[cfg(feature = "profiler")]
+        {
+            unsafe extern "C" {
+                fn nmi_entry();
+            }
+            idt[2] = gate(nmi_entry as *const () as u64, super::gdt::NMI_STACK);
         }
         idt[usize::from(super::apic::SPURIOUS_VECTOR)] = gate(
             spurious_interrupt as *const () as u64,

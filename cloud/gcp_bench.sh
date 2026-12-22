@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
+# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
+# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; Linux's servers are not profiled. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact
-usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
+dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile=""
+usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
 	--keep) keep=yes ;;
 	--sweep) sweep=yes ;;
-	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement)
+	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement | --profile)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		case "$1" in
 		--machine-type) machine="$2" ;;
@@ -22,6 +22,7 @@ while [ $# -gt 0 ]; do
 		--seconds) seconds="$2" ;;
 		--scheduler) scheduler="$2" ;;
 		--placement) placement="$2" ;;
+		--profile) profile="$2" ;;
 		--bucket) bucket="gs://${2#gs://}" bucket="${bucket%/}" ;;
 		esac
 		shift
@@ -34,6 +35,7 @@ if [ -n "$sweep" ]; then
 	exec cloud/gcp.sh --sweep ${dry:+--dry-run} ${bucket:+--bucket "$bucket"}
 fi
 [ "$seconds" -gt 0 ] 2>/dev/null || { echo "$usage" >&2; exit 2; }
+[ -z "$profile" ] || [ "$profile" -gt 0 ] 2>/dev/null || { echo "$usage" >&2; exit 2; }
 [ -n "$order" ] || { echo "$usage" >&2; exit 2; }
 case "$placement" in
 compact | none) ;;
@@ -106,11 +108,17 @@ cleanup() {
 trap cleanup EXIT
 
 # The servers, for our kernel, as a disk image, and for Linux, as a program; the echo client; and oha.
-cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce --example bench
+# With the profiler, line tables too, which name the samples' functions, inlined ones included, and change no code.
+if [ -n "$profile" ]; then
+	CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce,profiler --example bench
+else
+	cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce --example bench
+fi
+cp "$target/x86_64-unknown-hermit/release/examples/bench" "$directory/bench.elf"
 cargo build -q --release -p base-kernel-boot --target x86_64-unknown-uefi
 cargo run -q -p base-kernel-image -- \
 	--loader "$target/x86_64-unknown-uefi/release/base-kernel-boot.efi" \
-	--kernel "$target/x86_64-unknown-hermit/release/examples/bench" \
+	--kernel "$directory/bench.elf" \
 	--command-line "-- both 7" --size 1024 --output "$directory/disk.raw"
 tar --format=oldgnu -Sczf "$directory/image.tar.gz" -C "$directory" disk.raw
 cargo build -q --release --target x86_64-unknown-linux-gnu --example bench
@@ -146,6 +154,12 @@ if [ "$placement" = compact ]; then
 	common+=(--resource-policies="$name" --maintenance-policy=TERMINATE)
 fi
 
+# C4 machines boot from Hyperdisk alone, of 4 GB at least, which our kernel's image, of 1 GB, is grown to; Debian's is larger.
+disk=() small=()
+case "$machine" in
+c4-* | c4d-* | c4a-*) disk=(--boot-disk-type=hyperdisk-balanced) small=(--boot-disk-size=4GB) ;;
+esac
+
 # The client: each server its metadata names in turn, once it answers on both ports, each measurement's result a short line on the serial port, and a line when the round is done.
 cat >"$directory/client.sh" <<EOF
 #!/bin/bash
@@ -159,6 +173,17 @@ seconds=$seconds
 metadata=http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-server
 # How long the server's CPUs have been idle, from its HTTP port, before and after each measurement, so that its busy CPUs through it are known.
 cpu() { curl -fs --max-time 5 "http://\$1:8/cpu" || echo '{}'; }
+# With --profile, our kernel's measurements profiled: begun before the CPUs' first sample, and ended after their last, its most sampled addresses said, each on a line of its own, and the rest's count.
+profile_rate=$profile
+profile_start() {
+	[ -n "\$profile_rate" ] && [ "\$2" = base-kernel ] || return 0
+	curl -fs --max-time 5 "http://\$1:8/profile/start?rate=\$profile_rate" >/dev/null || echo "bench: the profile of \$3 could not start"
+}
+profile_stop() {
+	[ -n "\$profile_rate" ] && [ "\$2" = base-kernel ] || return 0
+	curl -fs --max-time 30 "http://\$1:8/profile/stop" >/tmp/profile.txt || { echo "bench: the profile of \$4 could not end"; return 0; }
+	awk -v prefix="bench-profile \$3 \$4" '!/^0x/ { print prefix, \$0; next } ++listed <= 1500 { print prefix, \$0; next } { others += \$2 } END { print prefix, "others", others + 0 }' /tmp/profile.txt
+}
 # Each result, its fields alone, on a line of its own.
 result() {
 	local fields
@@ -188,15 +213,19 @@ while true; do
 		set -- \$case
 		# Warmed up first, and then measured alone, so that the warming up is outside the CPUs' sample, as for HTTP; the measuring client's own starting and connecting are in it, a little of it, for either kernel.
 		echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 3 >/dev/null 2>&1
+		profile_start "\$address" "\$guest" "echo \${1}x\${2}"
 		before=\$(cpu "\$address")
 		output=\$(echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 "\$seconds" 2>&1 | tail -1)
 		after=\$(cpu "\$address")
+		profile_stop "\$address" "\$guest" "\$round" "echo-\${1}x\${2}"
 		result "\$round" "\$guest" echo "\${1}x\${2}" "import json, sys; r = json.loads(sys.argv[1]); c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us'], 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / r['requests_per_second']}))" "\$output" "\$before" "\$after"
 	done
 	oha --no-tui --output-format json -c 64 -z 3s "http://\$address:8/" >/dev/null 2>&1
+	profile_start "\$address" "\$guest" "http 64"
 	before=\$(cpu "\$address")
 	oha --no-tui --output-format json -c 64 -z "\${seconds}s" "http://\$address:8/" >/tmp/oha.json 2>&1
 	after=\$(cpu "\$address")
+	profile_stop "\$address" "\$guest" "\$round" http-64
 	result "\$round" "\$guest" http 64 "import json, sys; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; rate = r['summary']['requestsPerSec']; print(json.dumps({'requests_per_second': rate, 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / rate}))" "" "\$before" "\$after"
 	echo "bench-round-done \$round"
 	measured=\$round
@@ -217,12 +246,18 @@ instances+=("$name-client")
 cloud gcloud compute instances create "$name-client" "${common[@]/--max-run-duration=30m/--max-run-duration=$((10 + 16 * rounds))m}" --machine-type="$client" \
 	--image-family=debian-13 --image-project=debian-cloud --metadata-from-file=startup-script="$directory/client.sh"
 
-# Read the client's serial output, until `pattern` appears in it, for up to `seconds`: `wait_for PATTERN SECONDS`.
+# Read the client's serial output, until `pattern` appears in it, for up to `seconds`: `wait_for PATTERN SECONDS`. Read on from where the last read ended, as gcloud says, and kept whole here, since GCE keeps only the last megabyte, which profiles may outgrow.
 serial="$directory/client.serial.log"
+: >"$serial"
+offset=0
 wait_for() {
-	local deadline=$((SECONDS + $2))
+	local deadline=$((SECONDS + $2)) next
 	while [ "$SECONDS" -lt "$deadline" ]; do
-		gcloud compute instances get-serial-port-output "$name-client" --zone="$zone" >"$serial" 2>/dev/null || true
+		# As JSON, its contents exactly and where they end, since gcloud's text ends each read with a newline of its own, which would split a line a read ended within.
+		if gcloud compute instances get-serial-port-output "$name-client" --zone="$zone" --start="$offset" --format=json >"$directory/serial.json" 2>/dev/null &&
+			next=$(python3 -I -c 'import json, sys; read = json.load(open(sys.argv[1])); end = read["next"]; open(sys.argv[2], "a", errors="replace").write(read.get("contents", "")); print(end)' "$directory/serial.json" "$serial"); then
+			offset=$next
+		fi
 		grep -aq "$1" "$serial" && return 0
 		sleep 10
 	done
@@ -236,10 +271,10 @@ for guest in $order; do
 	instances+=("$server")
 	case "$guest" in
 	base-kernel)
-		cloud gcloud compute instances create "$server" "${common[@]}" --machine-type="$machine" --image="$name" --no-shielded-secure-boot
+		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" "${small[@]}" --machine-type="$machine" --image="$name" --no-shielded-secure-boot ${profile:+--performance-monitoring-unit=architectural}
 		;;
 	linux)
-		cloud gcloud compute instances create "$server" "${common[@]}" --machine-type="$machine" \
+		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" --machine-type="$machine" \
 			--image-family=debian-13 --image-project=debian-cloud --metadata-from-file=startup-script="$directory/linux.sh"
 		;;
 	esac
@@ -269,7 +304,9 @@ cloud gcloud compute instances add-metadata "$name-client" --zone="$zone" --meta
 
 mkdir -p "$results"
 grep -a "^bench-result " "$serial" | tr -d '\r' >"$results/$name.results" || true
-python3 -I - "$results/$name.results" "$results/$name.json" "$machine" "$client" <<'EOF'
+# The table's status, a failed measurement's 1, kept until the profiles are named too.
+status=0
+python3 -I - "$results/$name.results" "$results/$name.json" "$machine" "$client" <<'EOF' || status=$?
 import json, sys
 
 rows = []
@@ -303,3 +340,18 @@ for row in rows:
 sys.exit(1 if not rows or any("error" in row for row in rows) else 0)
 EOF
 echo "cloud/gcp_bench.sh: results in $results/$name.json" >&2
+# Each profile, as the client said it, named with the ELF.
+if [ -n "$profile" ]; then
+	cp "$directory/bench.elf" "$results/$name.elf"
+	grep -a "^bench-profile " "$serial" | tr -d '\r' | while read -r _ round measurement line; do
+		echo "$line" >>"$results/$name-$round-$measurement.profile"
+	done
+	for file in "$results/$name"-*.profile; do
+		[ -e "$file" ] || continue
+		python3 -I bench/profile.py "$results/$name.elf" "$file" >"${file%.profile}.profile.txt" 2>&1 || true
+		echo "--- ${file##*/}"
+		sed -n '1,/^By symbol/p' "${file%.profile}.profile.txt" | head -24
+	done
+	echo "cloud/gcp_bench.sh: profiles in $results/$name-*.profile.txt" >&2
+fi
+exit "$status"
