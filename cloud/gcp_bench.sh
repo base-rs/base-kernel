@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
+# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
@@ -157,10 +157,12 @@ ulimit -n 65536
 workers=\$(nproc)
 seconds=$seconds
 metadata=http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-server
+# How long the server's CPUs have been idle, from its HTTP port, before and after each measurement, so that its busy CPUs through it are known.
+cpu() { curl -fs --max-time 5 "http://\$1:8/cpu" || echo '{}'; }
 # Each result, its fields alone, on a line of its own.
 result() {
 	local fields
-	fields=\$(python3 -c "\$5" "\${6:-}" 2>&1) || fields="failed: \$(tail -1 <<<"\$fields") \${6:0:100}"
+	fields=\$(python3 -c "\$5" "\${6:-}" "\${7:-}" "\${8:-}" 2>&1) || fields="failed: \$(tail -1 <<<"\$fields") \${6:0:100}"
 	echo "bench-result \$1 \$2 \$3 \$4 \$(tr -d '\n' <<<"\${fields:0:300}")"
 }
 measured=""
@@ -184,12 +186,18 @@ while true; do
 	result "\$round" "\$guest" ping 200 "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 100, times; print(json.dumps({'p50_us': times[len(times) // 2], 'p99_us': times[len(times) * 99 // 100]}))"
 	for case in "1 64" "64 64" "1 65536" "8 65536"; do
 		set -- \$case
-		output=\$(echo-client client "\$address:7" "\$workers" "\$1" "\$2" 3 "\$seconds" 2>&1 | tail -1)
-		result "\$round" "\$guest" echo "\${1}x\${2}" "import json, sys; r = json.loads(sys.argv[1]); print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us']}))" "\$output"
+		# Warmed up first, and then measured alone, so that the warming up is outside the CPUs' sample, as for HTTP; the measuring client's own starting and connecting are in it, a little of it, for either kernel.
+		echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 3 >/dev/null 2>&1
+		before=\$(cpu "\$address")
+		output=\$(echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 "\$seconds" 2>&1 | tail -1)
+		after=\$(cpu "\$address")
+		result "\$round" "\$guest" echo "\${1}x\${2}" "import json, sys; r = json.loads(sys.argv[1]); c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us'], 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / r['requests_per_second']}))" "\$output" "\$before" "\$after"
 	done
 	oha --no-tui --output-format json -c 64 -z 3s "http://\$address:8/" >/dev/null 2>&1
+	before=\$(cpu "\$address")
 	oha --no-tui --output-format json -c 64 -z "\${seconds}s" "http://\$address:8/" >/tmp/oha.json 2>&1
-	result "\$round" "\$guest" http 64 "import json; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; print(json.dumps({'requests_per_second': r['summary']['requestsPerSec'], 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6}))"
+	after=\$(cpu "\$address")
+	result "\$round" "\$guest" http 64 "import json, sys; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; rate = r['summary']['requestsPerSec']; print(json.dumps({'requests_per_second': rate, 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / rate}))" "" "\$before" "\$after"
 	echo "bench-round-done \$round"
 	measured=\$round
 done
@@ -199,6 +207,8 @@ cat >"$directory/linux.sh" <<EOF
 #!/bin/bash
 gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/local/bin/bench
 ulimit -n 65536
+# How Linux idles, which its idle time counts: whether it polls before halting. Said to the script's output, which GCE's runner puts on the serial port, as it does not what is written to the port itself.
+echo "bench-linux: cpuidle driver \$(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null), governor \$(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null)"
 nohup /usr/local/bin/bench both 7 >/dev/ttyS0 2>&1 &
 EOF
 # The client lasts the run: 10 minutes, and 16 a round at most.
@@ -269,7 +279,8 @@ for line in open(sys.argv[1]):
         result = json.loads(output)
         row = {"round": int(round_), "guest": guest, "test": test, "case": case,
                "requests_per_second": result.get("requests_per_second"),
-               "p50_us": float(result["p50_us"]), "p99_us": float(result["p99_us"])}
+               "p50_us": float(result["p50_us"]), "p99_us": float(result["p99_us"]),
+               "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us")}
         if test == "echo":
             row["megabytes_per_second"] = row["requests_per_second"] * int(case.split("x")[1]) / 1e6
     except (ValueError, KeyError, TypeError, IndexError):
@@ -279,7 +290,7 @@ for line in open(sys.argv[1]):
                "error": line.strip()[:200]}
     rows.append(row)
 json.dump({"server": sys.argv[3], "client": sys.argv[4], "rows": rows}, open(sys.argv[2], "w"), indent=2)
-print(f"{'round':5} {'guest':12} {'test':5} {'case':10} {'requests/s':>12} {'MB/s':>9} {'p50 µs':>9} {'p99 µs':>9}")
+print(f"{'round':5} {'guest':12} {'test':5} {'case':10} {'requests/s':>12} {'MB/s':>9} {'p50 µs':>9} {'p99 µs':>9} {'busy CPUs':>9} {'CPU µs/req':>10}")
 for row in rows:
     head = f"{row['round']!s:5} {row['guest']:12} {row['test']:5} {row['case']:10}"
     if "error" in row:
@@ -287,7 +298,8 @@ for row in rows:
         continue
     rate = f"{row['requests_per_second']:12.0f}" if row["requests_per_second"] is not None else f"{'':12}"
     megabytes = f"{row['megabytes_per_second']:9.1f}" if "megabytes_per_second" in row else f"{'':9}"
-    print(f"{head} {rate} {megabytes} {row['p50_us']:9.0f} {row['p99_us']:9.0f}")
+    cpu = f" {row['busy_cpus']:9.2f} {row['cpu_us']:10.2f}" if row.get("cpu_us") is not None else ""
+    print(f"{head} {rate} {megabytes} {row['p50_us']:9.0f} {row['p99_us']:9.0f}{cpu}")
 sys.exit(1 if not rows or any("error" in row for row in rows) else 0)
 EOF
 echo "cloud/gcp_bench.sh: results in $results/$name.json" >&2

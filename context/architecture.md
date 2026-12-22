@@ -401,6 +401,19 @@ A run's rounds then still differed by as much as twice, for a lone connection, a
 
 Its two rounds' throughputs agree within 3% in every test, which they had not before, though ping, and bulk's p99, vary more: a lone connection's exchanges are 17% faster than Linux's, with a median 7 µs shorter; 64 connections' 6% faster; bulk over one connection 15%; and bulk over 8, and HTTP, level, where the client's 16 Gbps bounds all three in bulk, about 1,950 MB/s, and its load generators probably bound HTTP. The servers' own limits are still beyond what this client shows. Linux's median ping here falls between our two rounds', so ping no longer suggests a cost of each packet on its side, as it seemed to before: only the lone connection's 7 µs remain to explain, the moderation of gVNIC's interrupts by Linux's driver being one hypothesis still, to be tried with it off. Each instance's physical host, which GCE gives one under a placement policy, is kept beside the results, to show how near they were.
 
+So that the servers can be compared where the client bounds them, each CPU now counts the time its idle loop waits for work, polling or halted (`cpu::idle_nanoseconds`), and the bench example answers `GET /cpu` on its HTTP port with it, or, on Linux, with `/proc/stat`'s idle and I/O-waiting time, which also counts its idle polling as idle; the client asks before and after each measurement, which gives the server's busy CPUs through it, and its CPU time a request. A CPU's wait in progress when it is sampled counts to the sample, as Linux's does, and echo is warmed up apart from the measurement it samples, as HTTP is; Linux's steal time is reported too. A run in us-central1-b, whose zone a had no c3-standard-4 to place beside the client, of four rounds, our kernel and Linux twice each, in turn; CPU time a request, and busy CPUs:
+
+| Test | base-kernel, rounds 1 and 3 | Linux, rounds 2 and 4 |
+|---|---|---|
+| ping, 200 10 ms apart | p50 54 µs, 52 µs | 68 µs, 62 µs |
+| echo, 1 connection, 64 B | 22,275 and 22,082 requests/s; 3.1 µs a request, 0.07 CPUs | 19,287 and 19,639; 8.6 µs and 7.5 µs, 0.17 and 0.15 |
+| echo, 64 connections, 64 B | 459,679 and 465,767; 6.2 µs and 6.0 µs, 2.84 and 2.81 CPUs | 456,610 and 458,009; 7.5 µs and 7.7 µs, 3.44 and 3.51 |
+| echo, 1 connection, 64 KiB | 583 and 587 MB/s; 30 µs, 0.27 CPUs | 489 and 479 MB/s; 41 µs and 40 µs, 0.31 and 0.29 |
+| echo, 8 connections, 64 KiB | 1,926 and 1,955 MB/s; 47 µs, 1.39 and 1.41 CPUs | 1,952 and 1,918 MB/s; 60 µs and 61 µs, 1.79 |
+| HTTP, 64 connections | 477,855 and 480,125 requests/s; 5.9 µs and 5.8 µs, 2.83 and 2.81 CPUs | 474,374 and 472,468; 7.0 µs and 6.9 µs, 3.32 and 3.25 |
+
+Our kernel's two rounds agree within a few percent, a lone connection's too, and Linux's in the loaded cases, though its lone connection's differ by 14%; its steal time was none. Where the client bounds both, our kernel does the same work with 15% to 26% less CPU: 20% less a request with 64 connections, 15% less for HTTP, 22% less a byte in bulk over 8 connections, and 26% over one; a lone connection's exchanges are 14% more a second, and take well under half the CPU each, though at a sixth of a CPU Debian's own daemons may be some of Linux's, where our kernel runs nothing else. With 64 connections it kept more than one of its 4 CPUs free, where Linux kept half of one. Where Linux's kernel spends the difference is still to be found, as is how far each goes before its CPUs are all busy, which this client cannot show; and how Linux idles on GCE, whether it polls first, which its idle time counts, is said in the Linux server's serial output from the next run on.
+
 ## Testing
 
 - `base-kernel-net` on the host: unit tests per protocol, recorded packet traces replayed through the TCP state machine, and fuzzing of every parser.

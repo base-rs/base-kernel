@@ -9,7 +9,7 @@ use crate::thread::scheduler::Queue;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
-use core::sync::atomic::{AtomicU8, AtomicU64};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
 pub struct Cpu {
@@ -31,6 +31,9 @@ pub struct Cpu {
     pub(crate) interrupted: AtomicU64,
     /// Device vectors that run kernel handlers, which the idle loop acknowledges after running them, rather than their stubs.
     pub(crate) late_eoi: AtomicU64,
+    /// The time the idle loop has spent waiting for work, polling or halted, in nanoseconds, to the end of its last wait: what of the CPU no thread or device used; and when the wait it is in began, or 0 while it is not waiting. Written by this CPU alone.
+    pub(crate) idle_nanoseconds: AtomicU64,
+    pub(crate) idle_since: AtomicU64,
     /// The thread to wake, or handler to run, for each device vector.
     pub(crate) interrupt_threads:
         Mutex<[Option<crate::interrupt::Target>; crate::interrupt::DEVICE_VECTORS]>,
@@ -61,6 +64,8 @@ pub fn init(apic_ids: Vec<u32>) {
                 interrupts: AtomicU64::new(0),
                 interrupted: AtomicU64::new(0),
                 late_eoi: AtomicU64::new(0),
+                idle_nanoseconds: AtomicU64::new(0),
+                idle_since: AtomicU64::new(0),
                 interrupt_threads: Mutex::new([const { None }; crate::interrupt::DEVICE_VECTORS]),
             })
             .collect()
@@ -69,6 +74,57 @@ pub fn init(apic_ids: Vec<u32>) {
 
 pub fn all() -> &'static [Cpu] {
     CPUS.get().map_or(&[], |cpus| cpus)
+}
+
+/// `Cpu::idle_since` while a wait's time is being counted.
+const ENDING: u64 = u64::MAX;
+
+/// The time every CPU's idle loop has spent waiting for work, polling or halted, in nanoseconds, all told, to now, the waits they are in included, as Linux's `/proc/stat` counts them: with `count` and the monotonic clock, how busy the CPUs were over a while.
+pub fn idle_nanoseconds() -> u64 {
+    all().iter().map(Cpu::idle_nanoseconds).sum()
+}
+
+impl Cpu {
+    /// The time its idle loop has spent waiting, to now: its waits ended, and the one it is in, read so that they agree, as a wait that ends or begins meanwhile, or is ending, is read again.
+    fn idle_nanoseconds(&self) -> u64 {
+        loop {
+            let since = self.idle_since.load(Ordering::Acquire);
+            if since == ENDING {
+                core::hint::spin_loop();
+                continue;
+            }
+            let ended = self.idle_nanoseconds.load(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
+            if self.idle_since.load(Ordering::Relaxed) == since {
+                let waiting = if since == 0 {
+                    0
+                } else {
+                    crate::time::monotonic_nanoseconds().saturating_sub(since)
+                };
+                return ended + waiting;
+            }
+        }
+    }
+
+    /// Begin a wait for work, at `now`, and return it.
+    pub(crate) fn begin_idle(&self) -> u64 {
+        let now = crate::time::monotonic_nanoseconds().max(1);
+        self.idle_since.store(now, Ordering::Release);
+        now
+    }
+
+    /// End the wait begun at `since`: its time counted, and the CPU no longer waiting; marked as ending first, so that a reader never takes the new count with the wait's start.
+    pub(crate) fn end_idle(&self, since: u64) {
+        let waited = crate::time::monotonic_nanoseconds().saturating_sub(since);
+        self.idle_since.store(ENDING, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Release);
+        // Only this CPU writes either, so a load and a store do.
+        self.idle_nanoseconds.store(
+            self.idle_nanoseconds.load(Ordering::Relaxed) + waited,
+            Ordering::Release,
+        );
+        self.idle_since.store(0, Ordering::Release);
+    }
 }
 
 pub fn count() -> usize {
