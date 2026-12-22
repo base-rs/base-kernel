@@ -413,6 +413,7 @@ impl Transmitter<'_> {
             segmentation.size,
             segmentation.start,
             segmentation.offset,
+            segmentation.ipv6,
             write,
         )
     }

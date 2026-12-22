@@ -587,7 +587,7 @@ fn hands_the_device_bursts_to_cut() {
     let sum = 0x1234u16;
     assert!(
         pair.transmitter()
-            .send_segmented(54, 1400, 34, 16, |buffer| {
+            .send_segmented(54, 1400, 34, 16, false, |buffer| {
                 for (index, byte) in buffer[..length].iter_mut().enumerate() {
                     *byte = index as u8;
                 }
@@ -617,7 +617,7 @@ fn hands_the_device_bursts_to_cut() {
     let mut bursts = 0;
     while pair
         .transmitter()
-        .send_segmented(54, 1400, 34, 16, |_| Some(3000))
+        .send_segmented(54, 1400, 34, 16, false, |_| Some(3000))
     {
         bursts += 1;
     }
@@ -633,11 +633,11 @@ fn hands_the_device_bursts_to_cut() {
     pair.reclaim();
     assert!(
         pair.transmitter()
-            .send_segmented(54, 1400, 34, 16, |_| None)
+            .send_segmented(54, 1400, 34, 16, false, |_| None)
     );
     assert!(
         pair.transmitter()
-            .send_segmented(54, 1400, 65_536, 0, |_| Some(70_000))
+            .send_segmented(54, 1400, 65_536, 0, false, |_| Some(70_000))
     );
     pair.flush();
     let state = model.state();
