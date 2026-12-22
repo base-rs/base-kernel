@@ -496,6 +496,19 @@ fn gives_up_on_a_reset_that_never_completes() {
 }
 
 #[test]
+fn does_not_start_again_when_the_device_is_not_reset() {
+    for revision in [0, 1] {
+        let model = device(Descriptor::default());
+        let description = start(model.clone(), revision, 5, 1).unwrap().description;
+        model.state().stuck = true;
+        assert_eq!(
+            crate::restart(model.clone(), revision, 5, 1, &description).err(),
+            Some(Error::NotReset)
+        );
+    }
+}
+
+#[test]
 fn refuses_a_counter_the_device_does_not_have() {
     let model = device(Descriptor::default());
     model.state().counter_offset = 4;
@@ -727,6 +740,14 @@ fn says_why_it_cannot_be_used() {
             },
             "the device named doorbell 0x400, beyond its BAR's 0x400",
         ),
+        (
+            Error::Changed,
+            "the device came back from its reset with another format, MTU, MAC address or number of queue pairs",
+        ),
+        (
+            Error::NotReset,
+            "the device did not say in time that it was reset, so may still reach its memory",
+        ),
     ];
     for (error, message) in messages {
         assert_eq!(format!("{error}"), message);
@@ -750,4 +771,63 @@ fn keeps_within_its_memory() {
     // SAFETY: The array outlives the memory's use.
     let memory = unsafe { Memory::new(bytes.as_mut_ptr(), 0x1000, 16) };
     memory.part(12, 8);
+}
+
+#[test]
+fn starts_again_when_the_device_asks_to_be_reset() {
+    for revision in [0, 1] {
+        let model = device(Descriptor::default());
+        let gvnic = start(model.clone(), revision, 5, 2).unwrap();
+        assert!(!crate::reset_requested(crate::status(&model)));
+        model.state().reset_requested = true;
+        assert!(crate::reset_requested(crate::status(&model)));
+        let sent = model.state().sent.len();
+        let description = gvnic.description.clone();
+        drop(gvnic);
+        let mut gvnic = crate::restart(model.clone(), revision, 5, 2, &description).unwrap();
+        assert!(
+            !crate::reset_requested(crate::status(&model)),
+            "the reset answers the request"
+        );
+        // New queues, which carry frames as the first did.
+        assert_eq!(gvnic.pairs.len(), 2);
+        let pair = &mut gvnic.pairs[0];
+        assert!(pair.transmitter().send(|_| Some(60)));
+        pair.flush();
+        assert_eq!(model.state().sent.len(), sent + 1);
+    }
+}
+
+#[test]
+fn refuses_a_device_that_comes_back_otherwise() {
+    for revision in [0, 1] {
+        let model = device(Descriptor::default());
+        let description = start(model.clone(), revision, 5, 2).unwrap().description;
+        // Another MTU.
+        model.state().descriptor = Descriptor {
+            mtu: 1400,
+            ..Descriptor::default()
+        }
+        .bytes();
+        assert_eq!(
+            crate::restart(model.clone(), revision, 5, 2, &description).err(),
+            Some(Error::Changed)
+        );
+        assert!(model.state().reset, "reset again, reaching nothing");
+        // As it was, but with fewer queue pairs than the network has shards.
+        model.state().descriptor = Descriptor::default().bytes();
+        assert_eq!(
+            crate::restart(model.clone(), revision, 3, 2, &description).err(),
+            Some(Error::Changed)
+        );
+        // Reset, but failing to set up after.
+        model
+            .state()
+            .failures
+            .insert(admin::DESCRIBE_DEVICE, 0xFFFF_FFFF);
+        assert!(matches!(
+            crate::restart(model.clone(), revision, 5, 2, &description),
+            Err(Error::Failed { .. })
+        ));
+    }
 }

@@ -523,8 +523,76 @@ fn configure(from: usize, number: u64, lease: Option<Lease>) {
     *current = (number, lease);
 }
 
-/// For shard `index`'s owner: poll it (see `Shard::poll`), then hand the frames it received for other shards to them, adding the readers they woke to `wakers`. Returns whether frames arrived.
+/// Whether the device has raised its management interrupt since shard 0's owner last looked; and that owner, to wake when it does.
+static ATTENTION: AtomicBool = AtomicBool::new(false);
+static MANAGER: Mutex<Option<Arc<Thread>>> = Mutex::new(None);
+
+/// From the device's management interrupt, on the boot CPU with interrupts off: have shard 0's owner look at the device, which may ask to be reset. Its lock is only tried, as an interrupt may come while it is held.
+#[cfg(feature = "gvnic")]
+pub(crate) fn attend() {
+    ATTENTION.store(true, Ordering::Release);
+    if let Some(manager) = MANAGER.try_lock()
+        && let Some(owner) = manager.as_ref()
+    {
+        scheduler::unpark(owner);
+    }
+}
+
+/// Reset the network device and set it up again, as it asks or as a test does, with every shard held: each shard's queue pair replaced by a new one, its interrupts routed as the old one's were; then each shard's senders waiting for room are woken, and its owner, to poll the new pair, arm its interrupts, and retry connections that found the old one full. Connections carry on, what was in flight lost, which TCP sends again; each pair's counts start again from nothing. Every shard's network work waits meanwhile, for seconds if the device is slow to reset or set up. If the device cannot be set up again, the shards have no pair, and their frames go nowhere, until it asks to be reset again.
+pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
+    // A device that cannot be reset keeps its queue pairs.
+    if !crate::drivers::net::resettable() {
+        return Err(alloc::string::String::from(
+            "the network device cannot be reset",
+        ));
+    }
+    kprintln!("base-kernel: network: resetting the device: {why}");
+    let mut wakers = Vec::new();
+    let mut owners = Vec::new();
+    let result = {
+        // Every shard, in order, as no holder of one waits for another.
+        let mut shards: Vec<MutexGuard<'static, Shard>> = (0..count()).map(lock).collect();
+        let old: Vec<_> = shards.iter_mut().map(|shard| shard.device.take()).collect();
+        let result = crate::drivers::net::restart().map(|pairs| {
+            for (shard, pair) in shards.iter_mut().zip(pairs) {
+                if let Some(registration) = &shard.registration
+                    && let Err(message) =
+                        pair.route_interrupts(registration.apic_id, registration.vector)
+                {
+                    kprintln!(
+                        "base-kernel: network: shard {}'s interrupts cannot be routed: {message}",
+                        shard.index
+                    );
+                }
+                shard.device = Some(pair);
+            }
+        });
+        // Whether or not the device is set up again: without a pair, senders find room, their frames going nowhere.
+        for shard in shards.iter_mut() {
+            wakers.append(&mut shard.transmit_waiters);
+            owners.extend(shard.owner.clone());
+        }
+        drop(old);
+        result
+    };
+    wake(&mut wakers);
+    for owner in &owners {
+        scheduler::unpark(owner);
+    }
+    if let Err(message) = &result {
+        kprintln!("base-kernel: network: the device could not be set up again: {message}");
+    }
+    result
+}
+
+/// For shard `index`'s owner: poll it (see `Shard::poll`), then hand the frames it received for other shards to them, adding the readers they woke to `wakers`; shard 0's first resets the device, if it has asked. Returns whether frames arrived.
 pub fn poll(index: usize, wakers: &mut Vec<Waker>) -> bool {
+    if index == 0
+        && ATTENTION.swap(false, Ordering::AcqRel)
+        && crate::drivers::net::reset_requested()
+    {
+        let _ = reset_device("the device asked");
+    }
     let mut forwards = Vec::new();
     let received = with(index, |shard| shard.poll(wakers, &mut forwards));
     FORWARDED.fetch_add(forwards.len() as u64, Ordering::Relaxed);
@@ -712,6 +780,10 @@ impl Shard {
         device.route_interrupts(registration.apic_id, registration.vector)?;
         self.registration = Some(registration);
         self.owner = Some(thread::current());
+        // Shard 0's owner looks at the device when it raises its management interrupt.
+        if self.index == 0 {
+            *MANAGER.lock() = Some(thread::current());
+        }
         Ok(())
     }
 

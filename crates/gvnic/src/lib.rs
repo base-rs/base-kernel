@@ -71,6 +71,7 @@ const ADMIN_QUEUE_BASE_LOW: usize = 0x24;
 const ADMIN_QUEUE_LENGTH: usize = 0x28;
 
 /// In `DEVICE_STATUS`: the link is up; and, from a device of revision 1 or later, it has reset.
+const DEVICE_RESET_REQUESTED: u32 = 1 << 1;
 const DEVICE_LINK_UP: u32 = 1 << 2;
 const DEVICE_IS_RESET: u32 = 1 << 4;
 /// In `DRIVER_STATUS`: run the admin queue; reset.
@@ -121,6 +122,10 @@ pub enum Error {
     Unusable(&'static str),
     /// The device named a doorbell at this index, beyond the BAR's doorbells, of which there are this many.
     Doorbell { index: u32, limit: u32 },
+    /// The device did not say in time that it was reset, so it may still reach the memory it was given.
+    NotReset,
+    /// The device came back from a reset other than it was: of another format, MTU or MAC address, or with fewer queue pairs.
+    Changed,
 }
 
 impl core::fmt::Display for Error {
@@ -138,6 +143,12 @@ impl core::fmt::Display for Error {
                 admin::name(command)
             ),
             Error::Unusable(reason) => formatter.write_str(reason),
+            Error::Changed => formatter.write_str(
+                "the device came back from its reset with another format, MTU, MAC address or number of queue pairs",
+            ),
+            Error::NotReset => formatter.write_str(
+                "the device did not say in time that it was reset, so may still reach its memory",
+            ),
             Error::Doorbell { index, limit } => write!(
                 formatter,
                 "the device named doorbell {index:#x}, beyond its BAR's {limit:#x}"
@@ -195,7 +206,9 @@ pub fn start<H: Hardware + Clone>(
         blocks,
         pairs,
     };
-    configure(&hardware, &mut admin, limits).inspect_err(|_| reset(&hardware, revision))
+    configure(&hardware, &mut admin, limits).inspect_err(|_| {
+        reset(&hardware, revision);
+    })
 }
 
 /// What bounds the queue pairs: the device's queues of each kind, its notification blocks, and how many the kernel asks for.
@@ -327,6 +340,41 @@ fn describe<H: Hardware>(hardware: &H, admin: &mut AdminQueue) -> Result<Descrip
     Ok(description)
 }
 
+/// The device at `hardware`'s status register, which says, when it raises its management interrupt, whether it asks to be reset (`reset_requested`), its link is up, or it asks for statistics (Linux's `gve_handle_status`).
+pub fn status<H: Hardware>(hardware: &H) -> u32 {
+    u32::from_be(hardware.read32(DEVICE_STATUS))
+}
+
+/// Whether the device's `status` asks for it to be reset.
+pub fn reset_requested(status: u32) -> bool {
+    status & DEVICE_RESET_REQUESTED != 0
+}
+
+/// Reset the device at `hardware`, so that it reaches none of the memory it was given, and set it up again, as `start` does, with new queues: as Linux's `gve_reset` does when the device asks. The old queue pairs are not to be used after; their memory, unless this fails with `Error::NotReset`, the device reaches no more, whether or not it then sets up.
+///
+/// The device must be as it was, as the network was set up for it: of the format, MTU and MAC address in `previous`, with `pairs` queue pairs; one that comes back otherwise is reset again, and refused (`Error::Changed`).
+pub fn restart<H: Hardware + Clone>(
+    hardware: H,
+    revision: u8,
+    entries: u16,
+    pairs: usize,
+    previous: &Description,
+) -> Result<Gvnic<H>, Error> {
+    if !reset(&hardware, revision) {
+        return Err(Error::NotReset);
+    }
+    let started = start(hardware.clone(), revision, entries, pairs)?;
+    let now = &started.description;
+    if (now.format, now.mtu, now.mac) != (previous.format, previous.mtu, previous.mac)
+        || started.pairs.len() != pairs
+    {
+        drop(started);
+        reset(&hardware, revision);
+        return Err(Error::Changed);
+    }
+    Ok(started)
+}
+
 /// At least `size` bytes of the device's memory, in whole pages.
 pub(crate) fn allocate<H: Hardware>(hardware: &H, size: usize) -> Result<Memory, Error> {
     hardware
@@ -334,8 +382,8 @@ pub(crate) fn allocate<H: Hardware>(hardware: &H, size: usize) -> Result<Memory,
         .ok_or(Error::NoMemory)
 }
 
-/// Reset the device, so that it reaches no memory after, waiting for it to say it has; if it does not in time, there is nothing more to do.
-fn reset<H: Hardware>(hardware: &H, revision: u8) {
+/// Reset the device, so that it reaches no memory after, waiting for it to say it has; returns whether it did in time.
+fn reset<H: Hardware>(hardware: &H, revision: u8) -> bool {
     let done = if revision == 0 {
         hardware.write32(ADMIN_QUEUE_PAGE, 0);
         |hardware: &H| hardware.read32(ADMIN_QUEUE_PAGE) == 0
@@ -345,8 +393,9 @@ fn reset<H: Hardware>(hardware: &H, revision: u8) {
     };
     for _ in 0..POLLS {
         if done(hardware) {
-            return;
+            return true;
         }
         hardware.pause();
     }
+    false
 }

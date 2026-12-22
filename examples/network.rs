@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Bring up the network, answer ARP, neighbor discovery and pings, and echo UDP datagrams and TCP connections on port 7, over IPv4 and IPv6, for a while: `network [SECONDS]` (default 10). The sockets are IPv6 ones bound to `[::]:7`, which take IPv4 too, as a dual-stack server's do.
+//! Bring up the network, answer ARP, neighbor discovery and pings, and echo UDP datagrams and TCP connections on port 7, over IPv4 and IPv6, for a while: `network [SECONDS] [reset=SECONDS]` (default 10), resetting the network device the second SECONDS after starting, if given, as a test of its recovery, which gVNIC's alone supports. The sockets are IPv6 ones bound to `[::]:7`, which take IPv4 too, as a dual-stack server's do.
 //!
 //! Boot with a virtio-net device and an address, for example on the tap device `bktap0` (see the readme):
 //!
@@ -25,6 +25,8 @@ fn main() -> std::io::Result<()> {
         .nth(1)
         .and_then(|argument| argument.parse().ok())
         .unwrap_or(10);
+    let reset_after: Option<u64> =
+        std::env::args().find_map(|argument| argument.strip_prefix("reset=")?.parse().ok());
     let scheduler = Arc::new(base_kernel::scheduler(
         base_kernel::NativeExecutorOptions::default(),
     )?);
@@ -61,13 +63,25 @@ fn main() -> std::io::Result<()> {
             let mut reader = scheduler.socket_packet_reader(&socket).expect("reader");
             let mut writer = scheduler.socket_packet_writer(&socket).expect("writer");
             let mut buffer = vec![0; 2048];
+            // A datagram not echoed is said, the first, and counted, so that a lost echo's side is known.
+            let mut unechoed = 0u64;
             while let Ok(received) = reader.read_into(&mut buffer, &stop).await {
-                if writer
+                match writer
                     .write(&buffer[..received.bytes], received.address, &stop)
                     .await
-                    .is_ok()
                 {
-                    echoed.fetch_add(1, Ordering::Relaxed);
+                    Ok(_) => {
+                        echoed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        unechoed += 1;
+                        if unechoed == 1 || unechoed.is_power_of_two() {
+                            eprintln!(
+                                "network: {unechoed} datagrams not echoed, the last to {:?}: {error}",
+                                received.address
+                            );
+                        }
+                    }
                 }
             }
         })
@@ -166,6 +180,35 @@ fn main() -> std::io::Result<()> {
             }
         }
     };
+    // The device reset, as a test, `reset=` seconds after starting; the task's handle kept to the end, as dropping it would end it.
+    let resetting = match reset_after {
+        Some(after) => {
+            let scheduler = scheduler.clone();
+            Some(
+                scheduler
+                    .clone()
+                    .spawn(async move {
+                        let never = Cancellation::never();
+                        if scheduler
+                            .sleep(Duration::from_secs(after), &never)
+                            .await
+                            .is_ok()
+                        {
+                            match base_kernel_system::network::reset_device("the program asked") {
+                                Ok(()) => println!(
+                                    "network: the device was reset, {after} s after starting."
+                                ),
+                                Err(error) => {
+                                    println!("network: the device could not be reset: {error}")
+                                }
+                            }
+                        }
+                    })
+                    .map_err(std::io::Error::other)?,
+            )
+        }
+        None => None,
+    };
     scheduler.block_on(async {
         let mut elapsed = 0;
         while elapsed < seconds {
@@ -184,6 +227,7 @@ fn main() -> std::io::Result<()> {
         let _ = accept.await;
     });
     report("");
+    drop(resetting);
     scheduler.block_on(scheduler.shutdown());
     Ok(())
 }

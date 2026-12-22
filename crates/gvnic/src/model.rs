@@ -106,6 +106,8 @@ pub struct State {
     pub admin_length: u16,
     pub driver_status: u32,
     pub reset: bool,
+    /// Whether the device asks to be reset, until it is.
+    pub reset_requested: bool,
     pub made: u32,
     pub finished: u32,
     /// Pauses until the next command finishes.
@@ -192,6 +194,17 @@ impl State {
         } else {
             u64::from(self.admin_page) * PAGE as u64
         }
+    }
+
+    /// Reset: forget the admin queue, its commands' count, and the queues, as the device does, and answer any request for a reset.
+    fn forget(&mut self) {
+        self.reset = true;
+        self.reset_requested = false;
+        self.admin_base = 0;
+        self.made = 0;
+        self.finished = 0;
+        self.transmit.clear();
+        self.receive.clear();
     }
 
     /// Finish the commands the driver made, until one hangs or must wait.
@@ -601,6 +614,7 @@ impl Hardware for Model {
             DEVICE_STATUS => {
                 (if state.link { DEVICE_LINK_UP } else { 0 })
                     | if state.reset { DEVICE_IS_RESET } else { 0 }
+                    | if state.reset_requested { 1 << 1 } else { 0 }
             }
             MAX_TRANSMIT_QUEUES => state.transmit_queues,
             MAX_RECEIVE_QUEUES => state.receive_queues,
@@ -618,7 +632,7 @@ impl Hardware for Model {
             ADMIN_QUEUE_PAGE if value == 0 => {
                 if !state.stuck {
                     state.admin_page = 0;
-                    state.reset = true;
+                    state.forget();
                 }
             }
             ADMIN_QUEUE_PAGE => state.admin_page = value,
@@ -635,7 +649,7 @@ impl Hardware for Model {
             DRIVER_STATUS => {
                 state.driver_status = value;
                 if value == DRIVER_RESET && !state.stuck {
-                    state.reset = true;
+                    state.forget();
                 }
                 assert!(
                     value == DRIVER_RUN || value == DRIVER_RESET,
