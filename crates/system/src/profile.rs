@@ -183,7 +183,7 @@ fn profiler() -> Result<&'static Profiler, &'static str> {
         .map_err(|error| *error)
 }
 
-/// Begin a profile, sampling each CPU `rate` times a second of the cycles it runs (about, as the cycles' rate is taken as the TSC's): on this CPU at once, and on the others as their idle loops next pass. Fails if the CPU has no counter the profiler can use, or a profile is being taken.
+/// Begin a profile, sampling each CPU every `1/rate` s of the TSC's ticks of the cycles it runs, which, as its cores may be clocked faster than the TSC, it may take more than `rate` of a second: on this CPU at once, and on the others as their idle loops next pass. Fails if the CPU has no counter the profiler can use, or a profile is being taken.
 pub fn start(rate: u32) -> Result<(), &'static str> {
     let profiler = profiler()?;
     if rate == 0 || rate > 100_000 {

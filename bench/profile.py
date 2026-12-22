@@ -6,7 +6,7 @@
 
     bench/profile.py ELF PROFILE [--top N]
 
-Each sampled address is named by `llvm-symbolizer` (or `$LLVM_SYMBOLIZER`), with the functions inlined into it, and ranked three ways: by the innermost function, inlined or not, where the cycles were spent; by the symbol, the function the compiler emitted, that holds it; and inclusively, each function counted once for each sample in which it is on the chain of inlined calls, which, without a stack walk, is all of the calls the profile sees.
+A profile cut short, as `cloud/gcp_bench.sh` cuts the client's to its most sampled addresses, may give the rest's count, `others COUNT`, which counts to the whole, unnamed. Each sampled address is named by `llvm-symbolizer` (or `$LLVM_SYMBOLIZER`), with the functions inlined into it, and ranked three ways: by the innermost function, inlined or not, where the cycles were spent; by the symbol, the function the compiler emitted, that holds it; and inclusively, each function counted once for each sample in which it is on the chain of inlined calls, which, without a stack walk, is all of the calls the profile sees.
 """
 
 import argparse
@@ -70,17 +70,18 @@ def main():
     parser.add_argument("--top", type=int, default=30)
     arguments = parser.parse_args()
     header, cpus, addresses = parse(arguments.profile)
-    total = sum(addresses.values())
+    others = header.get("others", 0)
+    total = sum(addresses.values()) + others
     if total == 0:
         sys.exit("profile.py: the profile has no samples")
     seconds = header.get("nanoseconds", 0) / 1e9
     rate = header.get("rate", 0)
-    print(f"{total} samples over {seconds:.1f} s at {rate} a second", end="")
-    if rate and seconds:
-        print(f": {total / rate / seconds:.2f} CPUs busy, by the cycles counted", end="")
-    print()
+    # The rate is of the TSC's ticks, not the cores' cycles, which a core clocked faster counts more of: a busy CPU takes more samples a second than the rate, and so the samples tell shares of the cycles, not how many CPUs were busy.
+    print(f"{total} samples over {seconds:.1f} s, each of about 1/{rate} s of the TSC's ticks of a CPU's cycles")
     for index, samples, dropped, stray in cpus:
         print(f"  cpu {index}: {samples} samples, {dropped} dropped, {stray} stray")
+    if others:
+        print(f"  {others} samples ({100 * others / total:.2f}%) at addresses not listed, counted unnamed")
     chains = symbolize(arguments.elf, sorted(addresses))
     innermost, symbols, inclusive, lines = (collections.Counter() for _ in range(4))
     for address, count in addresses.items():
