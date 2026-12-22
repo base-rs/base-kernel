@@ -149,10 +149,11 @@ fn main() -> std::io::Result<()> {
     );
     // What the network has done, so far: every 30 s, for a run read before it ends, and at the end.
     let report = |when: &str| {
+        let (received, forwarded) = base_kernel_system::network::received();
         println!(
             "network: {when}{} frames received, {} handed between shards, {} datagrams echoed, {} connections echoed, {} dropped, {} TCP resets for no connection.",
-            base_kernel_system::network::RECEIVED.load(Ordering::Relaxed),
-            base_kernel_system::network::FORWARDED.load(Ordering::Relaxed),
+            received,
+            forwarded,
             echoed.load(Ordering::Relaxed),
             connections.load(Ordering::Relaxed),
             (0..base_kernel_system::network::count())

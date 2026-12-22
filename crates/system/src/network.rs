@@ -15,6 +15,7 @@ use crate::drivers::net::{QueuePair, Transmitter};
 use crate::interrupt::{self, Registration};
 use crate::thread::{Thread, scheduler};
 use crate::{arch, cpu, kprintln, thread, time};
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(feature = "ipv4")]
@@ -36,10 +37,17 @@ const BATCH: usize = 64;
 /// The shard that holds every UDP socket.
 pub const UDP: usize = 0;
 
-/// Frames received from the device, by every shard.
-pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
-/// Frames a shard received for another, and handed on.
-pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
+/// Frames received from the device, by every shard; and those a shard received for another, and handed on. Counted by each shard, under its lock, rather than in an atomic every CPU's polls write, which would pass its cache line between them on every poll.
+pub fn received() -> (u64, u64) {
+    (0..count())
+        .map(|index| {
+            let shard = lock(index);
+            (shard.received, shard.forwarded)
+        })
+        .fold((0, 0), |(received, forwarded), (more, handed)| {
+            (received + more, forwarded + handed)
+        })
+}
 
 /// Whether the device may complete checksums and cut TCP segments (`offload=`), as set up.
 static OFFLOAD: AtomicBool = AtomicBool::new(true);
@@ -185,10 +193,21 @@ pub struct Shard {
     transmit_waiters: Vec<Waker>,
     /// Tasks made ready, to wake once the lock is released.
     woken: Vec<Waker>,
+    /// Frames received from the device, and those handed on to other shards (see `received`).
+    received: u64,
+    forwarded: u64,
 }
 
 /// A frame a shard received for others, with where it goes, and whether its checksum needs no verifying.
 type Forward = (Steering, Vec<u8>, bool);
+
+/// A random number from the processor's generator; or, should it fail, as it is retried ten times, the time stamp counter, which is not secret, but differs between boots, where zero would be the same every boot.
+fn random() -> u64 {
+    arch::rdrand().unwrap_or_else(|| {
+        kprintln!("base-kernel: network: the processor's random number generator failed; using the time stamp counter");
+        arch::rdtsc()
+    })
+}
 
 /// Shard `index` of `count`.
 fn shard(
@@ -213,7 +232,6 @@ fn shard(
         stack.set_segmentation_sizes(smallest, largest);
     }
     // Unpredictable ephemeral ports and TCP sequence numbers, from the processor's random number generator.
-    let random = || arch::rdrand().unwrap_or(0);
     stack.seed_ephemeral_ports(random());
     stack.seed_tcp([random(), random(), random()]);
     Mutex::new(Shard {
@@ -226,6 +244,8 @@ fn shard(
         interrupted: false,
         transmit_waiters: Vec::new(),
         woken: Vec::new(),
+        received: 0,
+        forwarded: 0,
     })
 }
 
@@ -316,9 +336,9 @@ pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
             let stack = &mut shards[UDP].get_mut().stack;
             #[cfg(feature = "ipv4")]
             if parameters.ipv4 == Ipv4::Dhcp {
-                stack.start_dhcp(arch::rdrand().unwrap_or(0), now);
+                stack.start_dhcp(random(), now);
             }
-            let seed = arch::rdrand().unwrap_or(0);
+            let seed = random();
             match parameters.ipv6 {
                 Ipv6::Slaac => stack.start_slaac(seed, now),
                 Ipv6::Static {
@@ -363,6 +383,49 @@ pub fn home() -> usize {
     cpu::current_index() % count()
 }
 
+/// Each CPU's vectors that `with` gathers the wakers it wakes, and the buffers it releases, into, once the shard is unlocked: lent and given back, so that they keep their capacity, rather than being allocated each time, as nearly every call has someone to wake. A CPU's cell is only ever touched by code on that CPU, and never by two at once: a thread stays on the CPU it was made on, threads are not preempted, as they run with interrupts off, and the kernel's interrupt handlers run only in the idle loop, never within a thread's `with`. A call within another, or one after a thread parked within `with`, finds them lent, and allocates its own; the cell is only taken and set, never borrowed.
+struct Scratch(Box<[Slot]>);
+
+/// A CPU's vectors, on cache lines of their own, which no other CPU's share: each CPU writes its own on every call, and CPUs writing one line between them would pass it back and forth on every call (two lines, as Intel's processors fetch lines in adjacent pairs).
+#[repr(align(128))]
+#[derive(Default)]
+struct Slot(core::cell::Cell<Lent>);
+
+/// The wakers to wake, and the buffers to release.
+type Lent = (Vec<Waker>, Vec<Owner>);
+
+// SAFETY: Each CPU's cell is touched by code on that CPU alone, never by two at once, as above.
+unsafe impl Sync for Scratch {}
+
+static SCRATCH: Once<Scratch> = Once::new();
+
+/// This CPU's vectors, empty, or new ones if they are lent.
+fn lend() -> Lent {
+    SCRATCH
+        .call_once(|| Scratch((0..cpu::count()).map(|_| Slot::default()).collect()))
+        .0
+        .get(cpu::current_index())
+        .map(|slot| slot.0.take())
+        .unwrap_or_default()
+}
+
+/// The most room a CPU's vectors keep: a call that grew them past it, as waking every task at once does, gives its room back.
+const KEPT: usize = 1024;
+
+/// Give this CPU's vectors back, emptied, unless they grew past `KEPT`.
+fn give_back(wakers: Vec<Waker>, released: Vec<Owner>) {
+    debug_assert!(wakers.is_empty() && released.is_empty());
+    if wakers.capacity() > KEPT || released.capacity() > KEPT {
+        return;
+    }
+    if let Some(slot) = SCRATCH
+        .get()
+        .and_then(|scratch| scratch.0.get(cpu::current_index()))
+    {
+        slot.0.set((wakers, released));
+    }
+}
+
 /// Lock shard `index`. Hold it briefly: socket operations from every CPU and the shard's owner share it. Lock one shard at a time.
 pub fn lock(index: usize) -> MutexGuard<'static, Shard> {
     shards()[index].lock()
@@ -375,7 +438,7 @@ pub fn wake(wakers: &mut Vec<Waker>) {
 
 /// Run `operation` on locked shard `index`; then, with the lock released, wake the tasks it made ready, and drop the owned output TCP has finished with.
 pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
-    let (mut wakers, mut released) = (Vec::new(), Vec::<Owner>::new());
+    let (mut wakers, mut released) = lend();
     let (result, change) = {
         let mut shard = lock(index);
         let result = operation(&mut shard);
@@ -391,7 +454,8 @@ pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
         (result, (take_lease_change(&mut shard.stack), ipv6))
     };
     wake(&mut wakers);
-    drop(released);
+    released.clear();
+    give_back(wakers, released);
     let (lease, ipv6) = change;
     hand_on_lease(index, lease);
     if let Some((number, configuration)) = ipv6 {
@@ -589,15 +653,20 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
 
 /// For shard `index`'s owner: poll it (see `Shard::poll`), then hand the frames it received for other shards to them, adding the readers they woke to `wakers`; shard 0's first resets the device, if it has asked. Returns whether frames arrived.
 pub fn poll(index: usize, wakers: &mut Vec<Waker>) -> bool {
+    // Read before it is taken, so that polls do not take its cache line from the CPUs that read it while it is clear, as it nearly always is.
     if index == 0
+        && ATTENTION.load(Ordering::Relaxed)
         && ATTENTION.swap(false, Ordering::AcqRel)
         && crate::drivers::net::reset_requested()
     {
         let _ = reset_device("the device asked");
     }
     let mut forwards = Vec::new();
-    let received = with(index, |shard| shard.poll(wakers, &mut forwards));
-    FORWARDED.fetch_add(forwards.len() as u64, Ordering::Relaxed);
+    let received = with(index, |shard| {
+        let received = shard.poll(wakers, &mut forwards);
+        shard.forwarded += forwards.len() as u64;
+        received
+    });
     for (steering, frame, verified) in forwards {
         forward(index, steering, &frame, verified, wakers);
     }
@@ -834,7 +903,7 @@ impl Shard {
             stack.poll(now, &mut Sink(Some(&mut device.transmitter())));
         }
         device.flush();
-        RECEIVED.fetch_add(received as u64, Ordering::Relaxed);
+        self.received += received as u64;
         received > 0
     }
 
