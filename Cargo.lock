@@ -251,6 +251,9 @@ dependencies = [
 [[package]]
 name = "base-kernel-net"
 version = "0.1.0"
+dependencies = [
+ "hashbrown",
+]
 
 [[package]]
 name = "base-kernel-system"

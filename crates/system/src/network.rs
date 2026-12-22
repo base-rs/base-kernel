@@ -15,6 +15,7 @@ use crate::drivers::net::{QueuePair, Transmitter};
 use crate::interrupt::{self, Registration};
 use crate::thread::{Thread, scheduler};
 use crate::{arch, cpu, kprintln, thread, time};
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(feature = "ipv4")]
@@ -363,6 +364,44 @@ pub fn home() -> usize {
     cpu::current_index() % count()
 }
 
+/// Each CPU's vectors that `with` gathers the wakers it wakes, and the buffers it releases, into, once the shard is unlocked: lent and given back, so that they keep their capacity, rather than being allocated each time, as nearly every call has someone to wake. A thread runs on its own CPU alone and does not block within `with`, and no interrupt handler calls it, so a CPU's are only ever lent to one call at once; a call within another finds them lent, and allocates its own.
+struct Scratch(Box<[core::cell::Cell<Lent>]>);
+
+/// The wakers to wake, and the buffers to release.
+type Lent = (Vec<Waker>, Vec<Owner>);
+
+// SAFETY: Each CPU's cell is used by that CPU alone, by one call at a time, as above.
+unsafe impl Sync for Scratch {}
+
+static SCRATCH: Once<Scratch> = Once::new();
+
+/// This CPU's vectors, empty, or new ones if they are lent.
+fn lend() -> Lent {
+    SCRATCH
+        .call_once(|| {
+            Scratch(
+                (0..cpu::count())
+                    .map(|_| core::cell::Cell::new((Vec::new(), Vec::new())))
+                    .collect(),
+            )
+        })
+        .0
+        .get(cpu::current_index())
+        .map(core::cell::Cell::take)
+        .unwrap_or_default()
+}
+
+/// Give this CPU's vectors back, emptied.
+fn give_back(wakers: Vec<Waker>, released: Vec<Owner>) {
+    debug_assert!(wakers.is_empty() && released.is_empty());
+    if let Some(cell) = SCRATCH
+        .get()
+        .and_then(|scratch| scratch.0.get(cpu::current_index()))
+    {
+        cell.set((wakers, released));
+    }
+}
+
 /// Lock shard `index`. Hold it briefly: socket operations from every CPU and the shard's owner share it. Lock one shard at a time.
 pub fn lock(index: usize) -> MutexGuard<'static, Shard> {
     shards()[index].lock()
@@ -375,7 +414,7 @@ pub fn wake(wakers: &mut Vec<Waker>) {
 
 /// Run `operation` on locked shard `index`; then, with the lock released, wake the tasks it made ready, and drop the owned output TCP has finished with.
 pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
-    let (mut wakers, mut released) = (Vec::new(), Vec::<Owner>::new());
+    let (mut wakers, mut released) = lend();
     let (result, change) = {
         let mut shard = lock(index);
         let result = operation(&mut shard);
@@ -391,7 +430,8 @@ pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
         (result, (take_lease_change(&mut shard.stack), ipv6))
     };
     wake(&mut wakers);
-    drop(released);
+    released.clear();
+    give_back(wakers, released);
     let (lease, ipv6) = change;
     hand_on_lease(index, lease);
     if let Some((number, configuration)) = ipv6 {
