@@ -255,7 +255,7 @@ wait_for() {
 	while [ "$SECONDS" -lt "$deadline" ]; do
 		# As JSON, its contents exactly and where they end, since gcloud's text ends each read with a newline of its own, which would split a line a read ended within.
 		if gcloud compute instances get-serial-port-output "$name-client" --zone="$zone" --start="$offset" --format=json >"$directory/serial.json" 2>/dev/null &&
-			next=$(python3 -I -c 'import json, sys; read = json.load(open(sys.argv[1])); open(sys.argv[2], "a").write(read.get("contents", "")); print(read["next"])' "$directory/serial.json" "$serial"); then
+			next=$(python3 -I -c 'import json, sys; read = json.load(open(sys.argv[1])); end = read["next"]; open(sys.argv[2], "a", errors="replace").write(read.get("contents", "")); print(end)' "$directory/serial.json" "$serial"); then
 			offset=$next
 		fi
 		grep -aq "$1" "$serial" && return 0
