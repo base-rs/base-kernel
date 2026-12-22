@@ -269,7 +269,7 @@ pub fn reset_requested() -> bool {
     gvnic::reset_requested(status)
 }
 
-/// Reset the device, free the memory it was given, which it reaches no more, and set it up again: its new queue pairs, which take the old ones' places, with their interrupts routed as theirs were. The old pairs, `pairs`, go with their memory: dropped, and the memory they keep for frames in flight, such as send queues' chunks, released, once the device is reset; or forgotten, with it, if the device did not say it was, as it may still read it.
+/// Reset the device, free the memory it was given, which it reaches no more, and set it up again: its new queue pairs, which take the old ones' places, with their interrupts routed as theirs were. The old pairs, `pairs`, go with their memory: dropped, and the memory they keep for frames in flight, such as send queues' chunks, released, once the device is reset; or forgotten, with it, if the device did not say it was, as it may still read it: the owners of output their frames were read from, which those frames' connections, or the socket table, keep until the device lets them go, are then never released.
 pub fn restart(pairs: Vec<super::QueuePair>) -> Result<Vec<QueuePair>, String> {
     let device = DEVICE.get().ok_or("no gVNIC device was set up")?;
     let old = core::mem::take(&mut *ALLOCATIONS.lock());
