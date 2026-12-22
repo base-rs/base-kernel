@@ -222,19 +222,6 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 // An exited thread's last reference, which frees its stack and thread-locals.
                 drop(thread);
             }
-            None if mwait => {
-                // Until work arrives, a device interrupts, or a timer is due: the monitor armed first, so that a write after the check below still ends the wait.
-                apic::set_deadline(deadline);
-                let since = cpu.begin_idle();
-                arch::monitor((&raw const cpu.enqueued).cast());
-                if cpu.enqueued.load(Ordering::Acquire) == enqueued
-                    && cpu.interrupts.load(Ordering::Relaxed) == 0
-                {
-                    arch::wait_for_write_or_interrupt();
-                }
-                cpu.end_idle(since);
-                cpu.idle.store(BUSY, Ordering::SeqCst);
-            }
             None if !polled => {
                 // Poll until work arrives, a device interrupts, a timer is due, or the polling time is over; then look again, halting if there is still nothing to do. Interrupts are enabled meanwhile, so that a device's is taken at once.
                 let enqueued = cpu.enqueued.load(Ordering::Acquire);
@@ -251,6 +238,21 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 arch::disable_interrupts();
                 cpu.end_idle(since);
                 polled = quiet();
+                cpu.idle.store(BUSY, Ordering::SeqCst);
+            }
+            None if mwait => {
+                // Having polled: until work arrives, a device interrupts, or a timer is due, the monitor armed first, so that a write after the check below still ends the wait.
+                apic::set_deadline(deadline);
+                let since = cpu.begin_idle();
+                arch::monitor((&raw const cpu.enqueued).cast());
+                if cpu.enqueued.load(Ordering::Acquire) == enqueued
+                    && cpu.interrupts.load(Ordering::Relaxed) == 0
+                {
+                    arch::wait_for_write_or_interrupt();
+                }
+                cpu.end_idle(since);
+                // Woken, it polls first again when next idle, as after halting.
+                polled = false;
                 cpu.idle.store(BUSY, Ordering::SeqCst);
             }
             None => {
