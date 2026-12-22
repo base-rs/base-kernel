@@ -289,6 +289,26 @@ impl FrameSink for Sink<'_, '_> {
         }
     }
 
+    fn send_gathered(
+        &mut self,
+        start: usize,
+        offset: usize,
+        segmentation: Option<base_kernel_net::Segmentation>,
+        headers: usize,
+        write: impl Fn(&mut [u8]),
+        payload: &[base_kernel_net::tcp::send_queue::Fragment<'_>],
+    ) -> bool {
+        // From where the payload is, if the device reads it there and completes the checksums; otherwise copied.
+        if let Some(transmitter) = self.0.as_mut()
+            && OFFLOAD.load(Ordering::Relaxed)
+            && transmitter.completes_checksums()
+            && let Some(sent) = transmitter.send_gathered(segmentation, headers, &write, payload)
+        {
+            return sent;
+        }
+        self.send_gathered_copied(start, offset, segmentation, headers, write, payload)
+    }
+
     fn send_segmented(
         &mut self,
         segmentation: base_kernel_net::Segmentation,
@@ -618,8 +638,11 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
     let result = {
         // Every shard, in order, as no holder of one waits for another.
         let mut shards: Vec<MutexGuard<'static, Shard>> = (0..count()).map(lock).collect();
-        let old: Vec<_> = shards.iter_mut().map(|shard| shard.device.take()).collect();
-        let result = crate::drivers::net::restart().map(|pairs| {
+        let old: Vec<_> = shards
+            .iter_mut()
+            .filter_map(|shard| shard.device.take())
+            .collect();
+        let result = crate::drivers::net::restart(old).map(|pairs| {
             for (shard, pair) in shards.iter_mut().zip(pairs) {
                 if let Some(registration) = &shard.registration
                     && let Err(message) =
@@ -638,7 +661,6 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
             wakers.append(&mut shard.transmit_waiters);
             owners.extend(shard.owner.clone());
         }
-        drop(old);
         result
     };
     wake(&mut wakers);

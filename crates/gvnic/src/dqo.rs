@@ -19,6 +19,48 @@ use crate::{Error, Hardware, allocate};
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
+pub use crate::Hold;
+
+/// What became of a frame offered to `post_gathered`: posted; refused for want of room, to offer again; or not one the device takes so, to send by copying instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gathered {
+    Sent,
+    Full,
+    Unfit,
+}
+
+/// The most data descriptors a frame has, its headers' included, and a burst's segments each span, besides their headers (Linux's `GVE_TX_MAX_DATA_DESCS`, and `gve_can_send_tso`).
+const FRAME_DESCRIPTORS: usize = 10;
+const SEGMENT_DESCRIPTORS: usize = FRAME_DESCRIPTORS - 1;
+
+/// How many data descriptors `payload`, the lengths of a frame's pieces after its headers, takes, each piece in descriptors of `DATA_LIMIT` bytes at most: if the device takes the frame so, as a frame, besides its headers' descriptor, or, cut into segments of `size` bytes, as a burst, whose every segment spans at most `SEGMENT_DESCRIPTORS` of them.
+pub(crate) fn fits(payload: impl IntoIterator<Item = usize>, size: Option<usize>) -> Option<usize> {
+    let (mut count, mut at) = (0, 0);
+    // For a burst: the segment the last descriptor ended in, and how many descriptors it spans so far. Descriptors follow each other, so a segment's are counted together.
+    let (mut segment, mut spanned) = (0, 0);
+    for length in payload {
+        let mut left = length;
+        while left > 0 {
+            let piece = left.min(DATA_LIMIT);
+            if let Some(size) = size {
+                let (first, last) = (at / size, (at + piece - 1) / size);
+                let ending = if first == segment { spanned } else { 0 } + 1;
+                if ending > SEGMENT_DESCRIPTORS {
+                    return None;
+                }
+                // Segments it covers whole span it alone; the one it ends in, it first.
+                (segment, spanned) = if last == first {
+                    (first, ending)
+                } else {
+                    (last, 1)
+                };
+            }
+            (count, at, left) = (count + 1, at + piece, left - piece);
+        }
+    }
+    (size.is_some() || count < FRAME_DESCRIPTORS).then_some(count)
+}
+
 /// The page list a queue with raw addressing names: none.
 pub(crate) const RAW_ADDRESSING: u32 = 0xFFFF_FFFF;
 
@@ -121,6 +163,8 @@ struct Transmit {
     free: Vec<u16>,
     /// Each buffer's tag's state: the small buffers', and then the large ones', from `small` on.
     tags: Vec<Tag>,
+    /// What each small buffer's frame keeps until the device completes it: the memory its payload is read from where it is, if it was posted by `post_gathered`.
+    held: Vec<Vec<Hold>>,
     /// The large buffers, of which a queue of 64 entries, the fewest DQO's have, has 7, and the tags of those free.
     large: Memory,
     large_free: Vec<u16>,
@@ -210,6 +254,7 @@ impl<H: Hardware> QueuePair<H> {
             buffers: allocate(usize::from(pool) * BUFFER)?,
             free: (0..pool).rev().collect(),
             tags: alloc::vec![Tag::Free; usize::from(tags)],
+            held: (0..pool).map(|_| Vec::new()).collect(),
             large: allocate(usize::from(large) * LARGE)?,
             large_free: (pool..tags).rev().collect(),
             small: pool,
@@ -607,6 +652,8 @@ impl Transmit {
                 *state = Tag::Free;
                 if tag < self.small {
                     self.free.push(tag);
+                    // The memory its payload was read from, the device done with it.
+                    self.held[usize::from(tag)].clear();
                 } else {
                     self.large_free.push(tag);
                 }
@@ -762,6 +809,93 @@ impl Transmitter<'_> {
         transmit.sent += 1;
         transmit.bursts += 1;
         true
+    }
+
+    /// Transmit a frame of the headers `write` writes into a small buffer, of `BUFFER` bytes, returning their length, and `payload`, the device addresses and lengths of its pieces, which the device reads where they are, rather than from a copy: `holds`, the memory they are in, kept until the device completes the frame. With `segmentation`, `(headers, size, start, offset)`, a burst, which the device cuts as `post_segmented` says. Its checksums are the device's to complete. `Unfit` if the device does not take the frame so, its pieces spanning too many descriptors (`fits`); `Full` if the queue has no room.
+    pub(crate) fn post_gathered(
+        &mut self,
+        write: impl FnOnce(&mut [u8]) -> usize,
+        payload: &[(u64, usize)],
+        holds: impl IntoIterator<Item = Hold>,
+        segmentation: Option<(usize, usize, usize, usize)>,
+    ) -> Gathered {
+        let lengths = payload.iter().map(|&(_, length)| length);
+        let Some(data) = fits(lengths.clone(), segmentation.map(|(_, size, _, _)| size)) else {
+            return Gathered::Unfit;
+        };
+        let transmit = &mut *self.transmit;
+        let mask = transmit.size - 1;
+        let room = mask - (transmit.tail.wrapping_sub(transmit.head) & mask);
+        // A TSO context descriptor, for a burst, the general one, the headers', and the data's.
+        let descriptors = u32::from(segmentation.is_some()) + 2 + data as u32;
+        let Some(&tag) = transmit.free.last().filter(|_| room >= descriptors + GAP) else {
+            transmit.ran_out = true;
+            transmit.refused += 1;
+            return Gathered::Full;
+        };
+        let offset = usize::from(tag) * BUFFER;
+        // SAFETY: A buffer no frame in flight has, which the device does not read until it is posted.
+        let buffer = unsafe { transmit.buffers.slice_mut(offset, BUFFER) };
+        let headers = write(buffer).min(BUFFER);
+        let total: usize = headers + lengths.sum::<usize>();
+        transmit.free.pop();
+        transmit.tags[usize::from(tag)] = Tag::Sent;
+        transmit.held[usize::from(tag)].extend(holds);
+        if let Some((burst_headers, size, start, checksum)) = segmentation {
+            debug_assert_eq!(headers, burst_headers, "the headers the burst repeats");
+            // The device counts each segment's length into its pseudo-header's sum, where the stack counted the burst's, as for `post_segmented`: the field within the headers, which are within the buffer.
+            let field = &mut buffer[start + checksum..start + checksum + 2];
+            let sum = u16::from_be_bytes([field[0], field[1]]);
+            field.copy_from_slice(&subtract(sum, total.saturating_sub(start) as u16).to_be_bytes());
+            let context = transmit
+                .ring
+                .part(transmit.tail as usize * DESCRIPTOR, DESCRIPTOR);
+            let cut = (total - headers) as u64;
+            context.write64_le(
+                0,
+                (cut & 0xFF_FFFF) | (size as u64 & 0x3FFF) << 32 | (headers as u64 & 0xFF) << 48,
+            );
+            context.write64_le(8, u64::from(SEGMENTATION | SEGMENTING));
+            transmit.tail = (transmit.tail + 1) & mask;
+        }
+        let general = transmit
+            .ring
+            .part(transmit.tail as usize * DESCRIPTOR, DESCRIPTOR);
+        general.write64_le(0, 0);
+        general.write64_le(8, u64::from(CONTEXT));
+        transmit.tail = (transmit.tail + 1) & mask;
+        // The headers, from the small buffer, then each piece where it is, in descriptors of `DATA_LIMIT` bytes at most, all with the frame's tag, the last its end.
+        let address = transmit.buffers.address() + offset as u64;
+        let pieces = core::iter::once((address, headers)).chain(payload.iter().flat_map(
+            |&(address, length)| {
+                (0..length.div_ceil(DATA_LIMIT)).map(move |index| {
+                    let start = index * DATA_LIMIT;
+                    (address + start as u64, (length - start).min(DATA_LIMIT))
+                })
+            },
+        ));
+        let count = 1 + data;
+        for (index, (address, length)) in pieces.enumerate() {
+            let last = transmit.tail;
+            let descriptor = transmit.ring.part(last as usize * DESCRIPTOR, DESCRIPTOR);
+            descriptor.write64_le(0, address);
+            let end = if index + 1 == count {
+                END_OF_PACKET | transmit.report(last)
+            } else {
+                0
+            };
+            descriptor.write64_le(
+                8,
+                u64::from(PACKET | CHECKSUM | end)
+                    | u64::from(tag) << 32
+                    | (length as u64 & 0x3FFF) << 48,
+            );
+            transmit.tail = (transmit.tail + 1) & mask;
+        }
+        transmit.pending = true;
+        transmit.sent += 1;
+        transmit.bursts += u64::from(segmentation.is_some());
+        Gathered::Sent
     }
 }
 

@@ -8,6 +8,7 @@
 use super::cubic::Cubic;
 use super::header::SACK_BLOCKS;
 use super::hystart::{self, HyStart};
+use super::send_queue::{Fragment, SendQueue};
 use super::{Flags, Header, Options, SackBlocks, Sequence, Timestamp};
 use crate::Error;
 use alloc::collections::VecDeque;
@@ -149,7 +150,7 @@ pub struct Connection {
     burst: usize,
     /// The segment sizes, at least and at most, the device cuts bursts into, if it limits them: a connection whose segment size is beyond them sends no bursts.
     burst_sizes: Option<(usize, usize)>,
-    send_buffer: VecDeque<u8>,
+    send_buffer: SendQueue,
     /// The send buffer's capacity: `BUFFER`, grown as far as the socket table grants towards `send_wanted`, twice the congestion window, as Linux's `tcp_sndbuf_expand`, so that a window's data can wait for acknowledgment while the next is written.
     send_capacity: usize,
     send_wanted: usize,
@@ -262,18 +263,6 @@ pub struct Connection {
     keepalive_due: bool,
 }
 
-/// The two slices of `buffer` that hold `length` bytes from `start`.
-fn pieces(buffer: &VecDeque<u8>, start: usize, length: usize) -> [&[u8]; 2] {
-    let (first, second) = buffer.as_slices();
-    if start >= first.len() {
-        let start = start - first.len();
-        [&second[start..start + length], &[]]
-    } else {
-        let end = (start + length).min(first.len());
-        [&first[start..end], &second[..start + length - end]]
-    }
-}
-
 impl Connection {
     fn new(
         local: SocketAddr,
@@ -300,7 +289,7 @@ impl Connection {
             segment_limit,
             burst: 0,
             burst_sizes: None,
-            send_buffer: VecDeque::new(),
+            send_buffer: SendQueue::default(),
             send_capacity: BUFFER,
             send_wanted: BUFFER,
             fin_queued: false,
@@ -655,7 +644,11 @@ impl Connection {
         let mut copied = 0;
         for buffer in buffers {
             let length = buffer.len().min(self.receive_buffer.len() - copied);
-            let [first, second] = pieces(&self.receive_buffer, copied, length);
+            // The bytes from `copied`, of the buffer's two slices.
+            let (front, back) = self.receive_buffer.as_slices();
+            let (start, end) = (copied, copied + length);
+            let first = &front[start.min(front.len())..end.min(front.len())];
+            let second = &back[start.saturating_sub(front.len())..end.saturating_sub(front.len())];
             buffer[..first.len()].copy_from_slice(first);
             buffer[first.len()..length].copy_from_slice(second);
             copied += length;
@@ -687,20 +680,50 @@ impl Connection {
         }
     }
 
+    /// Whether `length` bytes of owned output could be taken for sending whole, as `adopt` takes them: the connection open for writing, as `write` asks, with room for them all.
+    pub fn can_adopt(&self, length: usize) -> bool {
+        self.takes_output().is_ok() && length <= self.send_room()
+    }
+
+    /// Whether the connection takes output now, as `write` asks: open, and not shut down for writing; `WouldBlock` while connecting.
+    fn takes_output(&self) -> Result<(), Error> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        match self.state {
+            _ if self.fin_queued => Err(Error::BrokenPipe),
+            State::SynSent | State::SynReceived => Err(Error::WouldBlock),
+            State::Established | State::CloseWait => Ok(()),
+            _ => Err(Error::BrokenPipe),
+        }
+    }
+
+    /// Take `owner`'s bytes for sending without copying them, as `can_adopt` allows: the owner is released, through `take_released`, once they are acknowledged and no device holds them.
+    pub fn adopt(&mut self, owner: super::sockets::Owner) {
+        debug_assert!(self.can_adopt(owner.bytes().len()));
+        self.send_buffer.adopt(owner);
+    }
+
+    /// Give up the output not yet acknowledged, as a connection going away does: the chunks of owners a device still holds, to `held` (see `SendQueue::give_up_held`).
+    pub(crate) fn discard_sending(
+        &mut self,
+        held: &mut Vec<alloc::sync::Arc<super::send_queue::Chunk>>,
+    ) {
+        self.send_buffer.free();
+        self.send_buffer.give_up_held(held);
+    }
+
+    /// Hand the owners of adopted output that are released to `released`.
+    pub fn take_released(&mut self, released: &mut Vec<super::sockets::Owner>) {
+        self.send_buffer.take_released(released);
+    }
+
     /// Buffer what fits of the concatenation of `pieces` for sending, returning how much. `WouldBlock` while connecting or when the buffer is full.
     pub fn write<'a>(
         &mut self,
         pieces: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<usize, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        match self.state {
-            _ if self.fin_queued => return Err(Error::BrokenPipe),
-            State::SynSent | State::SynReceived => return Err(Error::WouldBlock),
-            State::Established | State::CloseWait => {}
-            _ => return Err(Error::BrokenPipe),
-        }
+        self.takes_output()?;
         let room = self.send_room();
         if room == 0 {
             return Err(Error::WouldBlock);
@@ -788,7 +811,7 @@ impl Connection {
 
     /// Free the memory that sending and reassembly hold, which a connection that is done with them needs no more.
     fn release_sending(&mut self) {
-        self.send_buffer = VecDeque::new();
+        self.send_buffer.free();
         self.out_of_order = Vec::new();
     }
 
@@ -986,7 +1009,7 @@ impl Connection {
     fn acknowledge(&mut self, acknowledgment: Sequence, echo: Option<u32>, now: u64) -> usize {
         let acknowledged = (acknowledgment - self.unacknowledged) as usize;
         let data = acknowledged.min(self.send_buffer.len());
-        self.send_buffer.drain(..data);
+        self.send_buffer.drain(data);
         self.unacknowledged = acknowledgment;
         self.next = self.next.max(acknowledgment);
         // Ranges the cumulative acknowledgment reaches are behind it, or, if it stops within one, given up by the peer (RFC 2018, section 8), to be sent again as any unacknowledged data.
@@ -1622,27 +1645,29 @@ impl Connection {
         self.ack_pending = blocks;
     }
 
-    /// Retransmit `length` bytes from `start`, a hole in the scoreboard, in recovery. Returns whether `emit` took the segment.
+    /// Retransmit `length` bytes from `start`, a hole in the scoreboard, in recovery, or as much of them as the send queue gives in one segment's fragments. Returns how many `emit` took, or `None` if it had no room.
     fn retransmit_hole(
         &mut self,
         start: Sequence,
         length: usize,
         now: u64,
-        emit: &mut impl FnMut(&Header, &[&[u8]]) -> bool,
-    ) -> bool {
+        emit: &mut impl FnMut(&Header, &[Fragment<'_>]) -> bool,
+    ) -> Option<usize> {
         let header = self.header(start, Flags::ACK, now);
         let offset = (start - self.unacknowledged) as usize;
-        if !emit(&header, &pieces(&self.send_buffer, offset, length)) {
-            return false;
+        let payload = self.send_buffer.payload(offset, length);
+        let length = payload.len();
+        if !emit(&header, payload.fragments()) {
+            return None;
         }
         self.count_sent(start, length);
         self.retransmitted_to = start + length as u32;
         self.acknowledged_with_data();
-        true
+        Some(length)
     }
 
     /// Emit the segments the connection has to send now, through `emit`, which returns `false` when it has no room for one; the rest wait for the next call.
-    pub fn transmit(&mut self, now: u64, emit: &mut impl FnMut(&Header, &[&[u8]]) -> bool) {
+    pub fn transmit(&mut self, now: u64, emit: &mut impl FnMut(&Header, &[Fragment<'_>]) -> bool) {
         if let Some(sequence) = self.reset {
             let header = Header {
                 sequence,
@@ -1723,7 +1748,10 @@ impl Connection {
             let unsacked = self.sacked.first().map_or(usize::MAX, |&(start, _)| {
                 (start - self.unacknowledged) as usize
             });
-            let length = in_flight.min(self.segment_size).min(unsacked);
+            // As much as one segment's fragments hold.
+            let length = self
+                .send_buffer
+                .fit(0, in_flight.min(self.segment_size).min(unsacked));
             let fin = self.fin_sent && length == self.send_buffer.len();
             let flags = if fin {
                 Flags::ACK | Flags::FIN
@@ -1731,7 +1759,7 @@ impl Connection {
                 Flags::ACK
             };
             let header = self.header(self.unacknowledged, flags, now);
-            if emit(&header, &pieces(&self.send_buffer, 0, length)) {
+            if emit(&header, self.send_buffer.payload(0, length).fragments()) {
                 self.count_sent(self.unacknowledged, length);
                 self.retransmit_first = false;
                 self.retransmitted_to = self
@@ -1746,9 +1774,9 @@ impl Connection {
         if recovering {
             while self.congestion_window.saturating_sub(pipe) >= self.segment_size
                 && let Some((start, length)) = self.next_hole(true)
-                && self.retransmit_hole(start, length, now, emit)
+                && let Some(sent) = self.retransmit_hole(start, length, now, emit)
             {
-                pipe += length;
+                pipe += sent;
             }
         }
         if sending {
@@ -1802,6 +1830,16 @@ impl Connection {
                     length = (start - self.next) as usize;
                     cut = true;
                 }
+                // As much as one segment's fragments hold: a burst so cut in whole segments, a segment so cut sent however short.
+                let fitted = self.send_buffer.fit(offset, length);
+                if fitted < length {
+                    length = if fitted > self.segment_size {
+                        fitted - fitted % self.segment_size
+                    } else {
+                        fitted
+                    };
+                    cut = true;
+                }
                 let fin = fin_due && length == available;
                 if length == 0 && !fin {
                     break;
@@ -1831,7 +1869,10 @@ impl Connection {
                     self.cubic.resume(now);
                 }
                 let header = self.header(self.next, flags, now);
-                if !emit(&header, &pieces(&self.send_buffer, offset, length)) {
+                if !emit(
+                    &header,
+                    self.send_buffer.payload(offset, length).fragments(),
+                ) {
                     break;
                 }
                 self.count_sent(self.next, length);
@@ -1858,9 +1899,9 @@ impl Connection {
         if recovering {
             while self.congestion_window.saturating_sub(pipe) >= self.segment_size
                 && let Some((start, length)) = self.next_hole(false)
-                && self.retransmit_hole(start, length, now, emit)
+                && let Some(sent) = self.retransmit_hole(start, length, now, emit)
             {
-                pipe += length;
+                pipe += sent;
             }
         }
         // The congestion window limits what is sent when less than a segment of it is left; in slow start, as on Linux, when at least half of it is in flight, so that a sender that fills it in bursts still doubles it each round trip.

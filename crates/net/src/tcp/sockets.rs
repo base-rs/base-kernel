@@ -6,12 +6,14 @@
 //! A socket's readers and writers register wakers, which are woken when it may be read or written again, and collected for the caller to wake once it has released the stack. Output that a writer hands over, owned, is copied into the connection's send buffer as room appears, so that it progresses without the writer; spent owners are collected likewise, to be dropped outside the stack. A socket that is closed while its connection is still open leaves the connection to finish on its own.
 
 use super::connection::Connection;
+use super::send_queue::{Chunk, Fragment, release_held};
 use super::{Flags, Header, Sequence};
 use crate::Error;
 use crate::address;
 use crate::siphash::siphash;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -25,7 +27,9 @@ pub const HALF_OPEN_LIMIT: usize = 256;
 /// The most that connections' buffers, in one table, may grow beyond `connection::BUFFER` in all: room for two connections with both buffers at `connection::BUFFER_LIMIT`, or many more grown less far, per shard. A connection grows its receive buffer only while its application reads quickly, and its send buffer only while its peer acknowledges quickly, but either may stop after, so that what it was granted then fills.
 pub const BUFFER_MEMORY: usize = 32 * 1024 * 1024;
 
-/// Output handed over to a socket, owned until it has been copied: any owner of bytes, which its caller can take back by downcasting.
+/// Output handed over to a socket, owned until it has been copied, or, if it was taken whole without copying (`ADOPT_AT`), until its bytes are acknowledged and no device transmits from them: any owner of bytes, which its caller can take back by downcasting.
+///
+/// While the socket owns it, `bytes` must return the same bytes, at the same address, unchanged: a device may read them where they are, without the socket, which never asks for them mutably. Owners that only safe code changes keep this, as changing bytes needs `&mut`; one that changes them through interior mutability or `unsafe`, or moves them, must not.
 pub trait Output: Any + Send {
     fn bytes(&self) -> &[u8];
 }
@@ -269,8 +273,11 @@ impl ConnectionTable {
 }
 
 /// How the stack sends a segment: from the local address to the remote one, with the connection's segment size, into which a longer payload is cut (see `TcpSockets::set_burst`), returning `false` when the device has no room for it.
-pub trait Emit: FnMut(SocketAddr, SocketAddr, &Header, &[&[u8]], usize) -> bool {}
-impl<F: FnMut(SocketAddr, SocketAddr, &Header, &[&[u8]], usize) -> bool + ?Sized> Emit for F {}
+pub trait Emit: FnMut(SocketAddr, SocketAddr, &Header, &[Fragment<'_>], usize) -> bool {}
+impl<F: FnMut(SocketAddr, SocketAddr, &Header, &[Fragment<'_>], usize) -> bool + ?Sized> Emit
+    for F
+{
+}
 
 #[derive(Default)]
 pub struct TcpSockets {
@@ -299,6 +306,8 @@ pub struct TcpSockets {
     earliest: Option<u64>,
     wakers: Vec<Waker>,
     released: Vec<Owner>,
+    /// The chunks of owners, of connections gone, that a device still holds, released once it does not.
+    held: Vec<Arc<Chunk>>,
     /// Resets sent for segments for no connection.
     pub(crate) resets: u64,
 }
@@ -340,15 +349,25 @@ fn at(slots: &mut [Slot], index: u32) -> &mut Socket {
         .expect("an index in the tables names a socket")
 }
 
-/// Copy owned output into the connection's send buffer while it has room, releasing the owners copied in full. Returns whether this copied the last of it.
+/// The shortest owned output taken whole, without copying it: shorter output is copied, as it costs less to copy than to keep apart, as a chunk of its own, which a segment's payload spans one fragment of, until acknowledged, and its owner with it.
+pub(crate) const ADOPT_AT: usize = 16 * 1024;
+
+/// Take owned output into the connection's send queue while it has room: an owner of `ADOPT_AT` bytes or more whole, without copying it, where it fits, and otherwise copied, as far as it fits, releasing the owners copied in full; and hand on the owners of adopted output the connection has released. Returns whether this took the last of it.
 fn fill(
     connection: &mut Connection,
     submissions: &mut VecDeque<Owner>,
     submitted: &mut usize,
     released: &mut Vec<Owner>,
 ) -> bool {
+    connection.take_released(released);
     let pending = !submissions.is_empty();
     while let Some(owner) = submissions.front() {
+        let length = owner.bytes().len();
+        if *submitted == 0 && length >= ADOPT_AT && connection.can_adopt(length) {
+            let owner = submissions.pop_front().expect("the front was found above");
+            connection.adopt(owner);
+            continue;
+        }
         let bytes = &owner.bytes()[*submitted..];
         match connection.write([bytes]) {
             Ok(written) => *submitted += written,
@@ -416,9 +435,12 @@ impl TcpSockets {
 
     fn release_slot(&mut self, index: u32) {
         let slot = &mut self.slots[index as usize];
-        let socket = slot.socket.take().expect("a released slot holds a socket");
-        if let Kind::Connection { connection, .. } = &socket.kind {
+        let mut socket = slot.socket.take().expect("a released slot holds a socket");
+        if let Kind::Connection { connection, .. } = &mut socket.kind {
             self.granted -= connection.grown();
+            // Its adopted output released, as far as no device holds it, and the rest once none does.
+            connection.discard_sending(&mut self.held);
+            connection.take_released(&mut self.released);
         }
         self.released.extend(socket.submissions);
         self.wakers.extend(socket.readers);
@@ -863,6 +885,9 @@ impl TcpSockets {
 
     /// Take the wakers of operations that may now proceed, and the owners of output that has been copied or abandoned, for the caller to wake and drop once it has released the stack.
     pub fn take_effects(&mut self, wakers: &mut Vec<Waker>, released: &mut Vec<Owner>) {
+        if !self.held.is_empty() {
+            release_held(&mut self.held, &mut self.released);
+        }
         wakers.append(&mut self.wakers);
         released.append(&mut self.released);
     }
@@ -1342,7 +1367,7 @@ mod tests {
                     source,
                     1460,
                     0,
-                    &mut |from, _, _: &Header, _: &[&[u8]], _| {
+                    &mut |from, _, _: &Header, _: &[Fragment<'_>], _| {
                         local = Some(from);
                         true
                     },
@@ -1416,7 +1441,7 @@ mod tests {
             core::net::Ipv4Addr::LOCALHOST.into(),
             1460,
             0,
-            &mut |_, _, _: &Header, _: &[&[u8]], _| true,
+            &mut |_, _, _: &Header, _: &[Fragment<'_>], _| true,
         );
         assert_eq!(result, Err(Error::InvalidSocket));
     }

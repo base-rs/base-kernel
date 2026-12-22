@@ -74,7 +74,12 @@ fn udp6(source: SocketAddr, destination: SocketAddr, payload: &[u8]) -> Vec<u8> 
 /// A TCP segment with `header` from the peer on the prefix to this host's address in it.
 fn tcp6(header: &Header) -> Vec<u8> {
     let mut segment = vec![0; header.length()];
-    header.write(&mut segment, PEER_GLOBAL.into(), GLOBAL.into(), &[]);
+    header.write(
+        &mut segment,
+        PEER_GLOBAL.into(),
+        GLOBAL.into(),
+        &[] as &[&[u8]],
+    );
     frame6(PEER_GLOBAL, GLOBAL, ipv6::NEXT_TCP, &segment)
 }
 
@@ -585,7 +590,12 @@ fn hands_ipv6_bursts_to_a_device_that_segments() {
         },
     };
     let mut segment = vec![0; answer.length()];
-    answer.write(&mut segment, PEER_GLOBAL.into(), GLOBAL.into(), &[]);
+    answer.write(
+        &mut segment,
+        PEER_GLOBAL.into(),
+        GLOBAL.into(),
+        &[] as &[&[u8]],
+    );
     let frame = frame6(PEER_GLOBAL, GLOBAL, ipv6::NEXT_TCP, &segment);
     stack.receive(&frame, now, &mut device, &mut Vec::new());
     assert_eq!(stack.tcp_connected(client), Ok(true));

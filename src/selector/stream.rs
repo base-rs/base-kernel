@@ -3,7 +3,7 @@
 
 //! Stream handles over the kernel's TCP connections.
 //!
-//! Reads wait for data, its end, or an error, then copy what is there. Borrowed writes copy what fits into the connection's send buffer, after any owned output; owned output (`submit`) is handed to the socket, which copies it as room appears, without the writer, and releases it when it is copied. Closing a writer abandons the owned output not yet copied.
+//! Reads wait for data, its end, or an error, then copy what is there. Borrowed writes copy what fits into the connection's send buffer, after any owned output; owned output (`submit`) is handed to the socket, which copies it as room appears, without the writer, and releases it when it is copied, or takes a long one whole, without copying it, and releases it once its bytes are acknowledged. Closing a writer abandons the owned output not yet copied.
 
 use super::socket::{Attempt, KernelSocket, Place, io_error, wait_for};
 use super::{Core, KernelSelector, NameResolver};
@@ -280,7 +280,7 @@ impl<B: IoBuf> SocketStreamWriter for KernelStreamWriter<'_, B> {
         self.send(&Self::pieces(buffers), cancellation).await
     }
 
-    /// Hand `buffer` to the socket, which sends it after the output before it, without this writer, and releases it once it is copied. A socket that cannot send refuses it, returning it.
+    /// Hand `buffer` to the socket, which sends it after the output before it, without this writer, and releases it once it is copied, or, for a long one taken whole, once it is acknowledged. A socket that cannot send refuses it, returning it.
     async fn submit(
         &mut self,
         buffer: B,

@@ -685,6 +685,34 @@ fn hands_a_device_bursts_of_whole_segments_to_cut() {
 }
 
 #[test]
+fn cuts_a_burst_at_the_fragments_a_payload_has() {
+    // Owned output in pieces of 100 bytes: a burst spans more of them than a payload has fragments, and is cut to the whole segments they hold; in pieces of 50, they hold less than a segment, which goes short.
+    for (piece, first) in [(100, SEGMENT), (50, 16 * 50)] {
+        let (mut client, mut server) = pair();
+        client.set_burst(64_000);
+        client.set_nodelay(true);
+        let mut sent = Vec::new();
+        for index in 0..200 {
+            let bytes = alloc::vec![index as u8; piece];
+            sent.extend_from_slice(&bytes);
+            client.adopt(alloc::boxed::Box::new(bytes));
+        }
+        let segments = emitted(&mut client, 1);
+        assert_eq!(lengths(&segments)[0], first);
+        deliver(&mut server, &segments, 1);
+        let mut received = read_all(&mut server);
+        for now in 2..200 {
+            settle(&mut client, &mut server, now);
+            received.extend(read_all(&mut server));
+        }
+        assert!(received == sent);
+        let mut released = Vec::new();
+        client.take_released(&mut released);
+        assert_eq!(released.len(), 200);
+    }
+}
+
+#[test]
 fn closes_with_a_burst_that_carries_the_rest() {
     let (mut client, mut server) = pair();
     client.set_burst(64_000);

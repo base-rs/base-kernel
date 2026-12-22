@@ -159,6 +159,22 @@ impl Transmitter<'_> {
         transmitter.post_segmented(headers, size, start, offset, write)
     }
 
+    /// Transmit a frame whose payload the device reads where it is, as `dqo::Transmitter::post_gathered` does: DQO's queues do; GQI's, whose device reads only from their registered pages, answer `Unfit`, for the frame to be copied.
+    pub fn send_gathered(
+        &mut self,
+        write: impl FnOnce(&mut [u8]) -> usize,
+        payload: &[(u64, usize)],
+        holds: impl IntoIterator<Item = crate::Hold>,
+        segmentation: Option<(usize, usize, usize, usize)>,
+    ) -> crate::Gathered {
+        match self {
+            Self::Gqi(_) => crate::Gathered::Unfit,
+            Self::Dqo(transmitter) => {
+                transmitter.post_gathered(write, payload, holds, segmentation)
+            }
+        }
+    }
+
     /// Transmit the frame that `write` writes into the buffer it is given, of 2048 bytes, returning its length; `write` returning `None` sends nothing. Returns `false` if the queue has no room.
     pub fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
         match self {

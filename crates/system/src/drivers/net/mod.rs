@@ -125,13 +125,16 @@ pub fn reset_requested() -> bool {
 }
 
 /// Reset the network device and set it up again, as `gvnic::restart` does: its new queue pairs, for the shards in turn. The old pairs are not to be used after. Only a gVNIC device is reset so.
-pub fn restart() -> Result<Vec<QueuePair>, alloc::string::String> {
+pub fn restart(old: Vec<QueuePair>) -> Result<Vec<QueuePair>, alloc::string::String> {
     #[cfg(feature = "gvnic")]
-    return gvnic::restart().map(|pairs| pairs.into_iter().map(QueuePair::Gvnic).collect());
+    return gvnic::restart(old).map(|pairs| pairs.into_iter().map(QueuePair::Gvnic).collect());
     #[cfg(not(feature = "gvnic"))]
-    Err(alloc::string::String::from(
-        "no device the kernel can reset",
-    ))
+    {
+        drop(old);
+        Err(alloc::string::String::from(
+            "no device the kernel can reset",
+        ))
+    }
 }
 
 /// The first network device, in PCI's order, that a driver the image has sets up, with up to `pairs` queue pairs: its MAC address and its queue pairs. Each before it is named: one its driver could not set up, saying why; one whose driver the image was built without, with the feature that builds it; and any other network controller, such as ENA, as one no driver takes, so that a cloud's serial log says why the network is missing.
@@ -340,5 +343,24 @@ impl Transmitter<'_> {
     /// Transmit the frame that `write` writes into the buffer it is given (up to 1514 bytes), returning its length; `write` returning `None` sends nothing. Returns `false` if no transmit buffer is free.
     pub fn send(&mut self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
         each!(self, transmitter => transmitter.send(write))
+    }
+
+    /// Transmit a TCP frame whose payload's fragments the device reads where they are, as `FrameSink::send_gathered` asks: `None` if this device does not, or not this frame, for the caller to copy it. Only for a device that `completes_checksums`. Only gVNIC's do; without it, every frame is copied.
+    #[cfg_attr(not(feature = "gvnic"), allow(unused_variables))]
+    pub fn send_gathered(
+        &mut self,
+        segmentation: Option<base_kernel_net::Segmentation>,
+        headers: usize,
+        write: impl Fn(&mut [u8]),
+        payload: &[base_kernel_net::tcp::send_queue::Fragment<'_>],
+    ) -> Option<bool> {
+        match self {
+            #[cfg(feature = "gvnic")]
+            Self::Gvnic(transmitter) => {
+                transmitter.send_gathered(segmentation, headers, write, payload)
+            }
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
     }
 }
