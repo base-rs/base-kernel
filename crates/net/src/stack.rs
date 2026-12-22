@@ -157,7 +157,7 @@ impl<S: FrameSink> Router<'_, S> {
         local: SocketAddr,
         remote: SocketAddr,
         header: &tcp::Header,
-        payload: &[&[u8]],
+        payload: &[tcp::send_queue::Fragment<'_>],
         segment_size: usize,
     ) -> bool {
         if self.local.has(remote.ip()) {
@@ -277,7 +277,8 @@ fn here(ip: IpAddr) -> IpAddr {
 }
 
 /// How a TCP operation sends segments.
-type TcpEmit<'a> = dyn FnMut(SocketAddr, SocketAddr, &tcp::Header, &[&[u8]], usize) -> bool + 'a;
+type TcpEmit<'a> = dyn FnMut(SocketAddr, SocketAddr, &tcp::Header, &[tcp::send_queue::Fragment<'_>], usize) -> bool
+    + 'a;
 
 /// The UDP datagram `segment` from `source` to `destination`: its header and payload, its checksum verified unless a device has (`verified`).
 fn parse_udp(

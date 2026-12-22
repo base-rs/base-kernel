@@ -7,6 +7,7 @@ pub mod connection;
 mod cubic;
 pub mod header;
 mod hystart;
+pub mod send_queue;
 mod sequence;
 mod sockets;
 

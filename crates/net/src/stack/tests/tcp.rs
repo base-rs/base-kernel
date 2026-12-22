@@ -127,6 +127,24 @@ fn connects_transfers_and_closes_over_loopback() {
 }
 
 #[test]
+fn takes_owned_output_that_fits_without_copying_it() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    stack
+        .tcp_submit(client, Box::new(b"owned".to_vec()), 0, &mut frames)
+        .map_err(|(error, _)| error)
+        .unwrap();
+    assert_eq!(stack.tcp_flushed(client), Ok(true), "taken whole, at once");
+    assert_eq!(read(&mut stack, server, 100).unwrap(), b"owned");
+    // Released once acknowledged, at the latest when the peer's delayed acknowledgment is due; over loopback, at once (the send queue's tests hold it while a device does).
+    stack.poll(crate::tcp::connection::ACK_DELAY, &mut frames);
+    let (_, released) = effects(&mut stack);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].bytes(), b"owned");
+}
+
+#[test]
 fn sends_owned_output_without_its_writer() {
     let mut stack = Stack::new(None);
     let mut frames = Frames::default();
@@ -165,9 +183,14 @@ fn sends_owned_output_without_its_writer() {
     let (wakers, released) = effects(&mut stack);
     assert_eq!(released.len(), 2, "both owners are released");
     assert!(!wakers.is_empty(), "the flushing writer is woken");
-    // Abandoned output is released without being sent.
+    // Abandoned output is released without being sent: output too large to be taken whole, which owned output that fits is, as a copy would be.
     stack
-        .tcp_submit(client, Box::new(vec![0; 2 * BUFFER]), 0, &mut frames)
+        .tcp_submit(
+            client,
+            Box::new(vec![0; BUFFER_LIMIT + BUFFER]),
+            0,
+            &mut frames,
+        )
         .map_err(|(error, _)| error)
         .unwrap();
     stack.tcp_cancel_submissions(client).unwrap();

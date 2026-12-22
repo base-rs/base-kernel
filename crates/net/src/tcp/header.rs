@@ -216,8 +216,12 @@ pub struct Header {
 }
 
 /// The checksum over the pseudo-header and `pieces`, which together are the TCP header and payload.
-fn segment_checksum(source: IpAddr, destination: IpAddr, pieces: &[&[u8]]) -> u16 {
-    let length: usize = pieces.iter().map(|piece| piece.len()).sum();
+fn segment_checksum<'a>(
+    source: IpAddr,
+    destination: IpAddr,
+    pieces: impl Iterator<Item = &'a [u8]> + Clone,
+) -> u16 {
+    let length: usize = pieces.clone().map(<[u8]>::len).sum();
     let mut sum = checksum::pseudo_sum(source, destination, PROTOCOL_TCP, length);
     // A piece starting at an odd offset adds its bytes in the other halves of the words: its sum, byte-swapped (RFC 1071, section 2).
     let mut odd = false;
@@ -242,7 +246,7 @@ impl Header {
     /// Parse and verify `segment`, sent from `source` to `destination`, returning its header and payload.
     pub fn parse(source: IpAddr, destination: IpAddr, segment: &[u8]) -> Option<(Self, &[u8])> {
         let parsed = Self::parse_verified(segment)?;
-        (segment_checksum(source, destination, &[segment]) == 0).then_some(parsed)
+        (segment_checksum(source, destination, core::iter::once(segment)) == 0).then_some(parsed)
     }
 
     /// Parse `segment`, whose checksum a device has verified, or which never had one, coming from the host: returning its header and payload.
@@ -265,15 +269,17 @@ impl Header {
     }
 
     /// Write the header, with its checksum, at the start of `bytes`, which holds at least `length()` bytes, for a segment whose payload is the concatenation of `payload`.
-    pub fn write(&self, bytes: &mut [u8], source: IpAddr, destination: IpAddr, payload: &[&[u8]]) {
+    pub fn write<P: AsRef<[u8]>>(
+        &self,
+        bytes: &mut [u8],
+        source: IpAddr,
+        destination: IpAddr,
+        payload: &[P],
+    ) {
         self.write_fields(bytes);
         let header = &mut bytes[..self.length()];
-        assert!(payload.len() <= 3, "a payload has at most three pieces");
-        let sum = {
-            let mut pieces = [&header[..]; 4];
-            pieces[1..=payload.len()].copy_from_slice(payload);
-            segment_checksum(source, destination, &pieces[..=payload.len()])
-        };
+        let pieces = core::iter::once(&header[..]).chain(payload.iter().map(AsRef::as_ref));
+        let sum = segment_checksum(source, destination, pieces);
         header[16..18].copy_from_slice(&sum.to_be_bytes());
     }
 
