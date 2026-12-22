@@ -182,6 +182,27 @@ struct Buffer {
     profile: AtomicU64,
 }
 
+impl Buffer {
+    /// A CPU's, its samples' words allocated fallibly, as a machine of many CPUs may not have room for every CPU's.
+    fn new() -> Result<Self, &'static str> {
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(CAPACITY)
+            .map_err(|_| "out of memory for the profile's samples")?;
+        samples.extend((0..CAPACITY).map(|_| AtomicU64::new(0)));
+        Ok(Self {
+            samples: samples.into_boxed_slice(),
+            count: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+            stray: AtomicU64::new(0),
+            said: AtomicU64::new(0),
+            armed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            profile: AtomicU64::new(0),
+        })
+    }
+}
+
 struct Profiler {
     counter: Counter,
     buffers: Box<[Buffer]>,
@@ -202,17 +223,8 @@ fn profiler() -> Result<&'static Profiler, &'static str> {
         .call_once(|| {
             let counter = Counter::detect()?;
             let buffers = (0..cpu::count())
-                .map(|_| Buffer {
-                    samples: (0..CAPACITY).map(|_| AtomicU64::new(0)).collect(),
-                    count: AtomicUsize::new(0),
-                    dropped: AtomicU64::new(0),
-                    stray: AtomicU64::new(0),
-                    said: AtomicU64::new(0),
-                    armed: AtomicBool::new(false),
-                    generation: AtomicU64::new(0),
-                    profile: AtomicU64::new(0),
-                })
-                .collect();
+                .map(|_| Buffer::new())
+                .collect::<Result<_, _>>()?;
             Ok(Profiler { counter, buffers })
         })
         .as_ref()
@@ -387,12 +399,13 @@ extern "C" fn profile_nmi(address: u64, frame: u64, stack: u64) -> bool {
     true
 }
 
-/// Into `callers`, the return addresses of the frames' chain from `frame`, the interrupted frame pointer, within the thread stack holding `stack`, the interrupted stack pointer: each frame above the last, and within the stack, so that every read is of its mapped memory, and the walk ends. Returns how many.
+/// Into `callers`, the return addresses of the frames' chain from `frame`, the interrupted frame pointer, within the thread stack holding `stack`, the interrupted stack pointer: each frame above the last, and within the stack's mapped memory, so that every read is of it, and the walk ends. Returns how many. A function interrupted between pushing its caller's frame pointer and setting its own gives its caller's caller, not its caller, as frame pointers' walks do.
 fn callers(mut frame: u64, stack: u64, callers: &mut [u64]) -> usize {
-    let Some(top) = crate::thread::stack::top_above(stack) else {
+    let Some((bottom, top)) = crate::thread::stack::bounds(stack) else {
         return 0;
     };
-    let (mut lowest, mut found) = (stack, 0);
+    // From the stack pointer, or the stack's mapped bottom, if a thread overflowing it has its stack pointer below.
+    let (mut lowest, mut found) = (stack.max(bottom), 0);
     while found < callers.len()
         && frame >= lowest
         && frame.is_multiple_of(8)

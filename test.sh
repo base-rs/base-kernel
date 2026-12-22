@@ -479,8 +479,8 @@ LOAD
 }
 
 PROFILE="${1:-}"
-# The hermit target's flags (.cargo/config.toml), with frame pointers, for the profiler's stacks.
-FRAME_POINTERS="-C relocation-model=static -C link-arg=--image-base=0x200000 -C force-frame-pointers=yes"
+# Frame pointers, for the profiler's stacks: added to the hermit target's flags (.cargo/config.toml), which cargo keeps.
+FRAME_POINTERS="-C force-frame-pointers=yes"
 # Each check says which image it builds; one given from outside would build some of them differently from the rest.
 unset BASE_KERNEL_FEATURES
 TAP="${BASE_KERNEL_TEST_TAP:-bktap0}"
