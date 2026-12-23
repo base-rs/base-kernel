@@ -117,6 +117,15 @@ impl Stack {
         self.ipv6_change.take()
     }
 
+    /// Whether the interface's configuration changed since the changes were last taken (`take_ipv6_change`, and `take_lease_change`): rarely, so that a caller need take them only then.
+    pub fn has_configuration_change(&self) -> bool {
+        #[cfg(feature = "ipv4")]
+        if self.lease_change.is_some() {
+            return true;
+        }
+        self.ipv6_change.is_some()
+    }
+
     /// Use `configuration` for the interface's IPv6.
     pub fn configure_ipv6(&mut self, configuration: slaac::Configuration) {
         self.ipv6 = configuration;

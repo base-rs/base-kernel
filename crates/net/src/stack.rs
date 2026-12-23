@@ -241,7 +241,7 @@ impl<S: FrameSink> Router<'_, S> {
 #[derive(Clone, Copy)]
 struct Local<'a> {
     #[cfg(feature = "ipv4")]
-    interface: Option<Interface>,
+    interface: Option<&'a Interface>,
     ipv6: &'a slaac::Configuration,
 }
 
@@ -360,7 +360,7 @@ impl Stack {
     fn local(&self) -> Local<'_> {
         Local {
             #[cfg(feature = "ipv4")]
-            interface: self.interface,
+            interface: self.interface.as_ref(),
             ipv6: &self.ipv6,
         }
     }
@@ -375,6 +375,7 @@ impl Stack {
         Link {
             interface: self
                 .interface
+                .as_ref()
                 .expect("a route over the interface needs one"),
             ipv6: &self.ipv6,
             #[cfg(feature = "ipv4")]
@@ -666,7 +667,7 @@ impl Stack {
         macro_rules! router {
             () => {
                 Router {
-                    link: self.interface.map(|interface| Link {
+                    link: self.interface.as_ref().map(|interface| Link {
                         interface,
                         ipv6: &self.ipv6,
                         #[cfg(feature = "ipv4")]
@@ -679,7 +680,7 @@ impl Stack {
                     loopback: &mut self.loopback,
                     local: Local {
                         #[cfg(feature = "ipv4")]
-                        interface: self.interface,
+                        interface: self.interface.as_ref(),
                         ipv6: &self.ipv6,
                     },
                 }
