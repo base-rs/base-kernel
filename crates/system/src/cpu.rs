@@ -12,7 +12,7 @@ use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
-/// A CPU's data: what other CPUs use to give it work, on cache lines of its own, then what only it uses, so that giving it work does not take from it the lines it reads as it runs (the adjacent-line prefetcher pairs lines, hence 128 bytes).
+/// A CPU's data: what other CPUs use to give it work, on cache lines of its own, then what it uses as it runs, which other CPUs touch only to set up its interrupts or to read its idle time, so that giving it work does not take from it the lines it reads as it runs (the adjacent-line prefetcher pairs lines, hence 128 bytes).
 #[repr(C, align(128))]
 pub struct Cpu {
     pub(crate) wake: Wake,
