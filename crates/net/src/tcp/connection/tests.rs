@@ -524,16 +524,28 @@ fn leaves_an_interactive_connections_acknowledgments_to_its_answers() {
     assert!(emitted(&mut server, 50).is_empty());
     assert_eq!(server.quick_acks, 1);
     server.quick_acks = 0;
-    // A request left unanswered: acknowledged when its timer expires, and the connection no longer interactive.
+    // A request read but not answered at once: acknowledged soon, as a peer may wait for it, and the connection still interactive.
     assert_eq!(read_all(&mut server), b"unanswered");
     assert!(emitted(&mut server, 50).is_empty());
-    server.poll(50 + ACK_DELAY);
-    let ack = emitted(&mut server, 50 + ACK_DELAY);
+    assert_eq!(server.next_deadline(), Some(50 + ANSWER_DELAY));
+    server.poll(50 + ANSWER_DELAY);
+    let ack = emitted(&mut server, 50 + ANSWER_DELAY);
     assert_eq!(ack[0].0.acknowledgment, client.next);
-    deliver(&mut client, &ack, 50 + ACK_DELAY);
+    deliver(&mut client, &ack, 50 + ANSWER_DELAY);
+    assert!(server.interactive);
+    // One not read: acknowledged when its timer expires, and the connection no longer interactive.
+    let unread = 60 + ANSWER_DELAY;
+    client.write([&b"unread"[..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, unread), unread);
+    assert!(emitted(&mut server, unread).is_empty());
+    server.poll(unread + ACK_DELAY);
+    let ack = emitted(&mut server, unread + ACK_DELAY);
+    assert_eq!(ack[0].0.acknowledgment, client.next);
+    deliver(&mut client, &ack, unread + ACK_DELAY);
     assert!(!server.interactive);
+    assert_eq!(read_all(&mut server), b"unread");
     // So the next, read, is acknowledged at once again; and data sent long after it arrived is no answer.
-    let late = 100 + 2 * ACK_DELAY;
+    let late = 100 + 3 * ACK_DELAY;
     client.write([&b"late"[..]]).unwrap();
     deliver(&mut server, &emitted(&mut client, late), late);
     assert_eq!(read_all(&mut server), b"late");
@@ -546,6 +558,22 @@ fn leaves_an_interactive_connections_acknowledgments_to_its_answers() {
     );
     assert!(!server.interactive);
     assert_eq!(read_all(&mut client), b"answeranswerednews");
+}
+
+#[test]
+fn takes_no_retransmission_for_an_answer() {
+    let (mut client, mut server) = pair();
+    // Data the server sent before any arrived, lost.
+    server.write([&b"lost"[..]]).unwrap();
+    assert_eq!(emitted(&mut server, 0).len(), 1);
+    let timeout = server.next_deadline().expect("the retransmission timer");
+    // Data from the client, just before the timer expires: what is sent again then is no answer.
+    client.write([&b"request"[..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, timeout - 1), timeout - 1);
+    server.poll(timeout);
+    let resent = emitted(&mut server, timeout);
+    assert_eq!(resent[0].1, b"lost");
+    assert!(!server.interactive);
 }
 
 #[test]

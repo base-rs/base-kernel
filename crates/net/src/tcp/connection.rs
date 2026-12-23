@@ -54,6 +54,8 @@ pub const SYN_ATTEMPTS: u32 = 6;
 pub const RETRANSMISSIONS: u32 = 15;
 /// The longest an acknowledgment is delayed.
 pub const ACK_DELAY: u64 = 40_000_000;
+/// The longest an interactive connection's acknowledgment waits, once its reader has taken all the data, for the answer to carry it: an answer written at once does, and a peer waiting for the acknowledgment before it sends the rest of a request, as Nagle's algorithm makes a peer that writes it in pieces, waits no longer.
+pub const ANSWER_DELAY: u64 = 1_000_000;
 /// How long a connection stays in TIME-WAIT, as on Linux.
 pub const TIME_WAIT: u64 = 60_000_000_000;
 /// How long a closed socket's connection waits in FIN-WAIT-2 for the peer's FIN, as Linux's `tcp_fin_timeout`.
@@ -226,6 +228,8 @@ pub struct Connection {
     interactive: bool,
     /// When data last arrived in order.
     data_received_at: Option<u64>,
+    /// Whether the reader of an interactive connection took all the data, whose acknowledgment then waits for the answer for no longer than `ANSWER_DELAY` from the next transmission; its deadline expiring then leaves the connection interactive.
+    awaiting_answer: bool,
 
     // Congestion control.
     algorithm: Algorithm,
@@ -341,6 +345,7 @@ impl Connection {
             quick_acks: QUICK_ACKS,
             interactive: false,
             data_received_at: None,
+            awaiting_answer: false,
             algorithm: Algorithm::Cubic,
             cubic: Cubic::default(),
             hystart: HyStart::default(),
@@ -668,10 +673,11 @@ impl Connection {
             // Advertise the opened window once it has grown enough to be worth a segment (RFC 1122, section 4.2.3.3); and, as Linux does, acknowledge at once data whose acknowledgment was delayed once the reader has taken it all, since the sender may be waiting for it, unless the connection is interactive, when the reader's answer will carry the acknowledgment.
             let opened = self.receive_window() - self.advertised.min(self.receive_window())
                 >= (BUFFER / 2).min(self.segment_size);
-            let drained =
-                self.receive_buffer.is_empty() && self.ack_deadline.is_some() && !self.interactive;
-            if opened || drained {
+            let drained = self.receive_buffer.is_empty() && self.ack_deadline.is_some();
+            if opened || (drained && !self.interactive) {
                 self.ack_pending = true;
+            } else if drained {
+                self.awaiting_answer = true;
             }
         }
         Ok(copied)
@@ -811,6 +817,7 @@ impl Connection {
         self.state = State::Closed;
         self.retransmit_deadline = None;
         self.ack_deadline = None;
+        self.awaiting_answer = false;
         self.close_deadline = None;
         self.ack_pending = false;
         self.release_sending();
@@ -1644,6 +1651,7 @@ impl Connection {
         self.last_acknowledgment = self.receive_next;
         self.ack_pending = false;
         self.ack_deadline = None;
+        self.awaiting_answer = false;
         self.unacknowledged_received = 0;
     }
 
@@ -1677,6 +1685,9 @@ impl Connection {
 
     /// Emit the segments the connection has to send now, through `emit`, which returns `false` when it has no room for one; the rest wait for the next call.
     pub fn transmit(&mut self, now: u64, emit: &mut impl FnMut(&Header, &[Fragment<'_>]) -> bool) {
+        if self.awaiting_answer {
+            self.ack_deadline = crate::earlier(self.ack_deadline, Some(now + ANSWER_DELAY));
+        }
         if let Some(sequence) = self.reset {
             let header = Header {
                 sequence,
@@ -1886,10 +1897,11 @@ impl Connection {
                 }
                 self.count_sent(self.next, length);
                 self.acknowledged_with_data();
-                // New data soon after data arrived: an answer, as Linux's `tcp_event_data_sent` counts one.
-                if self
-                    .data_received_at
-                    .is_some_and(|at| now.saturating_sub(at) < ACK_DELAY)
+                // New data, not sent again, soon after data arrived: an answer, as Linux's `tcp_event_new_data_sent` counts one.
+                if self.next == self.high
+                    && self
+                        .data_received_at
+                        .is_some_and(|at| now.saturating_sub(at) < ACK_DELAY)
                 {
                     self.interactive = true;
                 }
@@ -1979,8 +1991,10 @@ impl Connection {
         if self.ack_deadline.is_some_and(|deadline| now >= deadline) {
             self.ack_deadline = None;
             self.ack_pending = true;
-            // No answer carried it: acknowledged at once again, as Linux's delayed acknowledgment timer leaves ping-pong mode.
-            self.interactive = false;
+            // No answer carried it, nor was one awaited: acknowledged at once again, as Linux's delayed acknowledgment timer leaves ping-pong mode.
+            if !core::mem::take(&mut self.awaiting_answer) {
+                self.interactive = false;
+            }
         }
         if self.close_deadline.is_some_and(|deadline| now >= deadline) {
             self.close_now();
