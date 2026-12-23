@@ -73,10 +73,10 @@ impl Queue {
 /// Make `thread` ready on its CPU, interrupting that CPU if it is halted.
 pub(crate) fn enqueue(thread: Arc<Thread>) {
     let target = &cpu::all()[thread.cpu];
-    let mut queue = target.queue.lock();
+    let mut queue = target.wake.queue.lock();
     queue.ready.push_back(thread);
-    target.enqueued.fetch_add(1, Ordering::Release);
-    let halted = target.idle.load(Ordering::SeqCst) == HALTED;
+    target.wake.enqueued.fetch_add(1, Ordering::Release);
+    let halted = target.wake.idle.load(Ordering::SeqCst) == HALTED;
     drop(queue);
     if halted {
         apic::send_wake(target.apic_id);
@@ -118,7 +118,8 @@ pub fn park(deadline: Option<u64>) {
         if time::monotonic_nanoseconds() >= deadline {
             return;
         }
-        cpu.queue
+        cpu.wake
+            .queue
             .lock()
             .timers
             .insert((deadline, thread.id), thread.clone());
@@ -132,7 +133,7 @@ pub fn park(deadline: Option<u64>) {
         Err(_) => thread.state.store(RUNNING, Ordering::Release),
     }
     if let Some(deadline) = deadline {
-        cpu.queue.lock().timers.remove(&(deadline, thread.id));
+        cpu.wake.queue.lock().timers.remove(&(deadline, thread.id));
     }
 }
 
@@ -141,7 +142,7 @@ pub fn yield_now() {
     let thread = super::current();
     let cpu = cpu::current();
     {
-        let mut queue = cpu.queue.lock();
+        let mut queue = cpu.wake.queue.lock();
         if queue.ready.is_empty()
             && queue
                 .timers
@@ -177,7 +178,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
         crate::interrupt::dispatch(cpu);
         let now = time::monotonic_nanoseconds();
         let (next, deadline, enqueued) = {
-            let mut queue = cpu.queue.lock();
+            let mut queue = cpu.wake.queue.lock();
             while let Some(entry) = queue.timers.first_entry() {
                 if entry.key().0 > now {
                     break;
@@ -188,7 +189,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 let next = queue.ready.pop_front();
                 if next.is_none() {
                     // Waiting in MWAIT, a CPU is woken by the count's write, as a polling one is.
-                    cpu.idle.store(
+                    cpu.wake.idle.store(
                         if polled && !mwait { HALTED } else { POLLING },
                         Ordering::SeqCst,
                     );
@@ -200,7 +201,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                         .first_key_value()
                         .map(|((deadline, _), _)| *deadline),
                     // The count as the queue was found empty, under its lock, so that a thread made ready since, even before the monitor is armed, ends the wait.
-                    cpu.enqueued.load(Ordering::Acquire),
+                    cpu.wake.enqueued.load(Ordering::Acquire),
                 )
             } else {
                 (None, None, 0)
@@ -227,10 +228,10 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
             }
             None if !polled => {
                 // Poll until work arrives, a device interrupts, a timer is due, or the polling time is over; then look again, halting if there is still nothing to do. Interrupts are enabled meanwhile, so that a device's is taken at once.
-                let enqueued = cpu.enqueued.load(Ordering::Acquire);
+                let enqueued = cpu.wake.enqueued.load(Ordering::Acquire);
                 let end = (now + POLL_NANOSECONDS).min(deadline.unwrap_or(u64::MAX));
                 let quiet = || {
-                    cpu.enqueued.load(Ordering::Acquire) == enqueued
+                    cpu.wake.enqueued.load(Ordering::Acquire) == enqueued
                         && cpu.interrupts.load(Ordering::Relaxed) == 0
                 };
                 let since = cpu.begin_idle();
@@ -241,7 +242,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 arch::disable_interrupts();
                 cpu.end_idle(since);
                 polled = quiet();
-                cpu.idle.store(BUSY, Ordering::SeqCst);
+                cpu.wake.idle.store(BUSY, Ordering::SeqCst);
             }
             None if mwait => {
                 // Having polled: until work arrives, a device interrupts, or a timer is due, the monitor armed first, so that a write after the check below still ends the wait.
@@ -250,8 +251,8 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                     deadline.map_or(longest, |deadline| deadline.min(longest)),
                 ));
                 let since = cpu.begin_idle();
-                arch::monitor((&raw const cpu.enqueued).cast());
-                if cpu.enqueued.load(Ordering::Acquire) == enqueued
+                arch::monitor((&raw const cpu.wake.enqueued).cast());
+                if cpu.wake.enqueued.load(Ordering::Acquire) == enqueued
                     && cpu.interrupts.load(Ordering::Relaxed) == 0
                 {
                     arch::wait_for_write_or_interrupt();
@@ -259,7 +260,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 cpu.end_idle(since);
                 // Woken, it polls first again when next idle, as after halting.
                 polled = false;
-                cpu.idle.store(BUSY, Ordering::SeqCst);
+                cpu.wake.idle.store(BUSY, Ordering::SeqCst);
             }
             None => {
                 apic::set_deadline(deadline);
@@ -267,7 +268,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 arch::wait_for_interrupt();
                 cpu.end_idle(since);
                 polled = false;
-                cpu.idle.store(BUSY, Ordering::SeqCst);
+                cpu.wake.idle.store(BUSY, Ordering::SeqCst);
             }
         }
     }
