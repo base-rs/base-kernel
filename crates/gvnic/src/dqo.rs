@@ -107,9 +107,12 @@ const BURST_DESCRIPTORS: u32 = 2 + LARGE.div_ceil(DATA_LIMIT) as u32;
 /// The buffer queue's doorbell is rung as its tail reaches a multiple of this.
 const BATCH: u32 = 32;
 
-/// Written to an interrupt doorbell: enable it, its interval unchanged; and, at first, enabled, its interval none.
+/// Written to an interrupt doorbell: enable it, its interval unchanged; and, at first, enabled, with the interval in 2 µs units from bit 5 (Linux's `gve_setup_itr_interval_dqo`).
 const ENABLE: u32 = 1 << 0;
 const NO_UPDATE: u32 = 3 << 3;
+const INTERVAL_SHIFT: u32 = 5;
+/// The least time between the receive queue's interrupts, in microseconds, as Linux's driver sets it (`GVE_RX_IRQ_RATELIMIT_US_DQO`): frames that arrive within it of the last interrupt wait in the queue for the next, so that a burst is taken in larger batches, and acknowledged in fewer segments, rather than an interrupt, and a wake, a frame or two. A rate limit, not a delay, as far as measured: a lone connection's round trip on GCE's C4 was unchanged by it. The transmit queue's interrupt, which wakes senders waiting for room, is left without one, where Linux's waits 50 µs (`GVE_TX_IRQ_RATELIMIT_US_DQO`).
+const RECEIVE_INTERVAL: u32 = 20;
 
 /// A transmit buffer: free, in flight, or missed by the device, which is to re-inject it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,7 +349,10 @@ impl<H: Hardware> QueuePair<H> {
             },
         )?;
         receive.doorbell = doorbell(&self.hardware, receive.resources.read32(0))?;
-        self.hardware.ring(self.interrupts[1], ENABLE.to_le());
+        self.hardware.ring(
+            self.interrupts[1],
+            (ENABLE | (RECEIVE_INTERVAL / 2) << INTERVAL_SHIFT).to_le(),
+        );
         self.post();
         Ok(())
     }
