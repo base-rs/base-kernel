@@ -118,6 +118,8 @@ struct Socket {
     submitted: usize,
     /// The handle closed with owned output still to copy: the connection closes once it has been.
     closing: bool,
+    /// Whether it is among the connections whose transmissions wait for `transmit_deferred`.
+    deferred: bool,
 }
 
 impl core::fmt::Debug for Socket {
@@ -144,6 +146,7 @@ impl Socket {
             submissions: VecDeque::new(),
             submitted: 0,
             closing: false,
+            deferred: false,
         }
     }
 
@@ -302,6 +305,9 @@ pub struct TcpSockets {
     key: [u64; 2],
     /// Connections that had segments to send when the device had no room: they try again when it has.
     blocked: Vec<u32>,
+    /// Whether the transmissions that received segments call for wait for `transmit_deferred` (`defer_transmissions`), and the connections whose do.
+    deferring: bool,
+    deferred: Vec<u32>,
     /// No later than the earliest of the connections' deadlines: kept as connections set them, and made exact by `poll`, so that asking costs nothing. It may be early, when a deadline is put off or a connection goes, which costs a `poll` with nothing due.
     earliest: Option<u64>,
     wakers: Vec<Waker>,
@@ -448,6 +454,7 @@ impl TcpSockets {
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(index);
         self.blocked.retain(|&blocked| blocked != index);
+        self.deferred.retain(|&deferred| deferred != index);
     }
 
     // Binding.
@@ -1047,8 +1054,16 @@ impl TcpSockets {
             };
             if open || !connection.accepts_new_syn(segment) {
                 connection.receive(segment, payload, now);
+                let gap = connection.has_gap();
                 if connection.growth() > 0 {
                     self.grant(index);
+                }
+                if self.deferring && !gap {
+                    let socket = at(&mut self.slots, index);
+                    if !core::mem::replace(&mut socket.deferred, true) {
+                        self.deferred.push(index);
+                    }
+                    return;
                 }
                 self.transmit(index, now, emit);
                 return;
@@ -1238,6 +1253,20 @@ impl TcpSockets {
     /// Transmit again for the connections that found the device full, now that it may have room.
     pub fn retry_blocked(&mut self, now: u64, emit: &mut (impl Emit + ?Sized)) {
         for index in core::mem::take(&mut self.blocked) {
+            self.transmit(index, now, emit);
+        }
+    }
+
+    /// Hold back the transmissions that received segments call for until `transmit_deferred`, for a batch of frames received together, so that a connection given many of its segments acknowledges them all in one, as Linux's does, whose drivers merge a batch's segments before TCP sees them (GRO); but not while it holds data beyond a gap, whose every segment is acknowledged alone (`Connection::has_gap`).
+    pub fn defer_transmissions(&mut self) {
+        self.deferring = true;
+    }
+
+    /// Transmit for the connections whose transmissions were held back, and hold back no more.
+    pub fn transmit_deferred(&mut self, now: u64, emit: &mut (impl Emit + ?Sized)) {
+        self.deferring = false;
+        for index in core::mem::take(&mut self.deferred) {
+            at(&mut self.slots, index).deferred = false;
             self.transmit(index, now, emit);
         }
     }

@@ -848,6 +848,11 @@ impl Connection {
     }
 
     /// Whether a SYN may reopen this connection's addresses: a SYN beyond its sequence numbers, while it waits out TIME-WAIT (RFC 6191).
+    /// Whether data is held beyond a gap: each segment that arrives then is acknowledged at once, alone, so that a sender counting duplicate acknowledgments learns of the loss (RFC 5681, section 4.2).
+    pub fn has_gap(&self) -> bool {
+        !self.out_of_order.is_empty()
+    }
+
     pub fn accepts_new_syn(&self, segment: &Header) -> bool {
         self.state == State::TimeWait
             && segment.flags.contains(Flags::SYN)

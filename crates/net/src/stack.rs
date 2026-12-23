@@ -954,6 +954,16 @@ impl Stack {
         self.tcp.waiters(id)
     }
 
+    /// Hold back what TCP transmits for the frames received from now until `transmit_deferred`, for a batch of frames received together, so that each connection answers all of its at once (`TcpSockets::defer_transmissions`).
+    pub fn defer_transmissions(&mut self) {
+        self.tcp.defer_transmissions();
+    }
+
+    /// Transmit what TCP held back for the frames received since `defer_transmissions`, and hold back no more.
+    pub fn transmit_deferred(&mut self, now: u64, sink: &mut impl FrameSink) {
+        self.tcp(now, sink, |tcp, emit| tcp.transmit_deferred(now, emit));
+    }
+
     /// Take the wakers of TCP operations that may now proceed, and the owners of output TCP has finished with, to wake and drop once the stack is released.
     pub fn take_effects(&mut self, wakers: &mut Vec<Waker>, released: &mut Vec<Owner>) {
         self.tcp.take_effects(wakers, released);

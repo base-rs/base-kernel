@@ -910,6 +910,8 @@ impl Shard {
         }
         // With offloads off, the device is not trusted to have verified checksums either.
         let offload = OFFLOAD.load(Ordering::Relaxed);
+        // Each connection answers the batch's segments at once, after it: one acknowledgment for all, as Linux's after GRO.
+        stack.defer_transmissions();
         let received = device.receive(BATCH, |frame, verified, mut transmitter| {
             let verified = verified && offload;
             #[cfg(feature = "ipv4")]
@@ -923,6 +925,7 @@ impl Shard {
                 forwards.push((steering, frame.to_vec(), verified));
             }
         });
+        stack.transmit_deferred(now, &mut Sink(Some(&mut device.transmitter())));
         if due {
             stack.poll(now, &mut Sink(Some(&mut device.transmitter())));
         }
