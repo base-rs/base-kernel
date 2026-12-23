@@ -524,7 +524,7 @@ fn leaves_an_interactive_connections_acknowledgments_to_its_answers() {
     assert!(emitted(&mut server, 50).is_empty());
     assert_eq!(server.quick_acks, 1);
     server.quick_acks = 0;
-    // A request read but not answered at once: acknowledged soon, as a peer may wait for it, and the connection still interactive.
+    // A request read but not answered at once: acknowledged soon, as a peer may wait for it, and the connection interactive again only once it answers.
     assert_eq!(read_all(&mut server), b"unanswered");
     assert!(emitted(&mut server, 50).is_empty());
     assert_eq!(server.next_deadline(), Some(50 + ANSWER_DELAY));
@@ -532,6 +532,13 @@ fn leaves_an_interactive_connections_acknowledgments_to_its_answers() {
     let ack = emitted(&mut server, 50 + ANSWER_DELAY);
     assert_eq!(ack[0].0.acknowledgment, client.next);
     deliver(&mut client, &ack, 50 + ANSWER_DELAY);
+    assert!(!server.interactive);
+    server.write([&b"answer"[..]]).unwrap();
+    deliver(
+        &mut client,
+        &emitted(&mut server, 50 + ANSWER_DELAY),
+        50 + ANSWER_DELAY,
+    );
     assert!(server.interactive);
     // One not read: acknowledged when its timer expires, and the connection no longer interactive.
     let unread = 60 + ANSWER_DELAY;
@@ -557,7 +564,7 @@ fn leaves_an_interactive_connections_acknowledgments_to_its_answers() {
         late + ACK_DELAY,
     );
     assert!(!server.interactive);
-    assert_eq!(read_all(&mut client), b"answeranswerednews");
+    assert_eq!(read_all(&mut client), b"answeransweredanswernews");
 }
 
 #[test]

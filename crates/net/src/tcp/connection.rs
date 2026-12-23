@@ -228,7 +228,7 @@ pub struct Connection {
     interactive: bool,
     /// When data last arrived in order.
     data_received_at: Option<u64>,
-    /// Whether the reader of an interactive connection took all the data, whose acknowledgment then waits for the answer for no longer than `ANSWER_DELAY` from the next transmission; its deadline expiring then leaves the connection interactive.
+    /// Whether the reader of an interactive connection took all the data, whose acknowledgment then waits for the answer for no longer than `ANSWER_DELAY` from the next transmission.
     awaiting_answer: bool,
 
     // Congestion control.
@@ -1991,10 +1991,9 @@ impl Connection {
         if self.ack_deadline.is_some_and(|deadline| now >= deadline) {
             self.ack_deadline = None;
             self.ack_pending = true;
-            // No answer carried it, nor was one awaited: acknowledged at once again, as Linux's delayed acknowledgment timer leaves ping-pong mode.
-            if !core::mem::take(&mut self.awaiting_answer) {
-                self.interactive = false;
-            }
+            // No answer carried it: acknowledged at once again, as Linux's delayed acknowledgment timer leaves ping-pong mode, until an answer follows what arrives again.
+            self.awaiting_answer = false;
+            self.interactive = false;
         }
         if self.close_deadline.is_some_and(|deadline| now >= deadline) {
             self.close_now();
