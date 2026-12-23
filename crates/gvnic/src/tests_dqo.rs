@@ -83,9 +83,12 @@ fn sets_up_dqo_queues_without_page_lists() {
         // Its buffer queue's tail as last rung: all but one of its buffers posted, the device told of them in batches of 32.
         assert_eq!((queue.size, queue.buffers, queue.filled), (64, 64, 32));
     }
-    // The transmit queues' interrupts enabled at once; the receive queues', at least 20 µs apart, in 2 µs units from bit 5.
+    // The transmit queues' interrupts at least 50 µs apart, and the receive queues' 20 µs, in 2 µs units from bit 5.
     for block in 0..2 {
-        assert_eq!(state.doorbells[&(INTERRUPT_DOORBELLS + block)], ENABLE);
+        assert_eq!(
+            state.doorbells[&(INTERRUPT_DOORBELLS + block)],
+            ENABLE | (25 << 5)
+        );
     }
     for block in 2..4 {
         assert_eq!(
