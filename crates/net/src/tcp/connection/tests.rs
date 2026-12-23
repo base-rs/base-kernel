@@ -600,6 +600,19 @@ fn acknowledges_every_second_full_segment_at_once() {
 }
 
 #[test]
+fn counts_what_reassembly_takes_as_unacknowledged() {
+    let (mut client, mut server) = pair();
+    client.write([&[7; 2 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    // The second first, held beyond the gap; then the first, which fills it.
+    deliver(&mut server, &segments[1..], 0);
+    assert!(server.acknowledges_at_once());
+    deliver(&mut server, &segments[..1], 0);
+    assert_eq!(server.unacknowledged_received, 2 * SEGMENT);
+    assert!(!server.acknowledges_at_once());
+}
+
+#[test]
 fn moves_more_than_both_buffers_hold() {
     let (mut client, mut server) = pair();
     let total = 3 * BUFFER + 12_345;

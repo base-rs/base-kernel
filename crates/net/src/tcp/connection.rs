@@ -1336,10 +1336,12 @@ impl Connection {
                 // Nothing new: a retransmission, to acknowledge again.
                 self.ack_pending = true;
             } else if sequence == self.receive_next {
+                let from = self.receive_next;
                 self.receive_buffer.extend(data);
                 self.receive_next = self.receive_next + data.len() as u32;
-                self.unacknowledged_received += data.len();
                 let filled = self.reassemble();
+                // What arrived, and what it let reassembly take from beyond the gap it filled.
+                self.unacknowledged_received += (self.receive_next - from) as usize;
                 self.measure_receive(segment, data.len(), now);
                 self.adjust_receive_space(now);
                 self.data_received_at = Some(now);
