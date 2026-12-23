@@ -208,7 +208,7 @@ profile_stop() {
 	curl -fs --max-time 30 "http://\$1:8/profile/stop" >/tmp/profile.txt || { echo "bench: the profile of \$4 could not end"; return 0; }
 	awk -v prefix="bench-profile \$3 \$4" '!/^0x/ { print prefix, \$0; next } ++listed <= 1500 { print prefix, \$0; next } { others += \$2 } END { print prefix, "others", others + 0 }' /tmp/profile.txt
 }
-# The client's TCP counters that changed over a measurement, as Linux's `nstat` says them, on a line of their own: the segments it sent again, and those of the server's that came out of order or twice, as a sign of losses either way.
+# The client's TCP counters that changed over a measurement, as Linux's nstat says them, on a line of their own: the segments it sent again, and those of the server's that came out of order or twice, as a sign of losses either way.
 tcp_counters() {
 	echo "bench-tcp \$1 \$2 \$3 \$4 \$(nstat 2>/dev/null | awk '/^Tcp/ && \$2 != 0 { printf "%s=%s ", \$1, \$2 }')"
 }
