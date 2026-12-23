@@ -12,15 +12,13 @@ use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
+/// A CPU's data: what other CPUs use to give it work, on cache lines of its own, then what only it uses, so that giving it work does not take from it the lines it reads as it runs (the adjacent-line prefetcher pairs lines, hence 128 bytes).
+#[repr(C, align(128))]
 pub struct Cpu {
+    pub(crate) wake: Wake,
     pub index: usize,
+    /// Read by another CPU only to interrupt this one, halted, which costs far more than the line.
     pub apic_id: u32,
-    /// Runnable threads and timed waits, for the threads placed on this CPU.
-    pub(crate) queue: Mutex<Queue>,
-    /// `scheduler::BUSY`, `POLLING` or `HALTED`: whether giving this CPU work needs an interrupt. Changed to `POLLING` and `HALTED` only under `queue`.
-    pub(crate) idle: AtomicU8,
-    /// Counts threads made ready, so that a polling idle loop sees new work without taking `queue`.
-    pub(crate) enqueued: AtomicU64,
     /// The idle loop's saved stack pointer, while a thread runs.
     pub(crate) idle_stack_pointer: UnsafeCell<u64>,
     /// The running thread, which the idle loop keeps alive; null in the idle loop.
@@ -39,6 +37,17 @@ pub struct Cpu {
         Mutex<[Option<crate::interrupt::Target>; crate::interrupt::DEVICE_VECTORS]>,
 }
 
+/// What another CPU uses to give a CPU work (`scheduler::enqueue`), together, as it uses all of it, and which the CPU's idle loop waits on the writes to (`arch::monitor`).
+#[repr(C, align(128))]
+pub(crate) struct Wake {
+    /// Runnable threads and timed waits, for the threads placed on this CPU.
+    pub(crate) queue: Mutex<Queue>,
+    /// Counts threads made ready, so that a polling idle loop sees new work without taking `queue`.
+    pub(crate) enqueued: AtomicU64,
+    /// `scheduler::BUSY`, `POLLING` or `HALTED`: whether giving this CPU work needs an interrupt. Changed to `POLLING` and `HALTED` only under `queue`.
+    pub(crate) idle: AtomicU8,
+}
+
 // SAFETY: `idle_stack_pointer` and `current` are accessed only by their own CPU; everything else is synchronized.
 unsafe impl Sync for Cpu {}
 
@@ -54,11 +63,13 @@ pub fn init(apic_ids: Vec<u32>) {
             .into_iter()
             .enumerate()
             .map(|(index, apic_id)| Cpu {
+                wake: Wake {
+                    queue: Mutex::new(Queue::new()),
+                    enqueued: AtomicU64::new(0),
+                    idle: AtomicU8::new(0),
+                },
                 index,
                 apic_id,
-                queue: Mutex::new(Queue::new()),
-                idle: AtomicU8::new(0),
-                enqueued: AtomicU64::new(0),
                 idle_stack_pointer: UnsafeCell::new(0),
                 current: Cell::new(core::ptr::null()),
                 interrupts: AtomicU64::new(0),
