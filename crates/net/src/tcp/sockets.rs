@@ -1054,11 +1054,11 @@ impl TcpSockets {
             };
             if open || !connection.accepts_new_syn(segment) {
                 connection.receive(segment, payload, now);
-                let gap = connection.has_gap();
+                let at_once = connection.acknowledges_at_once();
                 if connection.growth() > 0 {
                     self.grant(index);
                 }
-                if self.deferring && !gap {
+                if self.deferring && !at_once {
                     let socket = at(&mut self.slots, index);
                     if !core::mem::replace(&mut socket.deferred, true) {
                         self.deferred.push(index);
@@ -1257,7 +1257,7 @@ impl TcpSockets {
         }
     }
 
-    /// Hold back the transmissions that received segments call for until `transmit_deferred`, for a batch of frames received together, so that a connection given many of its segments acknowledges them all in one, as Linux's does, whose drivers merge a batch's segments before TCP sees them (GRO); but not while it holds data beyond a gap, whose every segment is acknowledged alone (`Connection::has_gap`).
+    /// Hold back the transmissions that received segments call for until `transmit_deferred`, for a batch of frames received together, so that a connection given many of its segments acknowledges them all in one, as Linux's does, whose drivers merge a batch's segments before TCP sees them (GRO); but not what a connection acknowledges at once (`Connection::acknowledges_at_once`).
     pub fn defer_transmissions(&mut self) {
         self.deferring = true;
     }

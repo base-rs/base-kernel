@@ -89,4 +89,18 @@ fn acknowledges_a_batch_of_segments_at_once_after_it() {
         sent_tcp(frames.sent.last().unwrap()).0.acknowledgment,
         Sequence(6_001)
     );
+    // A batch bringing more than a merged segment would is acknowledged once it has brought that much, as Linux's would be.
+    let sent = frames.sent.len();
+    stack.defer_transmissions();
+    for step in 0..66 {
+        let frame = tcp_frame(&data(6_001 + 1000 * step), &[7; 1000]);
+        stack.receive(&frame, 4, &mut frames, &mut Vec::new());
+    }
+    assert_eq!(frames.sent.len(), sent + 1);
+    assert_eq!(
+        sent_tcp(frames.sent.last().unwrap()).0.acknowledgment,
+        Sequence(72_001)
+    );
+    stack.transmit_deferred(4, &mut frames);
+    assert_eq!(frames.sent.len(), sent + 1, "nothing left to acknowledge");
 }

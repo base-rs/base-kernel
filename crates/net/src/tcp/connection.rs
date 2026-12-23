@@ -56,6 +56,8 @@ pub const RETRANSMISSIONS: u32 = 15;
 pub const ACK_DELAY: u64 = 40_000_000;
 /// The longest an interactive connection's acknowledgment waits, once its reader has taken all the data, for the answer to carry it: an answer written at once does, and a peer waiting for the acknowledgment before it sends the rest of a request, as Nagle's algorithm makes a peer that writes it in pieces, waits no longer.
 pub const ANSWER_DELAY: u64 = 1_000_000;
+/// The most a connection receives, unacknowledged, in a batch of frames, before it acknowledges at once: as much as Linux's drivers merge into one segment (GRO), which Linux acknowledges as one, so that a sender whose window grows by the acknowledgment, not the bytes acknowledged, grows as it would.
+pub const STRETCH_LIMIT: usize = 65_536;
 /// How long a connection stays in TIME-WAIT, as on Linux.
 pub const TIME_WAIT: u64 = 60_000_000_000;
 /// How long a closed socket's connection waits in FIN-WAIT-2 for the peer's FIN, as Linux's `tcp_fin_timeout`.
@@ -847,12 +849,12 @@ impl Connection {
         }
     }
 
-    /// Whether a SYN may reopen this connection's addresses: a SYN beyond its sequence numbers, while it waits out TIME-WAIT (RFC 6191).
-    /// Whether data is held beyond a gap: each segment that arrives then is acknowledged at once, alone, so that a sender counting duplicate acknowledgments learns of the loss (RFC 5681, section 4.2).
-    pub fn has_gap(&self) -> bool {
-        !self.out_of_order.is_empty()
+    /// Whether what arrived is to be acknowledged now, rather than with the rest of a batch of frames (`TcpSockets::defer_transmissions`): while data is held beyond a gap, each segment, alone, so that a sender counting duplicate acknowledgments learns of the loss (RFC 5681, section 4.2); and once `STRETCH_LIMIT` bytes are unacknowledged.
+    pub fn acknowledges_at_once(&self) -> bool {
+        !self.out_of_order.is_empty() || self.unacknowledged_received >= STRETCH_LIMIT
     }
 
+    /// Whether a SYN may reopen this connection's addresses: a SYN beyond its sequence numbers, while it waits out TIME-WAIT (RFC 6191).
     pub fn accepts_new_syn(&self, segment: &Header) -> bool {
         self.state == State::TimeWait
             && segment.flags.contains(Flags::SYN)
