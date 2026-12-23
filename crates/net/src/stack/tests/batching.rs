@@ -103,4 +103,29 @@ fn acknowledges_a_batch_of_segments_at_once_after_it() {
     );
     stack.transmit_deferred(4, &mut frames);
     assert_eq!(frames.sent.len(), sent + 1, "nothing left to acknowledge");
+    // A segment that ends what its sender wrote goes on at once, as GRO delivers one, with what came before it in the batch.
+    let sent = frames.sent.len();
+    stack.defer_transmissions();
+    for step in 0..2 {
+        let frame = tcp_frame(&data(72_001 + 1000 * step), &[6; 1000]);
+        stack.receive(&frame, 5, &mut frames, &mut Vec::new());
+    }
+    assert_eq!(frames.sent.len(), sent);
+    let push = Header {
+        flags: Flags::ACK | Flags::PSH,
+        ..data(74_001)
+    };
+    stack.receive(
+        &tcp_frame(&push, &[5; 1000]),
+        5,
+        &mut frames,
+        &mut Vec::new(),
+    );
+    assert_eq!(frames.sent.len(), sent + 1);
+    assert_eq!(
+        sent_tcp(frames.sent.last().unwrap()).0.acknowledgment,
+        Sequence(75_001)
+    );
+    stack.transmit_deferred(5, &mut frames);
+    assert_eq!(frames.sent.len(), sent + 1);
 }

@@ -1058,7 +1058,11 @@ impl TcpSockets {
                 if connection.growth() > 0 {
                     self.grant(index);
                 }
-                if self.deferring && !at_once {
+                // As Linux's GRO merges segments, but delivers at once one that ends what its sender wrote, or opens, finishes or resets the connection: so that a request is answered while its connection is still at hand.
+                let ends = segment
+                    .flags
+                    .intersects(Flags::PSH | Flags::FIN | Flags::RST | Flags::SYN);
+                if self.deferring && !at_once && !ends {
                     let socket = at(&mut self.slots, index);
                     if !core::mem::replace(&mut socket.deferred, true) {
                         self.deferred.push(index);
@@ -1257,7 +1261,7 @@ impl TcpSockets {
         }
     }
 
-    /// Hold back the transmissions that received segments call for until `transmit_deferred`, for a batch of frames received together, so that a connection given many of its segments acknowledges them all in one, as Linux's does, whose drivers merge a batch's segments before TCP sees them (GRO); but not what a connection acknowledges at once (`Connection::acknowledges_at_once`).
+    /// Hold back the transmissions that received segments call for until `transmit_deferred`, for a batch of frames received together, so that a connection given many of its segments acknowledges them all in one, as Linux's does, whose drivers merge a batch's segments before TCP sees them (GRO); but not a segment that ends what its sender wrote, or opens, finishes or resets the connection, which, as GRO does, goes on at once, nor what a connection acknowledges at once (`Connection::acknowledges_at_once`).
     pub fn defer_transmissions(&mut self) {
         self.deferring = true;
     }
