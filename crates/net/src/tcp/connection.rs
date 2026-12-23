@@ -222,6 +222,10 @@ pub struct Connection {
     last_invalid_ack: Option<u64>,
     /// Segments still to acknowledge at once.
     quick_acks: u32,
+    /// Whether the connection answers what it receives, as a server answers requests, so that its acknowledgments wait for the answers, which carry them, as Linux's ping-pong mode: entered when it sends new data within `ACK_DELAY` of receiving some, and left when an acknowledgment it delayed is due unanswered.
+    interactive: bool,
+    /// When data last arrived in order.
+    data_received_at: Option<u64>,
 
     // Congestion control.
     algorithm: Algorithm,
@@ -335,6 +339,8 @@ impl Connection {
             probes: 0,
             last_invalid_ack: None,
             quick_acks: QUICK_ACKS,
+            interactive: false,
+            data_received_at: None,
             algorithm: Algorithm::Cubic,
             cubic: Cubic::default(),
             hystart: HyStart::default(),
@@ -659,10 +665,11 @@ impl Connection {
         if !peek {
             self.receive_buffer.drain(..copied);
             self.read_total += copied as u64;
-            // Advertise the opened window once it has grown enough to be worth a segment (RFC 1122, section 4.2.3.3); and, as Linux does, acknowledge at once data whose acknowledgment was delayed once the reader has taken it all, since the sender may be waiting for it.
+            // Advertise the opened window once it has grown enough to be worth a segment (RFC 1122, section 4.2.3.3); and, as Linux does, acknowledge at once data whose acknowledgment was delayed once the reader has taken it all, since the sender may be waiting for it, unless the connection is interactive, when the reader's answer will carry the acknowledgment.
             let opened = self.receive_window() - self.advertised.min(self.receive_window())
                 >= (BUFFER / 2).min(self.segment_size);
-            let drained = self.receive_buffer.is_empty() && self.ack_deadline.is_some();
+            let drained =
+                self.receive_buffer.is_empty() && self.ack_deadline.is_some() && !self.interactive;
             if opened || drained {
                 self.ack_pending = true;
             }
@@ -1321,7 +1328,9 @@ impl Connection {
                 let filled = self.reassemble();
                 self.measure_receive(segment, data.len(), now);
                 self.adjust_receive_space(now);
-                let quick = self.quick_acks > 0;
+                self.data_received_at = Some(now);
+                // An interactive connection's answers carry its acknowledgments, as Linux's ping-pong mode leaves quick acknowledgments.
+                let quick = self.quick_acks > 0 && !self.interactive;
                 if quick {
                     self.quick_acks -= 1;
                 }
@@ -1618,7 +1627,6 @@ impl Connection {
         }
     }
 
-    /// A segment carrying an acknowledgment was sent.
     /// Whether TS.Recent may still be compared with: recorded less than 24 days ago (RFC 7323, section 5.5).
     fn recent_valid(&self, now: u64) -> bool {
         now.saturating_sub(self.recent_at) < TIMESTAMP_LIFETIME
@@ -1629,6 +1637,7 @@ impl Connection {
         ((now / TIMESTAMP_TICK) as u32).wrapping_add(self.timestamp_offset)
     }
 
+    /// A segment carrying an acknowledgment was sent.
     fn acknowledged(&mut self) {
         // The window as the segment just sent offered it, from where it acknowledged.
         self.advertised = self.window_field(self.receive_shift) << self.receive_shift;
@@ -1877,6 +1886,13 @@ impl Connection {
                 }
                 self.count_sent(self.next, length);
                 self.acknowledged_with_data();
+                // New data soon after data arrived: an answer, as Linux's `tcp_event_data_sent` counts one.
+                if self
+                    .data_received_at
+                    .is_some_and(|at| now.saturating_sub(at) < ACK_DELAY)
+                {
+                    self.interactive = true;
+                }
                 pipe += length;
                 let end = self.next + (length + usize::from(fin)) as u32;
                 // In recovery, which clears the sample, nothing is timed: the acknowledgment that covers new data waits for the holes below it, which are sent again (Karn's algorithm, RFC 6298, section 3).
@@ -1963,6 +1979,8 @@ impl Connection {
         if self.ack_deadline.is_some_and(|deadline| now >= deadline) {
             self.ack_deadline = None;
             self.ack_pending = true;
+            // No answer carried it: acknowledged at once again, as Linux's delayed acknowledgment timer leaves ping-pong mode.
+            self.interactive = false;
         }
         if self.close_deadline.is_some_and(|deadline| now >= deadline) {
             self.close_now();

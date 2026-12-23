@@ -494,6 +494,61 @@ fn transfers_data_both_ways_and_acknowledges_it() {
 }
 
 #[test]
+fn leaves_an_interactive_connections_acknowledgments_to_its_answers() {
+    let (mut client, mut server) = pair();
+    // A request, read: acknowledged at once, the connection not yet known to answer.
+    client.write([&b"request"[..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, 10), 10);
+    assert_eq!(read_all(&mut server), b"request");
+    let ack = emitted(&mut server, 10);
+    assert_eq!((ack.len(), ack[0].1.len()), (1, 0));
+    deliver(&mut client, &ack, 10);
+    // Answered soon after: interactive.
+    server.write([&b"answer"[..]]).unwrap();
+    deliver(&mut client, &emitted(&mut server, 20), 20);
+    assert!(server.interactive);
+    // The next request, read, is acknowledged by its answer alone.
+    client.write([&b"again"[..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, 30), 30);
+    assert_eq!(read_all(&mut server), b"again");
+    assert!(emitted(&mut server, 30).is_empty(), "the answer carries it");
+    server.write([&b"answered"[..]]).unwrap();
+    let answer = emitted(&mut server, 40);
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0].0.acknowledgment, client.next);
+    deliver(&mut client, &answer, 40);
+    // Quick acknowledgments wait for the answer too.
+    server.quick_acks = 1;
+    client.write([&b"unanswered"[..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, 50), 50);
+    assert!(emitted(&mut server, 50).is_empty());
+    assert_eq!(server.quick_acks, 1);
+    server.quick_acks = 0;
+    // A request left unanswered: acknowledged when its timer expires, and the connection no longer interactive.
+    assert_eq!(read_all(&mut server), b"unanswered");
+    assert!(emitted(&mut server, 50).is_empty());
+    server.poll(50 + ACK_DELAY);
+    let ack = emitted(&mut server, 50 + ACK_DELAY);
+    assert_eq!(ack[0].0.acknowledgment, client.next);
+    deliver(&mut client, &ack, 50 + ACK_DELAY);
+    assert!(!server.interactive);
+    // So the next, read, is acknowledged at once again; and data sent long after it arrived is no answer.
+    let late = 100 + 2 * ACK_DELAY;
+    client.write([&b"late"[..]]).unwrap();
+    deliver(&mut server, &emitted(&mut client, late), late);
+    assert_eq!(read_all(&mut server), b"late");
+    assert_eq!(emitted(&mut server, late).len(), 1);
+    server.write([&b"news"[..]]).unwrap();
+    deliver(
+        &mut client,
+        &emitted(&mut server, late + ACK_DELAY),
+        late + ACK_DELAY,
+    );
+    assert!(!server.interactive);
+    assert_eq!(read_all(&mut client), b"answeranswerednews");
+}
+
+#[test]
 fn acknowledges_every_second_full_segment_at_once() {
     let (mut client, mut server) = pair();
     client.write([&[7; 2 * SEGMENT][..]]).unwrap();
