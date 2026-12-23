@@ -111,7 +111,7 @@ const BATCH: u32 = 32;
 const ENABLE: u32 = 1 << 0;
 const NO_UPDATE: u32 = 3 << 3;
 const INTERVAL_SHIFT: u32 = 5;
-/// The least time between the receive queue's interrupts, in microseconds, as Linux's driver sets it (`GVE_RX_IRQ_RATELIMIT_US_DQO`): frames that arrive within it of the last interrupt wait in the queue for the next, so that a burst is taken in larger batches, and acknowledged in fewer segments, rather than an interrupt, and a wake, a frame or two.
+/// The least time between the receive queue's interrupts, in microseconds, as Linux's driver sets it (`GVE_RX_IRQ_RATELIMIT_US_DQO`): frames that arrive within it of the last interrupt wait in the queue for the next, so that a burst is taken in larger batches, and acknowledged in fewer segments, rather than an interrupt, and a wake, a frame or two. A rate limit, not a delay, as far as measured: a lone connection's round trip on GCE's C4 was unchanged by it. The transmit queue's interrupt, which wakes senders waiting for room, is left without one, where Linux's waits 50 µs (`GVE_TX_IRQ_RATELIMIT_US_DQO`).
 const RECEIVE_INTERVAL: u32 = 20;
 
 /// A transmit buffer: free, in flight, or missed by the device, which is to re-inject it.
