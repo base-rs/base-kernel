@@ -20,6 +20,8 @@ use alloc::vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "ipv4")]
+mod batching;
+#[cfg(feature = "ipv4")]
 mod checksums;
 #[cfg(feature = "ipv4")]
 mod dhcp;
