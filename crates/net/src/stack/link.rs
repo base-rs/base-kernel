@@ -47,7 +47,7 @@ pub(super) struct Segment {
 
 /// The interface, its neighbors and its device, borrowed from a stack to send through.
 pub(super) struct Link<'a, S: FrameSink> {
-    pub interface: Interface,
+    pub interface: &'a Interface,
     pub ipv6: &'a slaac::Configuration,
     #[cfg(feature = "ipv4")]
     pub neighbors: &'a mut Neighbors<Held>,
@@ -74,7 +74,7 @@ impl<S: FrameSink> Link<'_, S> {
             #[cfg(feature = "ipv4")]
             IpAddr::V4(destination) => {
                 let destination = Address(destination.octets());
-                let interface = &self.interface;
+                let interface = self.interface;
                 if interface.is_broadcast(destination) {
                     Some(Hop::V4(destination, Some(MacAddress::BROADCAST)))
                 } else if interface.address.contains(destination) {
@@ -218,13 +218,13 @@ impl<S: FrameSink> Link<'_, S> {
         if request {
             match hop {
                 #[cfg(feature = "ipv4")]
-                Hop::V4(next, _) => super::Stack::request(&self.interface, next, self.sink),
+                Hop::V4(next, _) => super::Stack::request(self.interface, next, self.sink),
                 Hop::V6(next, _) => {
                     let source = match source {
                         IpAddr::V6(source) => source,
                         IpAddr::V4(_) => unreachable!("an IPv6 hop for an IPv4 source"),
                     };
-                    super::ipv6::solicit(&self.interface, source, next, self.sink);
+                    super::ipv6::solicit(self.interface, source, next, self.sink);
                 }
             }
         }

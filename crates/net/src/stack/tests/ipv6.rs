@@ -149,7 +149,9 @@ fn configured() -> (Stack, u64) {
     stack.start_slaac(1, 0);
     advance(&mut stack);
     let (_, now) = advance(&mut stack);
+    assert!(stack.has_configuration_change());
     assert!(stack.take_ipv6_change().is_some());
+    assert!(!stack.has_configuration_change());
     (stack, now)
 }
 

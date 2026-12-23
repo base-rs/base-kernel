@@ -153,6 +153,7 @@ fn acquires_its_address_by_broadcast() {
         &mut frames,
         &mut Vec::new(),
     );
+    assert!(stack.has_configuration_change());
     assert_eq!(stack.take_lease_change(), Some(Some(lease())));
     assert_eq!(stack.take_lease_change(), None);
     let configured = stack.interface().unwrap();

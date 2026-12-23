@@ -465,25 +465,55 @@ pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
             let result = operation(&mut shard);
             wakers.append(&mut shard.woken);
             shard.stack.take_effects(wakers, released);
-            // Numbered while the shard that made them is locked, so in order.
-            let ipv6 = shard.stack.take_ipv6_change().map(|configuration| {
-                (
-                    IPV6_CHANGES.fetch_add(1, Ordering::Relaxed) + 1,
-                    configuration,
-                )
-            });
-            (result, (take_lease_change(&mut shard.stack), ipv6))
+            // Rarely any: taken, boxed, out of line, so that the common call carries no more than a pointer.
+            let change = if shard.stack.has_configuration_change() {
+                take_changes(&mut shard.stack)
+            } else {
+                None
+            };
+            (result, change)
         };
         wake(wakers);
         released.clear();
         (result, change)
     });
-    let (lease, ipv6) = change;
-    hand_on_lease(index, lease);
-    if let Some((number, configuration)) = ipv6 {
-        configure_ipv6(index, number, configuration);
+    if let Some(change) = change {
+        hand_on_changes(index, *change);
     }
     result
+}
+
+/// The changes to the interface's configuration that a shard made, to hand to the others.
+struct Changes {
+    lease: LeaseChange,
+    ipv6: Option<(u64, Configuration)>,
+}
+
+/// Take `stack`'s changes, numbered while the shard that made them is locked, so in order.
+#[cold]
+#[inline(never)]
+fn take_changes(stack: &mut Stack) -> Option<Box<Changes>> {
+    let ipv6 = stack.take_ipv6_change().map(|configuration| {
+        (
+            IPV6_CHANGES.fetch_add(1, Ordering::Relaxed) + 1,
+            configuration,
+        )
+    });
+    Some(Box::new(Changes {
+        lease: take_lease_change(stack),
+        ipv6,
+    }))
+}
+
+/// Hand the changes shard `from` made to the other shards.
+#[cold]
+#[inline(never)]
+fn hand_on_changes(from: usize, change: Changes) {
+    let Changes { lease, ipv6 } = change;
+    hand_on_lease(from, lease);
+    if let Some((number, configuration)) = ipv6 {
+        configure_ipv6(from, number, configuration);
+    }
 }
 
 /// Give every shard but `from`, which autoconfigures IPv6, `configuration`, unless a later change came first, as `configure` does for leases.
