@@ -226,9 +226,10 @@ esac
 # The client: each server its metadata names in turn, once it answers on both ports, each measurement's result a short line on the serial port, and a line when the round is done.
 cat >"$directory/client.sh" <<EOF
 #!/bin/bash
-# The first serial port: x86_64's 16550, or an Arm machine's PL011.
+# The first serial port: x86_64's 16550, or an Arm machine's PL011; without its login prompt, whose getty, starting once this script has, as on Debian's arm64 image, would hang the port up under it, and what follows be lost.
 serial=/dev/ttyS0
 [ -c /dev/ttyAMA0 ] && serial=/dev/ttyAMA0
+systemctl mask --now "serial-getty@\${serial#/dev/}.service" >/dev/null 2>&1
 exec >"\$serial" 2>&1
 for tool in echo-client oha; do
 	gcloud storage cp "$bucket/$name-\$tool" /usr/local/bin/\$tool && chmod +x /usr/local/bin/\$tool
@@ -310,9 +311,10 @@ gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/lo
 ulimit -n 65536
 # How Linux idles, which its idle time counts: whether it polls before halting. Said to the script's output, which GCE's runner puts on the serial port, as it does not what is written to the port itself.
 echo "bench-linux: cpuidle driver \$(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null), governor \$(cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null)"
-# The first serial port: x86_64's 16550, or an Arm machine's PL011.
+# The first serial port: x86_64's 16550, or an Arm machine's PL011, without its login prompt, as the client's.
 serial=/dev/ttyS0
 [ -c /dev/ttyAMA0 ] && serial=/dev/ttyAMA0
+systemctl mask --now "serial-getty@\${serial#/dev/}.service" >/dev/null 2>&1
 nohup /usr/local/bin/bench both 7 >"\$serial" 2>&1 &
 EOF
 # The client lasts the run: 10 minutes, and 16 a round at most.
