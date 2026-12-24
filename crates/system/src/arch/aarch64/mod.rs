@@ -375,6 +375,16 @@ pub fn pci_segments() -> alloc::vec::Vec<crate::drivers::pci::PciSegment> {
         .collect()
 }
 
+/// Whether an MSI message can reach the CPU of `hardware_id`: through an ITS, to a CPU the kernel runs on.
+pub fn check_msi_target(hardware_id: u32) -> Result<(), &'static str> {
+    its::translater().ok_or("MSI-X on aarch64 needs a GICv3 ITS, which the machine has none of")?;
+    crate::cpu::all()
+        .iter()
+        .any(|cpu| cpu.hardware_id == hardware_id)
+        .then_some(())
+        .ok_or("no CPU has the hardware ID")
+}
+
 /// The MSI message that delivers `vector`, an LPI, to the CPU of `hardware_id`, from entry `entry` of the function `requester`: a write of the entry's number, its event, to the ITS's translation register, the ITS told first to map the event, of the device its host's `msi-map` names the function as, to the LPI, at that CPU.
 pub fn msi_message(
     requester: crate::drivers::pci::Requester,

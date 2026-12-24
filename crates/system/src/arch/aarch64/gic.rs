@@ -32,8 +32,8 @@ static REDISTRIBUTOR_FRAMES: [AtomicU64; MAXIMUM_CPUS] =
     [const { AtomicU64::new(0) }; MAXIMUM_CPUS];
 static PROCESSOR_NUMBERS: [AtomicU64; MAXIMUM_CPUS] = [const { AtomicU64::new(0) }; MAXIMUM_CPUS];
 
-/// The most CPUs whose redistributors are kept, as many as the LPIs have room for (`its`).
-const MAXIMUM_CPUS: usize = 384;
+/// The most CPUs whose redistributors are kept, as many as the LPIs have room for (`its`): 15 bits' worth, 24576, of 256 each.
+pub const MAXIMUM_CPUS: usize = 96;
 
 /// The ITS's registers, as the device tree gives them; 0 without one.
 static ITS: AtomicU64 = AtomicU64::new(0);
@@ -97,10 +97,13 @@ fn read64(address: u64) -> u64 {
     u64::from(read(address)) | (u64::from(read(address + 4)) << 32)
 }
 
-/// The vector of device slot `slot` on CPU `cpu`: the LPI of its block's (`FIRST_LPI`).
+/// How many LPIs each slot has: as many events as may be routed to one slot at once, a queue pair's interrupts, as an LPI may be mapped from one event alone (KVM's ITS drops a second).
+pub const LPIS_PER_SLOT: u32 = 4;
+
+/// The vector of device slot `slot` on CPU `cpu`: the first of its LPIs, of its CPU's block's (`FIRST_LPI`).
 #[inline]
 pub const fn device_vector(cpu: usize, slot: usize) -> u32 {
-    FIRST_LPI + (cpu * DEVICE_VECTORS + slot) as u32
+    FIRST_LPI + (cpu * DEVICE_VECTORS + slot) as u32 * LPIS_PER_SLOT
 }
 
 /// Set up the distributor, on the boot CPU, before any CPU's interface: affinity routing, and group 1, enabled; and the ITS, if the machine has one and the distributor takes LPIs, as many as `its` uses.
@@ -116,8 +119,12 @@ pub fn init_distributor() -> Result<(), &'static str> {
     let its = ITS.load(Ordering::Relaxed);
     let kind = read(distributor + DISTRIBUTOR_TYPE as u64);
     let lpis = kind & TYPE_LPIS != 0 && (kind >> 19) & 0x1F >= 14;
-    if its != 0 && lpis {
-        super::its::init(its)?;
+    // Without it, the machine boots on, its devices' MSI-X undelivered, as before the ITS was driven.
+    if its != 0
+        && lpis
+        && let Err(message) = super::its::init(its)
+    {
+        crate::kprintln!("base-kernel: GICv3 ITS: {message}; MSI-X is not delivered");
     }
     Ok(())
 }
@@ -184,8 +191,13 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
         };
     }
     write(private + SGI_ENABLE as u64, (1 << WAKE) | (1 << timer));
-    if index < MAXIMUM_CPUS {
-        super::its::init_cpu(frame, processor, index)?;
+    let physical_lpis = read64(frame + REDISTRIBUTOR_TYPE as u64) & 1 != 0;
+    if index < MAXIMUM_CPUS && physical_lpis {
+        if let Err(message) = super::its::init_cpu(frame, processor, index) {
+            crate::kprintln!(
+                "base-kernel: GICv3 ITS: CPU {index}: {message}; its MSI-X is not delivered"
+            );
+        }
         PROCESSOR_NUMBERS[index].store(processor, Ordering::Relaxed);
         REDISTRIBUTOR_FRAMES[index].store(frame, Ordering::Release);
     }

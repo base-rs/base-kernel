@@ -186,7 +186,7 @@ impl Function {
         Some(self.decoded(index))
     }
 
-    /// What memory BAR `index` decodes, assigned or not, as `bar_size` sizes it.
+    /// What memory BAR `index` decodes, assigned or not, as `bar_size` sizes it: 0 for a BAR that answers 0, which decodes nothing.
     fn decoded(&self, index: u8) -> u64 {
         let offset = 0x10 + 4 * u16::from(index);
         let wide = (self.read32(offset) >> 1) & 0b11 == 0b10;
@@ -202,6 +202,8 @@ impl Function {
         let low = u64::from(answer(offset) & !0xF);
         let mask = if wide {
             low | u64::from(answer(offset + 4)) << 32
+        } else if low == 0 {
+            0
         } else {
             low | 0xFFFF_FFFF_0000_0000
         };
@@ -329,11 +331,12 @@ impl Msix {
         unsafe { write_volatile((self.table + u64::from(entry) * 16 + 12) as *mut u32, 1) };
     }
 
-    /// Deliver entry `entry` as `vector` to the CPU of `hardware_id`, and unmask it: masked while its message changes, so that an entry routed before is not sent half-changed. The message is the architecture's (`arch::msi_message`).
+    /// Deliver entry `entry` as `vector` to the CPU of `hardware_id`, and unmask it: masked while its message changes, so that an entry routed before is not sent half-changed, and left as it was if no message can reach the CPU (`arch::check_msi_target`). The message is the architecture's (`arch::msi_message`).
     pub fn route(&self, entry: u16, hardware_id: u32, vector: u32) -> Result<(), &'static str> {
         if entry >= self.entries {
             return Err("no such MSI-X entry");
         }
+        crate::arch::check_msi_target(hardware_id)?;
         let address = self.table + u64::from(entry) * 16;
         self.mask(entry);
         let (message, data) = crate::arch::msi_message(self.requester, entry, hardware_id, vector)?;
@@ -450,24 +453,48 @@ fn ports_present() -> bool {
     echoed && host.read8(0x0B) == CLASS_BRIDGE && host.read8(0x0A) == SUBCLASS_HOST
 }
 
-/// Place the memory BARs of `functions`, on a segment's own buses, that no firmware assigned, reading 0, in `windows`, each at a multiple of its size: a 64-bit one in a wide window if there is room, else, as the rest, below 4 GiB. Bridges are left alone, their windows not set, so that functions behind them are not reached so. Returns how many were placed.
+/// Each memory BAR of `function`'s, a general device's: its index, its register's low word, and whether it is 64 bits wide.
+fn memory_bars(function: &Function) -> impl Iterator<Item = (u8, u32, bool)> + '_ {
+    let general = function.read8(0x0E) & 0x7F == 0;
+    let mut index = if general { 0 } else { 6 };
+    core::iter::from_fn(move || {
+        while index < 6 {
+            let at = index;
+            let low = function.read32(0x10 + 4 * u16::from(at));
+            let wide = low & 1 == 0 && (low >> 1) & 0b11 == 0b10;
+            index += if wide { 2 } else { 1 };
+            if low & 1 == 0 {
+                return Some((at, low, wide));
+            }
+        }
+        None
+    })
+}
+
+/// Place the memory BARs of `functions`, on a segment's own buses, that no firmware assigned, reading 0, in `windows`, each at a multiple of its size, past any BAR already assigned in the window: a 64-bit one in a wide window if there is room, else, as the rest, below 4 GiB. Bridges are left alone, their windows not set, so that functions behind them are not reached so. Returns how many were placed.
 fn assign(functions: &[Function], windows: &[Window]) -> usize {
     let mut free: Vec<(Window, u64)> = windows
         .iter()
         .map(|window| (*window, window.address))
         .collect();
+    for function in functions {
+        for (index, _, _) in memory_bars(function) {
+            let Some(address) = function.bar(index) else {
+                continue;
+            };
+            let end = address.saturating_add(function.decoded(index));
+            for (window, next) in &mut free {
+                if (window.address..window.address + window.size).contains(&address) {
+                    *next = (*next).max(end);
+                }
+            }
+        }
+    }
     let mut placed = 0;
-    for function in functions
-        .iter()
-        .filter(|function| function.read8(0x0E) & 0x7F == 0)
-    {
-        let mut index = 0;
-        while index < 6 {
+    for function in functions {
+        for (index, low, wide) in memory_bars(function) {
             let offset = 0x10 + 4 * u16::from(index);
-            let low = function.read32(offset);
-            let wide = (low >> 1) & 0b11 == 0b10;
-            let memory = low & 1 == 0;
-            if memory && function.bar(index).is_none() {
+            if function.bar(index).is_none() {
                 let size = function.decoded(index);
                 let place = |(window, next): &(Window, u64)| {
                     let address = next.next_multiple_of(size);
@@ -492,7 +519,6 @@ fn assign(functions: &[Function], windows: &[Window]) -> usize {
                     placed += 1;
                 }
             }
-            index += if memory && wide { 2 } else { 1 };
         }
     }
     placed
@@ -531,7 +557,7 @@ pub fn functions() -> Vec<Function> {
     }
     // Otherwise the legacy ports, from bus 0, if the image has them (`pci-ports`) and the machine does: the address port keeps its enable bit only where it is.
     let reason = if segments.is_empty() {
-        "without an MCFG"
+        "without the firmware's description of PCI's configuration space (an MCFG, or a device tree's host bridge)"
     } else {
         "this image being built without `pci-ecam`"
     };

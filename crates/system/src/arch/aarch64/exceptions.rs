@@ -3,7 +3,7 @@
 
 //! Exceptions, at EL1: the vector table (`VBAR_EL1`), whose first group, for exceptions taken from code on `SP_EL0`, as every thread and idle loop runs, is the one the kernel uses; the second, from code on `SP_EL1`, the exception stack, would be a fault while handling one.
 //!
-//! Faults save every register on the CPU's exception stack, where a thread's stack overflow can still be reported, and report them, as x86_64's do, before the machine stops. IRQs, taken only while the CPU is idle, are taken and ended in assembly: an LPI, or an SPI a slot was routed (`gic::route_spi`), sets its slot's bit in the CPU's pending interrupts (`cpu::Cpu::interrupts`), which the idle loop dispatches; the virtual timer's is quieted by turning the timer off, which the idle loop arms again; the wake SGI only wakes.
+//! Faults save every register on the CPU's exception stack, where a thread's stack overflow can still be reported, and report them, as x86_64's do, before the machine stops. IRQs, taken only while the CPU is idle, are taken and ended in assembly: an LPI, one of a slot's (`gic::LPIS_PER_SLOT`), or an SPI a slot was routed (`gic::route_spi`), sets its slot's bit in the CPU's pending interrupts (`cpu::Cpu::interrupts`), which the idle loop dispatches; the virtual timer's is quieted by turning the timer off, which the idle loop arms again; the wake SGI only wakes.
 
 use crate::cpu::Cpu;
 use core::arch::asm;
@@ -113,6 +113,7 @@ interrupt_entry:
     b       6f
 2:
     sub     x2, x0, x1
+    lsr     x2, x2, #{slot_shift}
     and     x2, x2, #({vectors} - 1)
     mrs     x1, tpidr_el1
     mov     x3, #1
@@ -162,6 +163,7 @@ interrupt_entry:
     first_spi = const super::gic::FIRST_SPI,
     spi_end = const super::gic::SPI_END,
     vectors = const crate::interrupt::DEVICE_VECTORS,
+    slot_shift = const super::gic::LPIS_PER_SLOT.trailing_zeros(),
     pending = const offset_of!(Cpu, interrupts),
     late = const offset_of!(Cpu, late_eoi),
     timer = sym super::timer::INTERRUPT,

@@ -3,12 +3,12 @@
 
 //! GICv3's Interrupt Translation Service (Arm IHI 0069, chapter 5), through which a PCI device's MSI-X messages become LPIs: a device writes its event, its MSI-X entry's number, to the ITS's translation register, and the ITS, by the device's ID, its requester ID as the host's `msi-map` maps it, finds the LPI the event is mapped to and the collection, a CPU's redistributor, that takes it.
 //!
-//! The ITS is told what to map by commands, 32 bytes each, in a queue in memory (`Commands`). Its own tables, of devices and of collections, are memory it is given, flat; each device has an interrupt translation table of its events (`MAPD`); each CPU is a collection, its index (`MAPC`); and each routed MSI-X entry an event mapped to the LPI of a slot of the CPU's (`MAPTI`), discarded first if it was mapped before, as moving an entry to another CPU's slot changes its LPI. The LPIs' configuration, a byte each, priority and enable, is one table every redistributor reads, and each CPU has a table of its pending LPIs.
+//! The ITS is told what to map by commands, 32 bytes each, in a queue in memory (`Commands`). Its own tables, of devices and of collections, are memory it is given, flat, in pages of the smallest size it takes; each device has an interrupt translation table of its events (`MAPD`); each CPU is a collection, its index (`MAPC`); and each routed MSI-X entry an event mapped to an LPI of a slot of the CPU's (`MAPTI`), one of the slot's own (`gic::LPIS_PER_SLOT`) no other event is mapped to, as an LPI may be mapped from one event alone (KVM's ITS drops a second mapping), and discarded first if it was mapped before, as moving an entry to another CPU's slot changes its LPI. The LPIs' configuration, a byte each, priority and enable, is one table every redistributor reads, and each CPU has a table of its pending LPIs.
 //!
 //! The tables are in normal, inner shareable, write-back memory, which the ITS and redistributors are told to read so: they are I/O coherent, as QEMU's `virt` machine and GCE's Axion machines are.
 
 use crate::memory;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
@@ -27,6 +27,11 @@ const ENABLED: u32 = 1;
 const INNER_WRITE_BACK: u64 = 0b111 << 59;
 const INNER_SHAREABLE: u64 = 0b01 << 10;
 const VALID: u64 = 1 << 63;
+/// A table's page size, in its base register (bits 8 and 9): 4, 16 or 64 KiB, as the ITS takes.
+const PAGE_SIZES: [(u64, u64); 3] = [(0b00, 4 << 10), (0b01, 16 << 10), (0b10, 64 << 10)];
+const PAGE_SIZE_FIELD: u64 = 0b11 << 8;
+/// The command queue's reader stopped at a command in error (`GITS_CREADR.Stalled`).
+const STALLED: u64 = 1;
 /// A table's type, in its base register: devices' and collections'.
 const DEVICES: u64 = 1;
 const COLLECTIONS: u64 = 4;
@@ -41,7 +46,7 @@ const PENDING_ZEROED: u64 = 1 << 62;
 /// The redistributor's caches for its tables: inner write-back, read- and write-allocating (bits 7 to 9).
 const REDISTRIBUTOR_WRITE_BACK: u64 = 0b111 << 7;
 
-/// The LPIs' interrupt ID bits: 15, so 8192 to 32767, room for 384 CPUs' 64 each.
+/// The LPIs' interrupt ID bits: 15, so 8192 to 32767, room for 96 CPUs' 64 slots of `gic::LPIS_PER_SLOT` each (`gic::MAXIMUM_CPUS`).
 const LPI_BITS: u32 = 15;
 const LPI_END: u32 = 1 << LPI_BITS;
 /// Each LPI's configuration: the one priority every interrupt has, bit 1, which is reserved as one, and enabled.
@@ -65,13 +70,14 @@ const SYNCHRONIZE: u64 = 0x05;
 static BASE: AtomicU64 = AtomicU64::new(0);
 static PROPERTIES: AtomicU64 = AtomicU64::new(0);
 
-/// The ITS's state that commands change: its queue, where the next command goes, and each device's translation table and the LPI each of its events is mapped to.
+/// The ITS's state that commands change: its queue, where the next command goes, each device's translation table and the LPI each of its events is mapped to, and the LPIs mapped from any event.
 struct Commands {
     queue: u64,
     next: usize,
     /// Whether collections are named by their redistributors' physical addresses (`GITS_TYPER.PTA`), rather than their processor numbers.
     by_address: bool,
     devices: BTreeMap<u32, BTreeMap<u32, u32>>,
+    lpis: BTreeSet<u32>,
 }
 
 static COMMANDS: Mutex<Option<Commands>> = Mutex::new(None);
@@ -115,15 +121,29 @@ pub fn init(base: u64) -> Result<(), &'static str> {
         let entry = ((current >> 48) & 0x1F) + 1;
         let entries = match table_type {
             DEVICES => 1u64 << device_bits.min(16),
-            COLLECTIONS => crate::cpu::count().max(1) as u64,
+            COLLECTIONS => super::gic::MAXIMUM_CPUS as u64,
             _ => continue,
         };
-        // Whole 4 KiB pages, at most 256 of them, flat.
-        let pages = (entries * entry).div_ceil(4096).clamp(1, 256);
-        let address = table(pages as usize * 4096, 4096)?;
+        // The smallest page size the ITS takes for the table, as the register reads back.
+        let (field, page) = PAGE_SIZES
+            .into_iter()
+            .find(|&(field, _)| {
+                write64(register, (current & !PAGE_SIZE_FIELD) | (field << 8));
+                read64(register) & PAGE_SIZE_FIELD == field << 8
+            })
+            .ok_or("the ITS takes none of the page sizes for a table")?;
+        // Whole pages, at most 256 of them, flat.
+        let pages = (entries * entry).div_ceil(page).clamp(1, 256);
+        let address = table((pages * page) as usize, page as usize)?;
         write64(
             register,
-            VALID | INNER_WRITE_BACK | (table_type << 56) | address | INNER_SHAREABLE | (pages - 1),
+            VALID
+                | INNER_WRITE_BACK
+                | (table_type << 56)
+                | address
+                | INNER_SHAREABLE
+                | (field << 8)
+                | (pages - 1),
         );
         if read64(register) & (0b11 << 10) != INNER_SHAREABLE {
             return Err("the ITS will not read its tables as shareable memory");
@@ -142,6 +162,7 @@ pub fn init(base: u64) -> Result<(), &'static str> {
         next: 0,
         by_address: kind & (1 << 19) != 0,
         devices: BTreeMap::new(),
+        lpis: BTreeSet::new(),
     });
     BASE.store(base, Ordering::Release);
     // SAFETY: The ITS's control register.
@@ -181,7 +202,7 @@ pub fn init_cpu(frame: u64, processor: u64, index: usize) -> Result<(), &'static
 }
 
 impl Commands {
-    /// Queue `command` and wait until the ITS has read it, about 10 ms at most.
+    /// Queue `command` and wait until the ITS has read it, for a million reads of its reader at most, or it stops at the command in error.
     fn send(&mut self, command: [u64; 4]) -> Result<(), &'static str> {
         let base = BASE.load(Ordering::Acquire);
         let slot = self.queue + self.next as u64;
@@ -193,7 +214,11 @@ impl Commands {
         unsafe { core::arch::asm!("dsb ishst", options(nostack, preserves_flags)) };
         write64(base + COMMAND_WRITE, self.next as u64);
         for _ in 0..1_000_000 {
-            if read64(base + COMMAND_READ) & 0xF_FFE0 == self.next as u64 {
+            let read = read64(base + COMMAND_READ);
+            if read & STALLED != 0 {
+                return Err("the ITS stopped at a command in error");
+            }
+            if read & 0xF_FFE0 == self.next as u64 {
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -202,16 +227,16 @@ impl Commands {
     }
 }
 
-/// Map event `event` of the device of ID `device` to LPI `interrupt`, taken by the CPU, collection `cpu`, its redistributor at `frame` or processor `processor`: the device's translation table made on its first event, an earlier mapping of the event discarded, the LPI enabled, and the ITS's caches of it made to agree.
+/// Map event `event` of the device of ID `device` to a free LPI of the slot whose first is `vector`, taken by the CPU, collection `cpu`, its redistributor at `frame` or processor `processor`: the device's translation table made on its first event, an earlier mapping of the event discarded and its LPI freed, the LPI enabled, and the ITS's caches of it made to agree.
 pub fn map(
     device: u32,
     event: u32,
-    interrupt: u32,
+    vector: u32,
     cpu: usize,
     frame: u64,
     processor: u64,
 ) -> Result<(), &'static str> {
-    if !(super::gic::FIRST_LPI..LPI_END).contains(&interrupt) {
+    if vector < super::gic::FIRST_LPI || vector + super::gic::LPIS_PER_SLOT > LPI_END {
         return Err("no LPI for the vector");
     }
     let mut commands = COMMANDS.lock();
@@ -240,9 +265,16 @@ pub fn map(
         .get(&device)
         .and_then(|events| events.get(&event))
         .copied();
-    if mapped.is_some() {
+    if let Some(lpi) = mapped {
         commands.send([DISCARD | device_id, u64::from(event), 0, 0])?;
+        commands.lpis.remove(&lpi);
+        if let Some(events) = commands.devices.get_mut(&device) {
+            events.remove(&event);
+        }
     }
+    let interrupt = (vector..vector + super::gic::LPIS_PER_SLOT)
+        .find(|lpi| !commands.lpis.contains(lpi))
+        .ok_or("the slot's LPIs are all mapped from other events")?;
     // SAFETY: The LPI's byte of the configuration table, which `init` made.
     unsafe {
         ((PROPERTIES.load(Ordering::Relaxed) + u64::from(interrupt - super::gic::FIRST_LPI))
@@ -260,6 +292,7 @@ pub fn map(
     if let Some(events) = commands.devices.get_mut(&device) {
         events.insert(event, interrupt);
     }
+    commands.lpis.insert(interrupt);
     Ok(())
 }
 
