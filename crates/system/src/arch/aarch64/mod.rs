@@ -10,6 +10,7 @@ use core::arch::asm;
 mod boot;
 pub mod exceptions;
 pub mod gic;
+pub mod its;
 pub mod paging;
 pub mod psci;
 pub mod serial;
@@ -24,7 +25,7 @@ pub use setup::{
 };
 pub use timer::{init as clock, set_deadline};
 
-/// Device vectors run from here: GICv3's first LPI, each CPU's 64 in a block of their own (`gic::device_vector`).
+/// Device vectors run from here: GICv3's first LPI, each CPU's 64 slots in a block of their own, each slot's `gic::LPIS_PER_SLOT` LPIs together (`gic::device_vector`).
 pub const FIRST_DEVICE_VECTOR: u32 = gic::FIRST_LPI;
 
 /// The generic timer's virtual counter, which rises steadily, at the same rate on every CPU, from about 0 when the machine was made: read after the instructions before, as Linux's `arch_timer_read_cntvct_el0` does, so that a time taken after an event is not read before it.
@@ -343,20 +344,68 @@ pub fn pci_segments() -> alloc::vec::Vec<crate::drivers::pci::PciSegment> {
     };
     tree.pci_hosts()
         .iter()
-        // A device tree's ECAM starts at the host's first bus; a segment's base is bus 0's, as MCFG gives it.
-        .map(|host| crate::drivers::pci::PciSegment {
-            base: host.ecam.address - (u64::from(host.first_bus) << 20),
-            segment: host.domain as u16,
-            first_bus: host.first_bus,
-            last_bus: host.last_bus,
+        // A device tree's ECAM starts at the host's first bus; a segment's base is bus 0's, as MCFG gives it. Booted directly, no firmware assigned BARs, which the host's memory windows, where its PCI addresses are the CPU's, take.
+        .map(|host| {
+            let window = |wide: bool| {
+                host.windows
+                    .iter()
+                    .find(|window| {
+                        window.space
+                            == if wide {
+                                base_kernel_devicetree::Space::Memory64
+                            } else {
+                                base_kernel_devicetree::Space::Memory32
+                            }
+                            && window.cpu_address == window.pci_address
+                    })
+                    .map(|window| crate::drivers::pci::Window {
+                        address: window.cpu_address,
+                        size: window.size,
+                        wide,
+                    })
+            };
+            crate::drivers::pci::PciSegment {
+                base: host.ecam.address - (u64::from(host.first_bus) << 20),
+                segment: host.domain as u16,
+                first_bus: host.first_bus,
+                last_bus: host.last_bus,
+                windows: [window(true), window(false)],
+            }
         })
         .collect()
 }
 
-/// The MSI message that delivers `vector` to the CPU of `hardware_id`: on GICv3, a write to an ITS's translation register, which the ITS maps to the vector's LPI, still to come.
-pub fn msi_message(hardware_id: u32, vector: u32) -> Result<(u64, u32), &'static str> {
-    let _ = (hardware_id, vector);
-    Err("MSI-X on aarch64 needs the GICv3 ITS, which the kernel does not yet drive")
+/// Whether an MSI message can reach the CPU of `hardware_id`: through an ITS, to a CPU the kernel runs on whose redistributor the ITS reaches (`gic::redistributor_of`). What it does not check, the function's device in the host's `msi-map` and a free LPI of the slot, `msi_message` fails on, its entry left masked.
+pub fn check_msi_target(hardware_id: u32) -> Result<(), &'static str> {
+    its::translater().ok_or("MSI-X on aarch64 needs a GICv3 ITS, which the machine has none of")?;
+    let cpu = crate::cpu::all()
+        .iter()
+        .position(|cpu| cpu.hardware_id == hardware_id)
+        .ok_or("no CPU has the hardware ID")?;
+    gic::redistributor_of(cpu)
+        .map(|_| ())
+        .ok_or("the ITS does not reach the CPU's redistributor")
+}
+
+/// The MSI message that delivers `vector`, an LPI, to the CPU of `hardware_id`, from entry `entry` of the function `requester`: a write of the entry's number, its event, to the ITS's translation register, the ITS told first to map the event, of the device its host's `msi-map` names the function as, to the LPI, at that CPU.
+pub fn msi_message(
+    requester: crate::drivers::pci::Requester,
+    entry: u16,
+    hardware_id: u32,
+    vector: u32,
+) -> Result<(u64, u32), &'static str> {
+    let translater = its::translater()
+        .ok_or("MSI-X on aarch64 needs a GICv3 ITS, which the machine has none of")?;
+    let cpu = crate::cpu::all()
+        .iter()
+        .position(|cpu| cpu.hardware_id == hardware_id)
+        .ok_or("no CPU has the hardware ID")?;
+    let (frame, processor) =
+        gic::redistributor_of(cpu).ok_or("the CPU's redistributor is not set up")?;
+    let device = setup::device_id(requester)
+        .ok_or("the host's msi-map names no ITS device for the function")?;
+    its::map(device, u32::from(entry), vector, cpu, frame, processor)?;
+    Ok((translater, u32::from(entry)))
 }
 
 /// QEMU's `virt` machine has no device to report a status to: the console's line says it (`exit`).

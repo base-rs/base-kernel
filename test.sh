@@ -105,7 +105,7 @@ mismatch_check() {
 	fi
 }
 
-# dhcp_check [NAME LINES VARIABLE=VALUE...]: boot the `network` example on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port; with NAME, on the machine the variables make for `run.sh`, its log having each of LINES, patterns separated by `|`, so that the check shows the machine is as asked.
+# dhcp_check [NAME LINES VARIABLE=VALUE...]: boot the `network` example, built for CHECK_TARGET (x86_64-unknown-hermit by default), on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port; with NAME, on the machine the variables make for `run.sh`, its log having each of LINES, patterns separated by `|`, so that the check shows the machine is as asked.
 dhcp_check() {
 	local name="${1:+ ($1)}" lines="${2:-}"
 	shift $(($# > 1 ? 2 : $#))
@@ -114,7 +114,7 @@ dhcp_check() {
 	log=$(mktemp)
 	port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 	env "$@" BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:$port-:7" \
-		timeout 120 cargo boot -q ${PROFILE:-} $features --example network -- 10 >"$log" 2>&1 &
+		timeout 120 cargo run -q --target "${CHECK_TARGET:-x86_64-unknown-hermit}" ${PROFILE:-} $features --example network -- 10 >"$log" 2>&1 &
 	local vm=$!
 	for _ in $(seq 1 600); do
 		grep -q "answering" "$log" && break
@@ -417,7 +417,7 @@ image_check() {
 	rm -rf "$directory"
 }
 
-# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, and every conformance case on 2 CPUs.
+# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, the network leased by DHCP and echoing TCP (`dhcp_check`), and every conformance case on 2 CPUs.
 # Skipped without them, but for `--aarch64`, which asks for these checks alone and fails without them.
 aarch64_check() {
 	local missing=""
@@ -448,6 +448,8 @@ aarch64_check() {
 			failures=$((failures + 1))
 		fi
 	done
+	# The network, from the PCI device whose BARs the kernel placed, its MSI-X through the ITS.
+	CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64" "BARs placed in the host bridge's windows|shard 0's first interrupt"
 	if BASE_KERNEL_TARGET=aarch64-unknown-hermit BASE_KERNEL_CPUS=2 CONFORMANCE_TIMEOUT=180 ./conformance.sh ${PROFILE:-} >/dev/null 2>&1; then
 		echo "ok   aarch64: conformance on 2 CPUs"
 	else

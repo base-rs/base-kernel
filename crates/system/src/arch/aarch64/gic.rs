@@ -27,12 +27,26 @@ pub static SPI_SLOTS: [AtomicU8; (SPI_END - FIRST_SPI) as usize] =
 /// For each of the boot CPU's slots, the SPI routed to it, or 0: what `end_late_interrupts` deactivates.
 static SLOT_SPIS: [AtomicU32; DEVICE_VECTORS] = [const { AtomicU32::new(0) }; DEVICE_VECTORS];
 
+/// Each CPU's redistributor, by the CPU's index: its frame, and its processor number, which the ITS may name it by; 0 until the CPU sets it up.
+static REDISTRIBUTOR_FRAMES: [AtomicU64; MAXIMUM_CPUS] =
+    [const { AtomicU64::new(0) }; MAXIMUM_CPUS];
+static PROCESSOR_NUMBERS: [AtomicU64; MAXIMUM_CPUS] = [const { AtomicU64::new(0) }; MAXIMUM_CPUS];
+
+/// The most CPUs whose redistributors are kept, as many as the LPIs have room for (`its`): 16 bits' worth, 57344, of 256 each.
+pub const MAXIMUM_CPUS: usize = 224;
+
+/// The ITS's registers, as the device tree gives them; 0 without one.
+static ITS: AtomicU64 = AtomicU64::new(0);
+
 /// The distributor's registers, and the redistributors' regions, up to four, as the device tree gives them: their addresses and sizes.
 static DISTRIBUTOR: AtomicU64 = AtomicU64::new(0);
 static REDISTRIBUTORS: [(AtomicU64, AtomicU64); 4] =
     [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 4];
 
 const DISTRIBUTOR_CONTROL: usize = 0x0000;
+const DISTRIBUTOR_TYPE: usize = 0x0004;
+/// `GICD_TYPER`: LPIs supported.
+const TYPE_LPIS: u32 = 1 << 17;
 const DISTRIBUTOR_GROUP: usize = 0x0080;
 const DISTRIBUTOR_ENABLE: usize = 0x0100;
 const DISTRIBUTOR_PRIORITY: usize = 0x0400;
@@ -59,13 +73,35 @@ const SGI_PRIORITY: usize = 0x0400;
 /// The one priority every interrupt has, which the priority mask lets through.
 const PRIORITY: u8 = 0x80;
 
-/// Record where the distributor's and redistributors' registers are, as the device tree says, before `init`.
-pub fn locate(distributor: u64, redistributors: &[(u64, u64)]) {
+/// Record where the distributor's, redistributors' and ITS's registers are, as the device tree says, before `init_distributor`.
+pub fn locate(distributor: u64, redistributors: &[(u64, u64)], its: Option<u64>) {
     DISTRIBUTOR.store(distributor, Ordering::Relaxed);
+    ITS.store(its.unwrap_or(0), Ordering::Relaxed);
     for (slot, &(address, size)) in REDISTRIBUTORS.iter().zip(redistributors) {
         slot.0.store(address, Ordering::Relaxed);
         slot.1.store(size, Ordering::Relaxed);
     }
+}
+
+/// Make the GIC's registers addressable where the identity map does not reach them, as QEMU's `virt` machine's redistributors for its CPUs past the 123rd, at 256 GiB: the distributor's, 64 KiB, the ITS's, 128 KiB, and every redistributor region. Called before the GIC is set up, while the boot CPU alone runs.
+pub fn map_registers() -> Result<(), &'static str> {
+    let mut regions = [
+        (DISTRIBUTOR.load(Ordering::Relaxed), 64 << 10),
+        (ITS.load(Ordering::Relaxed), 128 << 10),
+    ]
+    .into_iter()
+    .chain(REDISTRIBUTORS.iter().map(|(address, size)| {
+        (
+            address.load(Ordering::Relaxed),
+            size.load(Ordering::Relaxed),
+        )
+    }));
+    regions.try_for_each(|(address, size)| {
+        if address == 0 || size == 0 {
+            return Ok(());
+        }
+        crate::memory::map_device(address, size)
+    })
 }
 
 fn read(address: u64) -> u32 {
@@ -82,13 +118,16 @@ fn read64(address: u64) -> u64 {
     u64::from(read(address)) | (u64::from(read(address + 4)) << 32)
 }
 
-/// The vector of device slot `slot` on CPU `cpu`: the LPI of its block's (`FIRST_LPI`).
+/// How many LPIs each slot has: as many events as may be routed to one slot at once, a queue pair's interrupts, as an LPI may be mapped from one event alone (KVM's ITS drops a second).
+pub const LPIS_PER_SLOT: u32 = 4;
+
+/// The vector of device slot `slot` on CPU `cpu`: the first of its LPIs, of its CPU's block's (`FIRST_LPI`).
 #[inline]
 pub const fn device_vector(cpu: usize, slot: usize) -> u32 {
-    FIRST_LPI + (cpu * DEVICE_VECTORS + slot) as u32
+    FIRST_LPI + (cpu * DEVICE_VECTORS + slot) as u32 * LPIS_PER_SLOT
 }
 
-/// Set up the distributor, on the boot CPU, before any CPU's interface: affinity routing, and group 1, enabled.
+/// Set up the distributor, on the boot CPU, before any CPU's interface: affinity routing, and group 1, enabled; and the ITS, if the machine has one and the distributor takes LPIs, as many as `its` uses.
 pub fn init_distributor() -> Result<(), &'static str> {
     let distributor = DISTRIBUTOR.load(Ordering::Relaxed);
     if distributor == 0 {
@@ -98,7 +137,24 @@ pub fn init_distributor() -> Result<(), &'static str> {
     while read(distributor + DISTRIBUTOR_CONTROL as u64) & REGISTER_WRITE_PENDING != 0 {
         core::hint::spin_loop();
     }
+    let its = ITS.load(Ordering::Relaxed);
+    let kind = read(distributor + DISTRIBUTOR_TYPE as u64);
+    let id_bits = ((kind >> 19) & 0x1F) + 1;
+    let lpis = kind & TYPE_LPIS != 0 && id_bits >= 15;
+    // Without it, the machine boots on, its devices' MSI-X undelivered, as before the ITS was driven.
+    if its != 0
+        && lpis
+        && let Err(message) = super::its::init(its, id_bits)
+    {
+        crate::kprintln!("base-kernel: GICv3 ITS: {message}; MSI-X is not delivered");
+    }
     Ok(())
+}
+
+/// The redistributor of the CPU of index `cpu`, its frame and processor number, once the CPU has set it up.
+pub fn redistributor_of(cpu: usize) -> Option<(u64, u64)> {
+    let frame = REDISTRIBUTOR_FRAMES.get(cpu)?.load(Ordering::Acquire);
+    (frame != 0).then(|| (frame, PROCESSOR_NUMBERS[cpu].load(Ordering::Relaxed)))
 }
 
 /// This CPU's redistributor: the one whose affinity, in its type register, is this CPU's.
@@ -127,9 +183,10 @@ fn redistributor() -> Option<u64> {
     None
 }
 
-/// Set up this CPU's redistributor and interface: awake; its wake SGI and the virtual timer's PPI in group 1, at `PRIORITY`, enabled; and its interface taking group 1 at any priority, in two steps.
-pub fn init_cpu() -> Result<(), &'static str> {
+/// Set up this CPU's redistributor and interface, the CPU being entry `index`: awake; its wake SGI and the virtual timer's PPI in group 1, at `PRIORITY`, enabled; its LPIs, where the ITS is set up; and its interface taking group 1 at any priority, in two steps.
+pub fn init_cpu(index: usize) -> Result<(), &'static str> {
     let frame = redistributor().ok_or("no GICv3 redistributor is this CPU's")?;
+    let processor = (read64(frame + REDISTRIBUTOR_TYPE as u64) >> 8) & 0xFFFF;
     write(
         frame + REDISTRIBUTOR_WAKER as u64,
         read(frame + REDISTRIBUTOR_WAKER as u64) & !WAKER_SLEEP,
@@ -156,6 +213,24 @@ pub fn init_cpu() -> Result<(), &'static str> {
         };
     }
     write(private + SGI_ENABLE as u64, (1 << WAKE) | (1 << timer));
+    let physical_lpis = read64(frame + REDISTRIBUTOR_TYPE as u64) & 1 != 0;
+    if index == MAXIMUM_CPUS {
+        crate::kprintln!(
+            "base-kernel: GICv3 ITS: CPUs from {MAXIMUM_CPUS} on are not delivered MSI-X, as the LPIs have room for {MAXIMUM_CPUS} CPUs' alone"
+        );
+    }
+    if index < MAXIMUM_CPUS && physical_lpis {
+        // Kept only for a CPU the ITS reaches, so that no MSI-X entry is routed to one it does not (`arch::check_msi_target`).
+        match super::its::init_cpu(frame, processor, index) {
+            Ok(()) => {
+                PROCESSOR_NUMBERS[index].store(processor, Ordering::Relaxed);
+                REDISTRIBUTOR_FRAMES[index].store(frame, Ordering::Release);
+            }
+            Err(message) => crate::kprintln!(
+                "base-kernel: GICv3 ITS: CPU {index}: {message}; its MSI-X is not delivered"
+            ),
+        }
+    }
     // SAFETY: This CPU's interface's registers: system register access (`ICC_SRE_EL1.SRE`), every priority let through, no subpriorities, ending in two steps (`ICC_CTLR_EL1.EOImode`), and group 1 enabled.
     unsafe {
         asm!(

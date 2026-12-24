@@ -187,6 +187,7 @@ pub fn pci_segments() -> Vec<PciSegment> {
                 segment: read_unaligned((entry + 8) as *const u16),
                 first_bus: read_unaligned((entry + 10) as *const u8),
                 last_bus: read_unaligned((entry + 11) as *const u8),
+                windows: [None; 2],
             }
         })
         .collect()

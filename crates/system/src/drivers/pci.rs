@@ -12,13 +12,22 @@ use core::ptr::{read_volatile, write_volatile};
 #[cfg(pci_ports)]
 use spin::Mutex;
 
-/// A range of PCI buses whose configuration space is memory-mapped (ECAM).
+/// A range of PCI buses whose configuration space is memory-mapped (ECAM): its base, bus 0's, as MCFG gives it; and, where no firmware assigned its functions' BARs, as on QEMU's aarch64 `virt` machine booted directly, the windows of the host bridge's memory space they may be placed in.
 #[derive(Clone, Copy, Debug)]
 pub struct PciSegment {
     pub base: u64,
     pub segment: u16,
     pub first_bus: u8,
     pub last_bus: u8,
+    pub windows: [Option<Window>; 2],
+}
+
+/// A window of a host bridge's memory space, at `address` in the CPU's addresses, which are its PCI ones too, that BARs may be placed in: below 4 GiB, or, `wide`, anywhere, as 64-bit BARs may be.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    pub address: u64,
+    pub size: u64,
+    pub wide: bool,
 }
 
 /// The legacy mechanism's address and data ports, and the address's enable bit.
@@ -53,6 +62,8 @@ pub const CAPABILITY_VENDOR: u8 = 0x09;
 #[derive(Clone, Copy, Debug)]
 pub struct Function {
     config: Config,
+    /// The PCI segment, or domain, the function is in.
+    pub segment: u16,
     pub bus: u8,
     pub device: u8,
     pub function: u8,
@@ -172,6 +183,11 @@ impl Function {
     /// The size of the memory that BAR `index` decodes, as it answers being written all ones, its decoding off meanwhile; or `None` for an I/O or unassigned BAR. For a function not yet in use: its BAR moves while it is sized.
     pub fn bar_size(&self, index: u8) -> Option<u64> {
         self.bar(index)?;
+        Some(self.decoded(index))
+    }
+
+    /// What memory BAR `index` decodes, assigned or not, as `bar_size` sizes it: 0 for a BAR that answers 0, which decodes nothing.
+    fn decoded(&self, index: u8) -> u64 {
         let offset = 0x10 + 4 * u16::from(index);
         let wide = (self.read32(offset) >> 1) & 0b11 == 0b10;
         let command = self.read16(COMMAND);
@@ -186,11 +202,13 @@ impl Function {
         let low = u64::from(answer(offset) & !0xF);
         let mask = if wide {
             low | u64::from(answer(offset + 4)) << 32
+        } else if low == 0 {
+            0
         } else {
             low | 0xFFFF_FFFF_0000_0000
         };
         self.write16(COMMAND, command);
-        Some((!mask).wrapping_add(1))
+        (!mask).wrapping_add(1)
     }
 
     /// The memory address that BAR `index` decodes, or `None` for an I/O or unassigned BAR.
@@ -257,6 +275,15 @@ impl Function {
 pub struct Msix {
     table: u64,
     entries: u16,
+    /// The function's requester ID, its bus, device and function, beside its segment: what an MSI's translation may need to know it by (`arch::msi_message`).
+    requester: Requester,
+}
+
+/// A PCI function as its messages name it: its segment, and its bus, device and function as its requester ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Requester {
+    pub segment: u16,
+    pub id: u16,
 }
 
 impl Msix {
@@ -276,7 +303,17 @@ impl Msix {
         crate::memory::map_device(table, u64::from(entries) * 16)
             .map_err(|_| "the device's MSI-X table cannot be mapped")?;
         function.write16(capability + 2, control | (1 << 15));
-        let msix = Self { table, entries };
+        let requester = Requester {
+            segment: function.segment,
+            id: u16::from(function.bus) << 8
+                | u16::from(function.device) << 3
+                | u16::from(function.function),
+        };
+        let msix = Self {
+            table,
+            entries,
+            requester,
+        };
         for entry in 0..entries {
             msix.mask(entry);
         }
@@ -294,14 +331,15 @@ impl Msix {
         unsafe { write_volatile((self.table + u64::from(entry) * 16 + 12) as *mut u32, 1) };
     }
 
-    /// Deliver entry `entry` as `vector` to the CPU of `hardware_id`, and unmask it: masked while its message changes, so that an entry routed before is not sent half-changed. The message is the architecture's (`arch::msi_message`).
+    /// Deliver entry `entry` as `vector` to the CPU of `hardware_id`, and unmask it: masked while its message changes, so that an entry routed before is not sent half-changed, and left as it was if no message can reach the CPU (`arch::check_msi_target`). The message is the architecture's (`arch::msi_message`).
     pub fn route(&self, entry: u16, hardware_id: u32, vector: u32) -> Result<(), &'static str> {
         if entry >= self.entries {
             return Err("no such MSI-X entry");
         }
-        let (message, data) = crate::arch::msi_message(hardware_id, vector)?;
+        crate::arch::check_msi_target(hardware_id)?;
         let address = self.table + u64::from(entry) * 16;
         self.mask(entry);
+        let (message, data) = crate::arch::msi_message(self.requester, entry, hardware_id, vector)?;
         // SAFETY: As for `mask`: the message's address, its upper address, its data, then the vector control.
         unsafe {
             write_volatile(address as *mut u32, message as u32);
@@ -335,6 +373,14 @@ impl Space<'_> {
         }
     }
 
+    fn segment(&self) -> u16 {
+        match self {
+            Space::Segment(segment) => segment.segment,
+            #[cfg(pci_ports)]
+            Space::Ports => 0,
+        }
+    }
+
     fn covers(&self, bus: u8) -> bool {
         match self {
             Space::Segment(segment) => (segment.first_bus..=segment.last_bus).contains(&bus),
@@ -352,6 +398,7 @@ fn scan_bus(space: Space, bus: u8, functions: &mut Vec<Function>, depth: u32) {
         for function in 0..8 {
             let mut found = Function {
                 config: space.config(bus, device, function),
+                segment: space.segment(),
                 bus,
                 device,
                 function,
@@ -396,6 +443,7 @@ fn ports_present() -> bool {
     };
     let host = Function {
         config: Config::ports(0, 0, 0),
+        segment: 0,
         bus: 0,
         device: 0,
         function: 0,
@@ -403,6 +451,77 @@ fn ports_present() -> bool {
         device_id: 0,
     };
     echoed && host.read8(0x0B) == CLASS_BRIDGE && host.read8(0x0A) == SUBCLASS_HOST
+}
+
+/// Each memory BAR of `function`'s, a general device's: its index, its register's low word, and whether it is 64 bits wide.
+fn memory_bars(function: &Function) -> impl Iterator<Item = (u8, u32, bool)> + '_ {
+    let general = function.read8(0x0E) & 0x7F == 0;
+    let mut index = if general { 0 } else { 6 };
+    core::iter::from_fn(move || {
+        while index < 6 {
+            let at = index;
+            let low = function.read32(0x10 + 4 * u16::from(at));
+            let wide = low & 1 == 0 && (low >> 1) & 0b11 == 0b10;
+            index += if wide { 2 } else { 1 };
+            if low & 1 == 0 {
+                return Some((at, low, wide));
+            }
+        }
+        None
+    })
+}
+
+/// Place the memory BARs of `functions`, on a segment's own buses, that no firmware assigned, reading 0, in `windows`, each at a multiple of its size, past any BAR already assigned in the window: a 64-bit one in a wide window if there is room, else, as the rest, below 4 GiB. Bridges are left alone, their windows not set, so that functions behind them are not reached so. Returns how many were placed.
+fn assign(functions: &[Function], windows: &[Window]) -> usize {
+    let mut free: Vec<(Window, u64)> = windows
+        .iter()
+        .map(|window| (*window, window.address))
+        .collect();
+    for function in functions {
+        for (index, _, _) in memory_bars(function) {
+            let Some(address) = function.bar(index) else {
+                continue;
+            };
+            let end = address.saturating_add(function.decoded(index));
+            for (window, next) in &mut free {
+                if (window.address..window.address + window.size).contains(&address) {
+                    *next = (*next).max(end);
+                }
+            }
+        }
+    }
+    let mut placed = 0;
+    for function in functions {
+        for (index, low, wide) in memory_bars(function) {
+            let offset = 0x10 + 4 * u16::from(index);
+            if function.bar(index).is_none() {
+                let size = function.decoded(index);
+                let place = |(window, next): &(Window, u64)| {
+                    let address = next.next_multiple_of(size);
+                    (address + size <= window.address + window.size).then_some(address)
+                };
+                // A wide window for a 64-bit BAR, then one below 4 GiB, for either.
+                let fits = |choose_wide: bool| {
+                    free.iter()
+                        .enumerate()
+                        .filter(|(_, (window, _))| window.wide == choose_wide)
+                        .find_map(|(at, slot)| place(slot).map(|address| (at, address)))
+                };
+                let slot = (size.is_power_of_two() && size >= 16)
+                    .then(|| wide.then(|| fits(true)).flatten().or_else(|| fits(false)))
+                    .flatten();
+                if let Some((at, address)) = slot {
+                    free[at].1 = address + size;
+                    function.write32(offset, address as u32 | (low & 0xF));
+                    if wide {
+                        function.write32(offset + 4, (address >> 32) as u32);
+                    }
+                    placed += 1;
+                }
+            }
+        }
+    }
+    placed
 }
 
 /// Every PCI function, in bus order.
@@ -417,25 +536,43 @@ pub fn functions() -> Vec<Function> {
         if crate::memory::map_device(segment.base, size).is_err() {
             continue;
         }
+        let first = functions.len();
         scan_bus(
             Space::Segment(segment),
             segment.first_bus,
             &mut functions,
             0,
         );
+        let windows: Vec<Window> = segment.windows.iter().flatten().copied().collect();
+        if !windows.is_empty() {
+            let placed = assign(&functions[first..], &windows);
+            crate::kprintln!(
+                "base-kernel: PCI segment {}: {placed} BARs placed in the host bridge's windows, as no firmware did",
+                segment.segment
+            );
+        }
     }
     if ecam {
         return functions;
     }
     // Otherwise the legacy ports, from bus 0, if the image has them (`pci-ports`) and the machine does: the address port keeps its enable bit only where it is.
     let reason = if segments.is_empty() {
-        "without an MCFG"
+        if cfg!(target_arch = "aarch64") {
+            "without a PCI host bridge in the device tree"
+        } else {
+            "without an MCFG"
+        }
     } else {
         "this image being built without `pci-ecam`"
     };
     #[cfg(not(pci_ports))]
     crate::kprintln!(
-        "base-kernel: no PCI devices: {reason}, and without `pci-ports`, there is no way to reach them"
+        "base-kernel: no PCI devices: {reason}, and without {}, there is no way to reach them",
+        if cfg!(target_arch = "aarch64") {
+            "legacy configuration ports, which aarch64 has none of"
+        } else {
+            "`pci-ports`"
+        }
     );
     #[cfg(pci_ports)]
     if ports_present() {

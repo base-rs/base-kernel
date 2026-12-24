@@ -103,7 +103,26 @@ pub unsafe fn boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
                 .iter()
                 .map(|region| (region.address, region.size))
                 .collect();
-            gic::locate(gic.distributor.address, &redistributors);
+            gic::locate(
+                gic.distributor.address,
+                &redistributors,
+                gic.its.first().map(|its| its.region.address),
+            );
+            // SAFETY: Only the boot CPU runs.
+            let maps = unsafe { &mut *MSI_MAPS.get() };
+            for host in tree.pci_hosts() {
+                for map in host.msi_map {
+                    if maps.1 < maps.0.len() {
+                        maps.0[maps.1] = MsiMap {
+                            segment: host.domain as u16,
+                            requester: map.requester_id_base,
+                            device: map.msi_base,
+                            length: map.length,
+                        };
+                        maps.1 += 1;
+                    }
+                }
+            }
         }
         Some(Gic::V2(_)) => return Err("the machine's GIC is a GICv2; the kernel drives GICv3"),
         None => return Err("the device tree names no interrupt controller"),
@@ -115,10 +134,46 @@ pub unsafe fn boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
     })
 }
 
-/// Set up the GIC: its distributor, and the boot CPU's redistributor and interface.
+/// Set up the GIC: its registers mapped, its distributor and ITS, and the boot CPU's redistributor and interface.
 pub fn start_interrupts() -> Result<(), &'static str> {
+    gic::map_registers()?;
     gic::init_distributor()?;
-    gic::init_cpu()
+    gic::init_cpu(0)
+}
+
+/// A PCI host's `msi-map` entry: in segment `segment`, requester IDs from `requester`, `length` of them, are ITS devices from `device`.
+#[derive(Clone, Copy)]
+struct MsiMap {
+    segment: u16,
+    requester: u32,
+    device: u32,
+    length: u32,
+}
+
+/// The PCI hosts' `msi-map` entries, up to 16, and how many.
+static MSI_MAPS: crate::BootCell<([MsiMap; 16], usize)> = crate::BootCell::new((
+    [MsiMap {
+        segment: 0,
+        requester: 0,
+        device: 0,
+        length: 0,
+    }; 16],
+    0,
+));
+
+/// The ITS device ID of the PCI function `requester`, as its host's `msi-map` maps its requester ID; its requester ID itself, without one, as Linux takes it.
+pub fn device_id(requester: crate::drivers::pci::Requester) -> Option<u32> {
+    // SAFETY: Written on the boot CPU before other CPUs start, and only read after.
+    let (maps, count) = unsafe { &*MSI_MAPS.get() };
+    let maps = &maps[..*count];
+    let id = u32::from(requester.id);
+    if !maps.iter().any(|map| map.segment == requester.segment) {
+        return Some(id);
+    }
+    maps.iter()
+        .filter(|map| map.segment == requester.segment)
+        .find(|map| (map.requester..map.requester.saturating_add(map.length)).contains(&id))
+        .map(|map| map.device + (id - map.requester))
 }
 
 /// The CPUs' hardware IDs, their MPIDRs' affinity fields, as the device tree lists them, the boot CPU first; said, so that a serial log says how many there were.
@@ -151,5 +206,5 @@ pub fn prepare_application_processor(index: usize) -> Result<(), &'static str> {
     exceptions::load();
     // SAFETY: `index` is this CPU's entry; `TPIDR_EL1` is always usable.
     unsafe { cpu::enter(&cpu::all()[index]) };
-    gic::init_cpu()
+    gic::init_cpu(index)
 }
