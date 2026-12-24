@@ -68,6 +68,15 @@ features_of() {
 # mismatch_check: images built for one platform, booted on another's machine, say what they lack: QEMU's, without the TSC-deadline timer, as on GCP's E2 machines, stops at once; and on i440FX, without an MCFG, finds no PCI devices, and so no network, but runs its program. And an image without a network driver names the device it has no driver for, with the feature that builds one, and runs on loopback.
 mismatch_check() {
 	local output features="--no-default-features --features platform-qemu"
+	# A core's threads listed together, as QEMU lists them, numbered every core's first before any second.
+	output=$(BASE_KERNEL_CPUS=4,threads=2 timeout 120 cargo boot -q ${PROFILE:-} -p base-kernel-system --example hello 2>&1 </dev/null)
+	if grep -q "4 CPUs, x2APIC IDs \[0, 2, 1, 3\]; 2 threads a core, cores \[0, 1, 0, 1\]" <<<"$output"; then
+		echo "ok   CPUs of two threads a core: numbered a core's first threads first"
+	else
+		echo "FAIL CPUs of two threads a core: not numbered a core's first threads first"
+		grep -a "CPUs" <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
 	output=$(BASE_KERNEL_CPU_FEATURES=-tsc-deadline BASE_KERNEL_CPUS=2 timeout 120 cargo boot -q ${PROFILE:-} $features -p base-kernel-system --example hello 2>&1 </dev/null)
 	if grep -q "the CPU lacks the TSC-deadline timer, and this image was built without \`timer-apic-oneshot\`" <<<"$output"; then
 		echo "ok   platform-qemu without the TSC-deadline timer: says it lacks timer-apic-oneshot"
