@@ -49,7 +49,7 @@ pub unsafe extern "C" fn sys_free(pointer: *mut u8, size: usize, align: usize) {
     }
 }
 
-// The C library functions the compiler's generated code and the standard library call. They use string instructions directly: written as loops, the compiler could turn them back into calls to themselves.
+// The C library functions the compiler's generated code and the standard library call. They copy and fill in the architecture's instructions (`arch::copy_forward`, `copy_backward`, `fill`): written as loops in Rust, the compiler could turn them back into calls to themselves.
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcpy(
@@ -58,9 +58,7 @@ pub unsafe extern "C" fn memcpy(
     count: usize,
 ) -> *mut c_void {
     // SAFETY: The caller provides valid, non-overlapping ranges of `count` bytes.
-    unsafe {
-        core::arch::asm!("rep movsb", inout("rcx") count => _, inout("rdi") destination => _, inout("rsi") source => _, options(nostack, preserves_flags));
-    }
+    unsafe { crate::arch::copy_forward(destination.cast(), source.cast(), count) };
     destination
 }
 
@@ -76,17 +74,7 @@ pub unsafe extern "C" fn memmove(
         unsafe { memcpy(destination, source, count) };
     } else {
         // SAFETY: As above; copying backwards from the last byte handles the overlap.
-        unsafe {
-            core::arch::asm!(
-                "std",
-                "rep movsb",
-                "cld",
-                inout("rcx") count => _,
-                inout("rdi") destination.cast::<u8>().add(count - 1) => _,
-                inout("rsi") source.cast::<u8>().add(count - 1) => _,
-                options(nostack),
-            );
-        }
+        unsafe { crate::arch::copy_backward(destination.cast(), source.cast(), count) };
     }
     destination
 }
@@ -94,9 +82,7 @@ pub unsafe extern "C" fn memmove(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memset(destination: *mut c_void, value: i32, count: usize) -> *mut c_void {
     // SAFETY: The caller provides a valid range of `count` bytes.
-    unsafe {
-        core::arch::asm!("rep stosb", inout("rcx") count => _, inout("rdi") destination => _, in("al") value as u8, options(nostack, preserves_flags));
-    }
+    unsafe { crate::arch::fill(destination.cast(), value as u8, count) };
     destination
 }
 

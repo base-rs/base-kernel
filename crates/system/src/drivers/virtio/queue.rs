@@ -7,6 +7,7 @@
 //!
 //! A queue's rings lie in one region, from a page: the descriptors, then the available ring, and the used ring from the next page, as a legacy device requires (virtio 1.x, section 2.7.2) and a modern one allows.
 
+#[cfg(feature = "virtio-legacy")]
 use crate::arch::outw;
 use crate::memory;
 use core::alloc::Layout;
@@ -39,6 +40,7 @@ pub struct Used {
 #[derive(Clone, Copy, Debug)]
 pub enum Notify {
     Memory(u64),
+    #[cfg(feature = "virtio-legacy")]
     Port { port: u16, queue: u16 },
 }
 
@@ -278,6 +280,7 @@ impl Queue {
             if read_volatile(self.used) & USED_NO_NOTIFY == 0 {
                 match self.notify {
                     Notify::Memory(address) => write_volatile(address as *mut u16, 0),
+                    #[cfg(feature = "virtio-legacy")]
                     Notify::Port { port, queue } => outw(port, queue),
                 }
             }

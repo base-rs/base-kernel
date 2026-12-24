@@ -1,26 +1,42 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! PCI enumeration through the memory-mapped configuration space (ECAM), from ACPI's MCFG; or, on a machine without one, as GCP's and QEMU's i440FX are, through the legacy configuration ports (mechanism #1, 0xCF8 and 0xCFC), which reach each function's first 256 bytes, where its capabilities are.
+//! PCI enumeration through the memory-mapped configuration space (ECAM), where the machine says it is (`arch::pci_segments`: ACPI's MCFG on x86_64, the device tree's host bridges on aarch64); or, on an x86_64 machine without one, as GCP's and QEMU's i440FX are, through the legacy configuration ports (mechanism #1, 0xCF8 and 0xCFC, with `pci-ports`), which reach each function's first 256 bytes, where its capabilities are.
 //!
 //! The firmware has already assigned every BAR, so the kernel reads addresses rather than allocating them. Enumeration walks bridges from bus 0 instead of probing every bus, since each configuration access is a VM exit.
 
-use crate::acpi::{self, PciSegment};
+#[cfg(feature = "pci-ports")]
 use crate::arch::{inb, inl, inw, outl, outw};
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use spin::Mutex;
 
+/// A range of PCI buses whose configuration space is memory-mapped (ECAM).
+#[derive(Clone, Copy, Debug)]
+pub struct PciSegment {
+    pub base: u64,
+    pub segment: u16,
+    pub first_bus: u8,
+    pub last_bus: u8,
+}
+
 /// The legacy mechanism's address and data ports, and the address's enable bit.
+#[cfg(feature = "pci-ports")]
 const CONFIG_ADDRESS: u16 = 0xCF8;
+#[cfg(feature = "pci-ports")]
 const CONFIG_DATA: u16 = 0xCFC;
+#[cfg(feature = "pci-ports")]
 const CONFIG_ENABLE: u32 = 1 << 31;
 /// A host bridge's base class and subclass.
+#[cfg(feature = "pci-ports")]
 const CLASS_BRIDGE: u8 = 0x06;
+#[cfg(feature = "pci-ports")]
 const SUBCLASS_HOST: u8 = 0x00;
 /// How much of a function's configuration space the legacy ports reach.
+#[cfg(feature = "pci-ports")]
 const PORTS_REACH: u16 = 256;
 /// Held across a legacy access, which writes the address and then reads or writes the data.
+#[cfg(feature = "pci-ports")]
 static PORTS: Mutex<()> = Mutex::new(());
 
 const COMMAND: u16 = 0x04;
@@ -47,9 +63,11 @@ pub struct Function {
 #[derive(Clone, Copy, Debug)]
 enum Config {
     Memory(u64),
+    #[cfg(feature = "pci-ports")]
     Ports(u32),
 }
 
+#[cfg(feature = "pci-ports")]
 impl Config {
     fn ports(bus: u8, device: u8, function: u8) -> Self {
         Config::Ports(
@@ -76,7 +94,9 @@ impl Function {
                 read_volatile((base + u64::from(offset & 0xFFF)) as *const u8)
             },
             // Beyond the legacy ports' reach: as if absent.
+            #[cfg(feature = "pci-ports")]
             Config::Ports(_) if offset >= PORTS_REACH => u8::MAX,
+            #[cfg(feature = "pci-ports")]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset);
                 inb(port)
@@ -90,7 +110,9 @@ impl Function {
             Config::Memory(base) => unsafe {
                 read_volatile((base + u64::from(offset & 0xFFE)) as *const u16)
             },
+            #[cfg(feature = "pci-ports")]
             Config::Ports(_) if offset >= PORTS_REACH => u16::MAX,
+            #[cfg(feature = "pci-ports")]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset & !1);
                 inw(port)
@@ -104,7 +126,9 @@ impl Function {
             Config::Memory(base) => unsafe {
                 read_volatile((base + u64::from(offset & 0xFFC)) as *const u32)
             },
+            #[cfg(feature = "pci-ports")]
             Config::Ports(_) if offset >= PORTS_REACH => u32::MAX,
+            #[cfg(feature = "pci-ports")]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset & !3);
                 inl(port)
@@ -118,7 +142,9 @@ impl Function {
             Config::Memory(base) => unsafe {
                 write_volatile((base + u64::from(offset & 0xFFE)) as *mut u16, value)
             },
+            #[cfg(feature = "pci-ports")]
             Config::Ports(_) if offset >= PORTS_REACH => {}
+            #[cfg(feature = "pci-ports")]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset & !1);
                 outw(port, value);
@@ -132,7 +158,9 @@ impl Function {
             Config::Memory(base) => unsafe {
                 write_volatile((base + u64::from(offset & 0xFFC)) as *mut u32, value)
             },
+            #[cfg(feature = "pci-ports")]
             Config::Ports(_) if offset >= PORTS_REACH => {}
+            #[cfg(feature = "pci-ports")]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset & !3);
                 outl(port, value);
@@ -265,21 +293,19 @@ impl Msix {
         unsafe { write_volatile((self.table + u64::from(entry) * 16 + 12) as *mut u32, 1) };
     }
 
-    /// Deliver entry `entry` as `vector` to the CPU with this APIC ID, and unmask it: masked while its message changes, so that an entry routed before is not sent half-changed.
+    /// Deliver entry `entry` as `vector` to the CPU of `hardware_id`, and unmask it: masked while its message changes, so that an entry routed before is not sent half-changed. The message is the architecture's (`arch::msi_message`).
     pub fn route(&self, entry: u16, hardware_id: u32, vector: u32) -> Result<(), &'static str> {
         if entry >= self.entries {
             return Err("no such MSI-X entry");
         }
-        if hardware_id > 0xFF {
-            return Err("MSI-X cannot address APIC IDs above 255 without interrupt remapping");
-        }
+        let (message, data) = crate::arch::msi_message(hardware_id, vector)?;
         let address = self.table + u64::from(entry) * 16;
         self.mask(entry);
         // SAFETY: As for `mask`: the message's address, its upper address, its data, then the vector control.
         unsafe {
-            write_volatile(address as *mut u32, 0xFEE0_0000u32 | (hardware_id << 12));
-            write_volatile((address + 4) as *mut u32, 0);
-            write_volatile((address + 8) as *mut u32, vector);
+            write_volatile(address as *mut u32, message as u32);
+            write_volatile((address + 4) as *mut u32, (message >> 32) as u32);
+            write_volatile((address + 8) as *mut u32, data);
             write_volatile((address + 12) as *mut u32, 0);
         }
         Ok(())
@@ -290,6 +316,7 @@ impl Msix {
 #[derive(Clone, Copy)]
 enum Space<'a> {
     Segment(&'a PciSegment),
+    #[cfg(feature = "pci-ports")]
     Ports,
 }
 
@@ -302,6 +329,7 @@ impl Space<'_> {
                     + (u64::from(device) << 15)
                     + (u64::from(function) << 12),
             ),
+            #[cfg(feature = "pci-ports")]
             Space::Ports => Config::ports(bus, device, function),
         }
     }
@@ -309,6 +337,7 @@ impl Space<'_> {
     fn covers(&self, bus: u8) -> bool {
         match self {
             Space::Segment(segment) => (segment.first_bus..=segment.last_bus).contains(&bus),
+            #[cfg(feature = "pci-ports")]
             Space::Ports => true,
         }
     }
@@ -354,6 +383,7 @@ fn scan_bus(space: Space, bus: u8, functions: &mut Vec<Function>, depth: u32) {
 }
 
 /// Whether the legacy configuration ports are there: the address port reads back what was written, as Linux checks (`pci_check_type1`), and, since a monitor without them may echo what was written to any port, 00:00.0 is a host bridge, as Linux's `pci_sanity_check` asks of a bus.
+#[cfg(feature = "pci-ports")]
 fn ports_present() -> bool {
     let echoed = {
         let _guard = PORTS.lock();
@@ -377,7 +407,7 @@ fn ports_present() -> bool {
 /// Every PCI function, in bus order.
 pub fn functions() -> Vec<Function> {
     let mut functions = Vec::new();
-    let segments = acpi::pci_segments();
+    let segments = crate::arch::pci_segments();
     // The ECAM, if ACPI describes one and the image reaches it so (`pci-ecam`).
     let ecam = !segments.is_empty() && cfg!(feature = "pci-ecam");
     for segment in segments.iter().filter(|_| ecam) {
@@ -402,11 +432,12 @@ pub fn functions() -> Vec<Function> {
     } else {
         "this image being built without `pci-ecam`"
     };
-    if !cfg!(feature = "pci-ports") {
-        crate::kprintln!(
-            "base-kernel: no PCI devices: {reason}, and without `pci-ports`, there is no way to reach them"
-        );
-    } else if ports_present() {
+    #[cfg(not(feature = "pci-ports"))]
+    crate::kprintln!(
+        "base-kernel: no PCI devices: {reason}, and without `pci-ports`, there is no way to reach them"
+    );
+    #[cfg(feature = "pci-ports")]
+    if ports_present() {
         crate::kprintln!("base-kernel: PCI through the legacy configuration ports, {reason}");
         scan_bus(Space::Ports, 0, &mut functions, 0);
     } else if !segments.is_empty() {

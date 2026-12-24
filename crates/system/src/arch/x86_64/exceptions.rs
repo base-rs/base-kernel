@@ -472,7 +472,7 @@ pub fn init() {
             gate(apic_interrupt as *const () as u64, interrupt);
         for index in 0..crate::interrupt::DEVICE_VECTORS {
             let stub = device_interrupt_stubs as *const () as u64 + 16 * index as u64;
-            idt[crate::interrupt::FIRST_DEVICE_VECTOR as usize + index] = gate(stub, interrupt);
+            idt[super::FIRST_DEVICE_VECTOR as usize + index] = gate(stub, interrupt);
         }
         // With the profiler, non-maskable interrupts may be its samples.
         #[cfg(feature = "profiler")]

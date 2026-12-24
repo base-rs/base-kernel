@@ -23,7 +23,7 @@ pub struct Cpu {
     pub(crate) idle_stack_pointer: UnsafeCell<u64>,
     /// The running thread, which the idle loop keeps alive; null in the idle loop.
     pub(crate) current: Cell<*const Thread>,
-    /// Device vectors raised since the idle loop last looked, one bit per vector from `interrupt::FIRST_DEVICE_VECTOR`; set by the interrupt stubs.
+    /// Device vectors raised since the idle loop last looked, one bit per slot (`arch::device_vector`); set by the interrupt stubs.
     pub(crate) interrupts: AtomicU64,
     /// Device vectors raised at least once since they were registered, which the idle loop marks as it looks.
     pub(crate) interrupted: AtomicU64,

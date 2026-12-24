@@ -11,8 +11,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-/// Device vectors run from here (`arch::FIRST_DEVICE_VECTOR`): on x86_64, after the APIC's own vectors; on aarch64, GICv3's first LPI.
-pub const FIRST_DEVICE_VECTOR: u32 = crate::arch::FIRST_DEVICE_VECTOR;
 /// One bit each in `Cpu::interrupts`.
 pub const DEVICE_VECTORS: usize = 64;
 
@@ -62,7 +60,7 @@ fn allocate(index: usize, target: Target) -> Option<Registration> {
     Some(Registration {
         cpu: index,
         slot,
-        vector: FIRST_DEVICE_VECTOR + slot as u32,
+        vector: crate::arch::device_vector(index, slot),
         hardware_id: cpu.hardware_id,
     })
 }
@@ -107,7 +105,7 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
         handler();
     }
     while late != 0 {
-        crate::arch::end_late_interrupt(FIRST_DEVICE_VECTOR + late.trailing_zeros());
+        crate::arch::end_late_interrupt(late.trailing_zeros() as usize);
         late &= late - 1;
     }
     for thread in &threads {
