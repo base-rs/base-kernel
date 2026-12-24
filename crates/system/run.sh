@@ -4,6 +4,7 @@
 set -uo pipefail
 image="$1"
 shift
+# How many CPUs; under QEMU alone, any of its `-smp` forms too, such as `4,threads=2` for two threads a core, which the other monitors, and the tap device's count of queues, do not take.
 cpus="${BASE_KERNEL_CPUS:-1}"
 # Exit with the program's status as the kernel printed it in OUTPUT, for monitors without a debug exit device, or 125 if it did not, as when MONITOR failed.
 report_status() {
