@@ -111,8 +111,8 @@ struct Socket {
     /// Whether a handle still owns the socket; a connection without one finishes on its own.
     open: bool,
     settings: Settings,
-    readers: Vec<Waker>,
-    writers: Vec<Waker>,
+    readers: Vec<Waiter>,
+    writers: Vec<Waiter>,
     /// Owned output, and how much of the first has been copied already.
     submissions: VecDeque<Owner>,
     submitted: usize,
@@ -311,6 +311,8 @@ pub struct TcpSockets {
     /// No later than the earliest of the connections' deadlines: kept as connections set them, and made exact by `poll`, so that asking costs nothing. It may be early, when a deadline is put off or a connection goes, which costs a `poll` with nothing due.
     earliest: Option<u64>,
     wakers: Vec<Waker>,
+    /// The last registration given an operation's wait (`Registration`).
+    registrations: u64,
     released: Vec<Owner>,
     /// The chunks of owners, of connections gone, that a device still holds, released once it does not.
     held: Vec<Arc<Chunk>>,
@@ -389,11 +391,49 @@ fn fill(
     pending
 }
 
-/// Add `waker` to `wakers`, unless it would wake the same task as one already there.
-fn register(wakers: &mut Vec<Waker>, waker: &Waker) {
-    if !wakers.iter().any(|waiting| waiting.will_wake(waker)) {
-        wakers.push(waker.clone());
+/// An operation waiting on a socket, by its registration, which it forgets it by.
+#[derive(Debug)]
+struct Waiter {
+    registration: Registration,
+    waker: Waker,
+}
+
+/// An operation's wait on a socket (`TcpSockets::wait_readable`, `wait_writable`), which it is forgotten by if abandoned (`forget_waiter`): its own, so that forgetting one leaves the others' waits, even its task's, and no other operation's waker can be taken for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registration(u64);
+
+/// The wakers of `waiters`, taken from them.
+fn wakers_of(waiters: &mut Vec<Waiter>) -> impl Iterator<Item = Waker> + '_ {
+    waiters.drain(..).map(|waiter| waiter.waker)
+}
+
+/// Have `waker` wake the operation of registration `previous` among `waiters`, if it is still there, cloned only if it wakes another task than the one it had; or else a new registration, numbered from `next`, the operation's wait in the other direction, among `others`, forgotten, as it now waits in this one.
+fn register(
+    waiters: &mut Vec<Waiter>,
+    others: &mut Vec<Waiter>,
+    next: &mut u64,
+    waker: &Waker,
+    previous: Option<Registration>,
+) -> Registration {
+    if let Some(previous) = previous {
+        if let Some(waiter) = waiters
+            .iter_mut()
+            .find(|waiter| waiter.registration == previous)
+        {
+            if !waiter.waker.will_wake(waker) {
+                waiter.waker = waker.clone();
+            }
+            return previous;
+        }
+        others.retain(|waiter| waiter.registration != previous);
     }
+    *next += 1;
+    let registration = Registration(*next);
+    waiters.push(Waiter {
+        registration,
+        waker: waker.clone(),
+    });
+    registration
 }
 
 impl TcpSockets {
@@ -449,8 +489,10 @@ impl TcpSockets {
             connection.take_released(&mut self.released);
         }
         self.released.extend(socket.submissions);
-        self.wakers.extend(socket.readers);
-        self.wakers.extend(socket.writers);
+        self.wakers
+            .extend(socket.readers.into_iter().map(|waiter| waiter.waker));
+        self.wakers
+            .extend(socket.writers.into_iter().map(|waiter| waiter.waker));
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(index);
         self.blocked.retain(|&blocked| blocked != index);
@@ -850,23 +892,49 @@ impl TcpSockets {
 
     // Waiting.
 
-    /// Wake `waker` when the socket may be readable: data, the end of it, or an error for a connection; a connection to accept for a listener.
-    pub fn wait_readable(&mut self, id: SocketId, waker: &Waker) -> Result<(), Error> {
-        register(&mut find_mut(&mut self.slots, id)?.readers, waker);
-        Ok(())
+    /// Wake `waker` when the socket may be readable: data, the end of it, or an error for a connection; a connection to accept for a listener. `previous` is the operation's registration if it has one, as a pending operation polled again has, which it keeps, its waker replaced if it changed. Returns its registration.
+    pub fn wait_readable(
+        &mut self,
+        id: SocketId,
+        waker: &Waker,
+        previous: Option<Registration>,
+    ) -> Result<Registration, Error> {
+        let socket = find_mut(&mut self.slots, id)?;
+        Ok(register(
+            &mut socket.readers,
+            &mut socket.writers,
+            &mut self.registrations,
+            waker,
+            previous,
+        ))
     }
 
-    /// Wake `waker` when the socket may be writable, the owned output may have been copied, or the handshake may have finished.
-    pub fn wait_writable(&mut self, id: SocketId, waker: &Waker) -> Result<(), Error> {
-        register(&mut find_mut(&mut self.slots, id)?.writers, waker);
-        Ok(())
+    /// Wake `waker` when the socket may be writable, the owned output may have been copied, or the handshake may have finished; with a registration as `wait_readable`'s.
+    pub fn wait_writable(
+        &mut self,
+        id: SocketId,
+        waker: &Waker,
+        previous: Option<Registration>,
+    ) -> Result<Registration, Error> {
+        let socket = find_mut(&mut self.slots, id)?;
+        Ok(register(
+            &mut socket.writers,
+            &mut socket.readers,
+            &mut self.registrations,
+            waker,
+            previous,
+        ))
     }
 
-    /// Forget a waker registered for an operation that has been abandoned.
-    pub fn forget_waiter(&mut self, id: SocketId, waker: &Waker) {
+    /// Forget the wait `registration` of an operation that has been abandoned.
+    pub fn forget_waiter(&mut self, id: SocketId, registration: Registration) {
         if let Ok(socket) = find_mut(&mut self.slots, id) {
-            socket.readers.retain(|waiting| !waiting.will_wake(waker));
-            socket.writers.retain(|waiting| !waiting.will_wake(waker));
+            socket
+                .readers
+                .retain(|waiter| waiter.registration != registration);
+            socket
+                .writers
+                .retain(|waiter| waiter.registration != registration);
         }
     }
 
@@ -884,8 +952,8 @@ impl TcpSockets {
             .iter_mut()
             .filter_map(|slot| slot.socket.as_mut())
         {
-            wakers.append(&mut socket.readers);
-            wakers.append(&mut socket.writers);
+            wakers.extend(wakers_of(&mut socket.readers));
+            wakers.extend(wakers_of(&mut socket.writers));
         }
         wakers
     }
@@ -915,10 +983,10 @@ impl TcpSockets {
             }
         };
         if readable {
-            self.wakers.append(&mut socket.readers);
+            self.wakers.extend(wakers_of(&mut socket.readers));
         }
         if writable {
-            self.wakers.append(&mut socket.writers);
+            self.wakers.extend(wakers_of(&mut socket.writers));
         }
     }
 
@@ -934,8 +1002,8 @@ impl TcpSockets {
         let socket = find_mut(&mut self.slots, id)?;
         socket.open = false;
         let bound = socket.bound.take();
-        self.wakers.append(&mut socket.readers);
-        self.wakers.append(&mut socket.writers);
+        self.wakers.extend(wakers_of(&mut socket.readers));
+        self.wakers.extend(wakers_of(&mut socket.writers));
         if let Some(bound) = bound
             && let Some(indices) = self.by_port.get_mut(&bound.port())
         {

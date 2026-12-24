@@ -939,16 +939,26 @@ impl Stack {
         self.tcp(now, sink, |tcp, emit| tcp.close(id, now, emit))
     }
 
-    pub fn tcp_wait_readable(&mut self, id: tcp::SocketId, waker: &Waker) -> Result<(), Error> {
-        self.tcp.wait_readable(id, waker)
+    pub fn tcp_wait_readable(
+        &mut self,
+        id: tcp::SocketId,
+        waker: &Waker,
+        previous: Option<tcp::Registration>,
+    ) -> Result<tcp::Registration, Error> {
+        self.tcp.wait_readable(id, waker, previous)
     }
 
-    pub fn tcp_wait_writable(&mut self, id: tcp::SocketId, waker: &Waker) -> Result<(), Error> {
-        self.tcp.wait_writable(id, waker)
+    pub fn tcp_wait_writable(
+        &mut self,
+        id: tcp::SocketId,
+        waker: &Waker,
+        previous: Option<tcp::Registration>,
+    ) -> Result<tcp::Registration, Error> {
+        self.tcp.wait_writable(id, waker, previous)
     }
 
-    pub fn tcp_forget_waiter(&mut self, id: tcp::SocketId, waker: &Waker) {
-        self.tcp.forget_waiter(id, waker);
+    pub fn tcp_forget_waiter(&mut self, id: tcp::SocketId, registration: tcp::Registration) {
+        self.tcp.forget_waiter(id, registration);
     }
 
     pub fn tcp_waiters(&self, id: tcp::SocketId) -> Result<usize, Error> {

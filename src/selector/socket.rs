@@ -17,9 +17,10 @@ use base_scheduler::{
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6};
+use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Poll, Waker};
+use std::task::Poll;
 
 /// A socket in the kernel's network, closed when dropped: closing a TCP connection lets it finish on its own.
 pub struct KernelSocket {
@@ -284,38 +285,43 @@ pub(crate) fn unspecified(ipv6: bool) -> SocketAddr {
     SocketAddr::new(ip, 0)
 }
 
-/// The waker a pending TCP operation registered with a socket, forgotten if the operation is dropped before it completes, so that abandoned and cancelled operations leave nothing behind.
+/// A pending TCP operation's wait on a socket, by its registration (`tcp::Registration`), which it keeps through polls, and forgets if the operation is dropped before it completes, so that abandoned and cancelled operations leave nothing behind: its own wait alone, neither its task's others nor, as a waker's address may be another's by then, any other task's.
 pub(crate) struct Waiting {
     located: Located,
-    waker: Option<Waker>,
+    registration: Option<tcp::Registration>,
 }
 
 impl Waiting {
     pub(crate) fn new(located: Located) -> Self {
         Self {
             located,
-            waker: None,
+            registration: None,
         }
     }
 
-    /// Record that `waker` waits on the socket at `located`, forgetting any registration elsewhere first, from before the socket moved.
-    pub(crate) fn set(&mut self, located: Located, waker: &Waker) {
+    /// The registration the operation waits by on the socket at `located`, to wait by again, if it has one there.
+    pub(crate) fn at(&self, located: Located) -> Option<tcp::Registration> {
+        self.registration.filter(|_| self.located == located)
+    }
+
+    /// Record that the operation waits by `registration` on the socket at `located`, forgetting any wait elsewhere first, from before the socket moved.
+    pub(crate) fn set(&mut self, located: Located, registration: tcp::Registration) {
         if self.located != located {
             self.forget();
             self.located = located;
         }
-        self.waker = Some(waker.clone());
+        self.registration = Some(registration);
     }
 
     pub(crate) fn clear(&mut self) {
-        self.waker = None;
+        self.registration = None;
     }
 
     fn forget(&mut self) {
-        if let Some(waker) = self.waker.take() {
+        if let Some(registration) = self.registration.take() {
             let (shard, id) = self.located;
             network::with(shard, |network| {
-                network.stack().tcp_forget_waiter(id, &waker)
+                network.stack().tcp_forget_waiter(id, registration);
             });
         }
     }
@@ -351,28 +357,36 @@ pub(crate) async fn wait_for<T>(
             return Poll::Ready(Err(error.into()));
         }
         let located @ (shard, id) = place.get();
+        let previous = waiting.at(located);
         let outcome = network::with(shard, |network| {
             let outcome = attempt(network, id);
+            let stack = network.stack();
             let registered = match outcome {
-                Attempt::Done(_) => return Some(outcome),
-                Attempt::Readable => network.stack().tcp_wait_readable(id, context.waker()),
-                Attempt::Writable => network.stack().tcp_wait_writable(id, context.waker()),
+                Attempt::Done(result) => {
+                    // Its wait, if not yet woken, goes with it, so that the socket keeps no waker for it.
+                    if let Some(registration) = previous {
+                        stack.tcp_forget_waiter(id, registration);
+                    }
+                    return Err(result);
+                }
+                Attempt::Readable => stack.tcp_wait_readable(id, context.waker(), previous),
+                Attempt::Writable => stack.tcp_wait_writable(id, context.waker(), previous),
             };
-            if let Err(error) = registered {
-                return Some(Attempt::Done(Err(io_error(error).into())));
-            }
+            let registration = registered.map_err(|error| Err(io_error(error).into()))?;
             // `close` marks the selector closed before waking waiters under the lock: look again while holding it, so that a close since the check above is not missed.
             if let Err(error) = selector.check_open() {
-                network.stack().tcp_forget_waiter(id, context.waker());
-                return Some(Attempt::Done(Err(error.into())));
+                stack.tcp_forget_waiter(id, registration);
+                return Err(Err(error.into()));
             }
-            None
+            Ok(registration)
         });
-        if let Some(Attempt::Done(result)) = outcome {
-            waiting.clear();
-            return Poll::Ready(result);
+        match outcome {
+            Ok(registration) => waiting.set(located, registration),
+            Err(result) => {
+                waiting.clear();
+                return Poll::Ready(result);
+            }
         }
-        waiting.set(located, context.waker());
         if watched
             && cancelled.as_mut().poll(context).is_ready()
             && let Err(error) = cancellation.check()
@@ -584,19 +598,27 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
                 return Poll::Ready(Err(error.into()));
             }
             for (&(shard, id), waiting) in listeners.iter().zip(&mut waiting) {
+                let previous = waiting.at((shard, id));
                 let accepted = network::with(shard, |network| {
                     let stack = network.stack();
                     match stack.tcp_accept(id) {
                         Err(base_kernel_net::Error::WouldBlock) => {}
-                        accepted => return Some(accepted),
+                        accepted => {
+                            // Its wait, if not yet woken, goes with it, under the lock already held.
+                            if let Some(registration) = previous {
+                                stack.tcp_forget_waiter(id, registration);
+                            }
+                            return ControlFlow::Break(accepted);
+                        }
                     }
-                    if let Err(error) = stack.tcp_wait_readable(id, context.waker()) {
-                        return Some(Err(error));
+                    match stack.tcp_wait_readable(id, context.waker(), previous) {
+                        Ok(registration) => ControlFlow::Continue(registration),
+                        Err(error) => ControlFlow::Break(Err(error)),
                     }
-                    None
                 });
                 match accepted {
-                    Some(Ok((accepted, peer))) => {
+                    ControlFlow::Break(Ok((accepted, peer))) => {
+                        waiting.clear();
                         return Poll::Ready(Ok((
                             KernelSocket {
                                 kind: Kind::Tcp(Arc::new(Place::settled((shard, accepted)))),
@@ -605,8 +627,10 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
                             socket.outward(peer),
                         )));
                     }
-                    Some(Err(error)) => return Poll::Ready(Err(io_error(error).into())),
-                    None => waiting.set((shard, id), context.waker()),
+                    ControlFlow::Break(Err(error)) => {
+                        return Poll::Ready(Err(io_error(error).into()));
+                    }
+                    ControlFlow::Continue(registration) => waiting.set((shard, id), registration),
                 }
             }
             // `close` marks the selector closed before waking waiters: look again now that every copy holds the waker, so that a close since the check above is not missed.
