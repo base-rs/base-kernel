@@ -57,6 +57,15 @@ arch=x86_64 architecture=X86_64 debian=debian-13
 case "$machine" in
 c4a-* | n4a-* | t2a-*) arch=aarch64 architecture=ARM64 debian=debian-13-arm64 ;;
 esac
+# The client's, likewise: on an Arm machine type, its echo client is built for aarch64 too, with the same linker, oha is its arm64 release, and it boots Debian's arm64 image, from Hyperdisk where its machine needs it.
+client_arch=x86_64 client_debian=debian-13
+case "$client" in
+c4a-* | n4a-* | t2a-*) client_arch=aarch64 client_debian=debian-13-arm64 ;;
+esac
+client_disk=()
+case "$client" in
+c4-* | c4d-* | c4a-* | n4-* | n4a-*) client_disk=(--boot-disk-type=hyperdisk-balanced) ;;
+esac
 # The profiler samples by x86_64's performance counters' non-maskable interrupts, which aarch64 does not have yet.
 [ -z "$profile" ] || [ "$arch" = x86_64 ] || { echo "cloud/gcp_bench.sh: --profile is for x86_64 machine types alone so far" >&2; exit 2; }
 # Each command that makes, uses or deletes something in the project: printed, and run unless dry.
@@ -83,6 +92,10 @@ range=10.128.0.0/20
 # oha's release, by its checksum; and the newest glibc a Linux program built here may need, Debian 13's.
 oha_url=https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64
 oha_sha256=85c6eb98066b8c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2
+if [ "$client_arch" = aarch64 ]; then
+	oha_url=https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-arm64
+	oha_sha256=0b360c858f6277a5fca691d38adbd2dbc8c344d049ddf1a12fee8a762351ea24
+fi
 glibc=2.41
 
 target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
@@ -161,13 +174,18 @@ if [ -n "$baseline" ]; then
 fi
 cargo build -q --release --target "$arch-unknown-linux-gnu" --example bench
 cp "$target/$arch-unknown-linux-gnu/release/examples/bench" "$directory/bench"
-(cd "$scheduler" && CARGO_TARGET_DIR="$target/base-scheduler" cargo build -q --release --locked -p base-scheduler-benchmark-echo)
-cp "$target/base-scheduler/release/base-scheduler-benchmark-echo" "$directory/echo-client"
+# For an aarch64 client, with this checkout's toolchain, which has aarch64's standard library, base-scheduler's checkout naming none; for x86_64's, with the one it builds with, as before.
+toolchain=""
+[ "$client_arch" = x86_64 ] || toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+(cd "$scheduler" && env ${toolchain:+RUSTUP_TOOLCHAIN=$toolchain} CARGO_TARGET_DIR="$target/base-scheduler" cargo build -q --release --locked --target "$client_arch-unknown-linux-gnu" -p base-scheduler-benchmark-echo)
+cp "$target/base-scheduler/$client_arch-unknown-linux-gnu/release/base-scheduler-benchmark-echo" "$directory/echo-client"
 # Built against this host's glibc, the Linux programs must need no newer one than Debian's.
 for program in bench echo-client; do
-	# The host's objdump for the client's, x86_64's; LLVM's, which reads any, for an aarch64 server's.
+	# The host's objdump for an x86_64 program; LLVM's, which reads any, for an aarch64 one.
+	program_arch=$arch
+	[ "$program" = bench ] || program_arch=$client_arch
 	dump=objdump
-	[ "$program" = echo-client ] || [ "$arch" = x86_64 ] || dump=$(llvm_tool objdump BASE_KERNEL_OBJDUMP)
+	[ "$program_arch" = x86_64 ] || dump=$(llvm_tool objdump BASE_KERNEL_OBJDUMP)
 	needed=$("$dump" -T "$directory/$program" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)
 	[ "$(printf '%s\n%s\n' "$needed" "$glibc" | sort -V | tail -1)" = "$glibc" ] ||
 		{ echo "cloud/gcp_bench.sh: $program needs glibc $needed, newer than Debian 13's $glibc" >&2; exit 1; }
@@ -208,7 +226,10 @@ esac
 # The client: each server its metadata names in turn, once it answers on both ports, each measurement's result a short line on the serial port, and a line when the round is done.
 cat >"$directory/client.sh" <<EOF
 #!/bin/bash
-exec >/dev/ttyS0 2>&1
+# The first serial port: x86_64's 16550, or an Arm machine's PL011.
+serial=/dev/ttyS0
+[ -c /dev/ttyAMA0 ] && serial=/dev/ttyAMA0
+exec >"\$serial" 2>&1
 for tool in echo-client oha; do
 	gcloud storage cp "$bucket/$name-\$tool" /usr/local/bin/\$tool && chmod +x /usr/local/bin/\$tool
 done
@@ -298,7 +319,7 @@ EOF
 rounds=$(wc -w <<<"$order")
 instances+=("$name-client")
 cloud gcloud compute instances create "$name-client" "${common[@]/--max-run-duration=30m/--max-run-duration=$((10 + 16 * rounds))m}" --machine-type="$client" \
-	--image-family=debian-13 --image-project=debian-cloud --metadata-from-file=startup-script="$directory/client.sh"
+	"${client_disk[@]}" --image-family="$client_debian" --image-project=debian-cloud --metadata-from-file=startup-script="$directory/client.sh"
 
 # Read the client's serial output, until `pattern` appears in it, for up to `seconds`: `wait_for PATTERN SECONDS`. Read on from where the last read ended, as gcloud says, and kept whole here, since GCE keeps only the last megabyte, which profiles may outgrow.
 serial="$directory/client.serial.log"
