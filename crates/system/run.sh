@@ -116,7 +116,42 @@ elif [ -n "${BASE_KERNEL_USER_NETWORK+set}" ]; then
 		-device "virtio-net-pci,netdev=net0,$interfaces${BASE_KERNEL_NET_OPTIONS:+,$BASE_KERNEL_NET_OPTIONS}"
 	)
 fi
-# An aarch64 image: flattened to a Linux arm64 Image (BASE_KERNEL_OBJCOPY, or `llvm-objcopy`, or the toolchain's), which QEMU's `virt` machine boots with a GICv3, under KVM on an aarch64 host and emulated elsewhere, with the network device above, or none, rather than QEMU's default, whose option ROM a QEMU installed without its recommended packages lacks, and vhost-net only under KVM; the machine has no debug exit device, so the status is the one the console says.
+# uefi_boot NAME CODE VARIABLES UEFI_TARGET KERNEL COMMAND_LINE CANDIDATES...: set `boot` to QEMU's options for booting KERNEL as the clouds do, through UEFI firmware, CODE and VARIABLES, or the first of CANDIDATES, each `CODE:VARIABLES`, where distributions install them, from a disk image that base-kernel's loader, built for UEFI_TARGET, starts KERNEL from with COMMAND_LINE (crates/boot, crates/image), on virtio-scsi, as GCP's persistent disks are; the firmware's variables a copy of VARIABLES of the boot's own.
+uefi_boot() {
+	local name="$1" code="$2" variables="$3" uefi_target="$4" kernel="$5" line="$6" candidate root target
+	shift 6
+	if [ -z "$code" ]; then
+		for candidate in "$@"; do
+			if [ -r "${candidate%%:*}" ] && [ -r "${candidate#*:}" ]; then
+				code="${candidate%%:*}" variables="${candidate#*:}"
+				break
+			fi
+		done
+	fi
+	if [ -z "$code" ] || [ -z "$variables" ]; then
+		echo "base-kernel: no $name firmware found; set BASE_KERNEL_${name}_CODE and BASE_KERNEL_${name}_VARS" >&2
+		exit 125
+	fi
+	root="$(cd "$(dirname "$0")/../.." && pwd)"
+	# Wherever Cargo builds, as its configuration may say.
+	target=$("${CARGO:-cargo}" metadata --format-version 1 --no-deps --manifest-path "$root/Cargo.toml" | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+	disk=$(mktemp)
+	nvram=$(mktemp)
+	trap 'rm -f "$disk" "$nvram" "${flat:-}" "${output:-}"' EXIT
+	cp "$variables" "$nvram"
+	"${CARGO:-cargo}" build -q --manifest-path "$root/Cargo.toml" -p base-kernel-boot --target "$uefi_target" || exit 125
+	"${CARGO:-cargo}" run -q --manifest-path "$root/Cargo.toml" -p base-kernel-image -- \
+		--loader "$target/$uefi_target/debug/base-kernel-boot.efi" --kernel "$kernel" \
+		--command-line "$line" --output "$disk" || exit 125
+	boot=(
+		-drive "if=pflash,format=raw,readonly=on,file=$code"
+		-drive "if=pflash,format=raw,file=$nvram"
+		-device virtio-scsi-pci,id=scsi0
+		-drive "if=none,id=disk0,format=raw,file=$disk"
+		-device scsi-hd,drive=disk0,bus=scsi0.0
+	)
+}
+# An aarch64 image: flattened to a Linux arm64 Image (BASE_KERNEL_OBJCOPY, or `llvm-objcopy`, or the toolchain's), which QEMU's `virt` machine boots with a GICv3, under KVM on an aarch64 host and emulated elsewhere, with the network device above, or none, rather than QEMU's default, whose option ROM a QEMU installed without its recommended packages lacks, and vhost-net only under KVM; the machine has no debug exit device, so the status is the one the console says. With BASE_KERNEL_BOOT=uefi, the Image boots as on GCP's Axion machines, through UEFI firmware (AAVMF, from BASE_KERNEL_AAVMF_CODE and BASE_KERNEL_AAVMF_VARS, or where distributions install it) and base-kernel's loader, the machine described by ACPI's tables rather than a device tree (`uefi_boot`).
 if [ -n "$aarch64" ]; then
 	flat=$(mktemp)
 	output=$(mktemp)
@@ -127,7 +162,8 @@ if [ -n "$aarch64" ]; then
 	if [ "$(uname -m)" = aarch64 ] && [ -w /dev/kvm ]; then
 		accelerator=(-accel kvm -cpu host)
 	else
-		accelerator=(-accel tcg -cpu max)
+		# A Neoverse N2, an Armv9.0 core as Axion's Neoverse V2 is, rather than `max`, whose newer features Ubuntu's AAVMF of 2025.11 stops at; with QEMU's own pointer authentication, as emulating the architecture's QARMA is slow.
+		accelerator=(-accel tcg -cpu neoverse-n2,pauth-impdef=on)
 		network=("${network[@]/vhost=on/vhost=off}")
 	fi
 	# No option ROM, which only firmware would run, and which a QEMU installed without its recommended packages lacks.
@@ -137,13 +173,19 @@ if [ -n "$aarch64" ]; then
 	if [ -n "${BASE_KERNEL_MONITOR:-}" ]; then
 		monitor=(-monitor "unix:$BASE_KERNEL_MONITOR,server,nowait")
 	fi
+	boot=(-kernel "$flat" -append "${BASE_KERNEL_PARAMETERS:-} -- $*")
+	if [ "${BASE_KERNEL_BOOT:-pvh}" = uefi ]; then
+		uefi_boot AAVMF "${BASE_KERNEL_AAVMF_CODE:-}" "${BASE_KERNEL_AAVMF_VARS:-}" aarch64-unknown-uefi "$flat" "${BASE_KERNEL_PARAMETERS:-} -- $*" \
+			/usr/share/edk2/aarch64/QEMU_EFI.fd:/usr/share/edk2/aarch64/QEMU_VARS.fd \
+			/usr/share/AAVMF/AAVMF_CODE.fd:/usr/share/AAVMF/AAVMF_VARS.fd
+	fi
 	qemu-system-aarch64 \
 		-machine virt,gic-version=3 "${accelerator[@]}" \
 		-smp "$cpus" -m "${BASE_KERNEL_MEMORY:-512M}" \
 		-display none -serial stdio -no-reboot \
 		"${monitor[@]}" \
 		"${network[@]}" \
-		-kernel "$flat" -append "${BASE_KERNEL_PARAMETERS:-} -- $*" | tee "$output"
+		"${boot[@]}" | tee "$output"
 	report_status "$output" QEMU
 fi
 devices=()
@@ -153,44 +195,14 @@ fi
 if [ -n "${BASE_KERNEL_MONITOR:-}" ]; then
 	devices+=(-monitor "unix:$BASE_KERNEL_MONITOR,server,nowait")
 fi
-# Booting: by PVH, QEMU loading the image itself; or, with BASE_KERNEL_BOOT=uefi, as the clouds boot, through UEFI firmware (OVMF, from BASE_KERNEL_OVMF_CODE and BASE_KERNEL_OVMF_VARS, or where distributions install it) from a disk image that base-kernel's loader starts the image from (crates/boot, crates/image).
+# Booting: by PVH, QEMU loading the image itself; or, with BASE_KERNEL_BOOT=uefi, as the clouds boot, through UEFI firmware (OVMF, from BASE_KERNEL_OVMF_CODE and BASE_KERNEL_OVMF_VARS, or where distributions install it) and base-kernel's loader (`uefi_boot`).
 boot=(-kernel "$image" -append "${BASE_KERNEL_PARAMETERS:-} -- $*")
 if [ "${BASE_KERNEL_BOOT:-pvh}" = uefi ]; then
-	code="${BASE_KERNEL_OVMF_CODE:-}" variables="${BASE_KERNEL_OVMF_VARS:-}"
-	if [ -z "$code" ]; then
-		for candidate in /usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd \
-			/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd \
-			/usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd \
-			/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd; do
-			if [ -r "${candidate%%:*}" ] && [ -r "${candidate#*:}" ]; then
-				code="${candidate%%:*}" variables="${candidate#*:}"
-				break
-			fi
-		done
-	fi
-	if [ -z "$code" ] || [ -z "$variables" ]; then
-		echo "base-kernel: no OVMF firmware found; set BASE_KERNEL_OVMF_CODE and BASE_KERNEL_OVMF_VARS" >&2
-		exit 125
-	fi
-	root="$(cd "$(dirname "$0")/../.." && pwd)"
-	# Wherever Cargo builds, as its configuration may say.
-	target=$("${CARGO:-cargo}" metadata --format-version 1 --no-deps --manifest-path "$root/Cargo.toml" | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-	disk=$(mktemp)
-	nvram=$(mktemp)
-	trap 'rm -f "$disk" "$nvram"' EXIT
-	cp "$variables" "$nvram"
-	"${CARGO:-cargo}" build -q --manifest-path "$root/Cargo.toml" -p base-kernel-boot --target x86_64-unknown-uefi || exit 125
-	"${CARGO:-cargo}" run -q --manifest-path "$root/Cargo.toml" -p base-kernel-image -- \
-		--loader "$target/x86_64-unknown-uefi/debug/base-kernel-boot.efi" --kernel "$image" \
-		--command-line "${BASE_KERNEL_PARAMETERS:-} -- $*" --output "$disk" || exit 125
-	boot=(
-		-drive "if=pflash,format=raw,readonly=on,file=$code"
-		-drive "if=pflash,format=raw,file=$nvram"
-		# On virtio-scsi, as GCP's persistent disks are.
-		-device virtio-scsi-pci,id=scsi0
-		-drive "if=none,id=disk0,format=raw,file=$disk"
-		-device scsi-hd,drive=disk0,bus=scsi0.0
-	)
+	uefi_boot OVMF "${BASE_KERNEL_OVMF_CODE:-}" "${BASE_KERNEL_OVMF_VARS:-}" x86_64-unknown-uefi "$image" "${BASE_KERNEL_PARAMETERS:-} -- $*" \
+		/usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd \
+		/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd \
+		/usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd \
+		/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd
 fi
 qemu-system-x86_64 \
 	-machine "${BASE_KERNEL_MACHINE:-q35}" -accel kvm -cpu "host${BASE_KERNEL_CPU_FEATURES:+,$BASE_KERNEL_CPU_FEATURES}" \

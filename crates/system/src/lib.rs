@@ -9,15 +9,16 @@
 #![cfg(target_os = "hermit")]
 #![no_std]
 
-// An x86_64 platform's image needs a way to time and to reach PCI: at least one of each; and virtio-net, if it has it, one of virtio's transports (see `Cargo.toml`). An image with no network driver has loopback alone. aarch64's timer is the generic timer, and its PCI the ECAM alone, so that the x86_64 capabilities do nothing there (`build.rs`).
+// An x86_64 platform's image needs a way to time and to reach PCI: at least one of each; and virtio-net, if it has it, one of virtio's transports (see `Cargo.toml`). An image with no network driver has loopback alone. aarch64's timer is the generic timer, and its PCI the ECAM alone, so that the x86_64 capabilities do nothing there (`build.rs`): `platform-gce`'s virtio-net, whose transport is the legacy one, has none there, as GCP's Axion machines have gVNIC alone.
 #[cfg(all(
     target_arch = "x86_64",
     not(any(feature = "timer-tsc-deadline", feature = "timer-apic-oneshot"))
 ))]
 compile_error!("enable `timer-tsc-deadline` or `timer-apic-oneshot`, or a `platform-…` feature");
-#[cfg(all(target_arch = "x86_64", not(any(feature = "pci-ecam", pci_ports))))]
+#[cfg(all(target_arch = "x86_64", not(any(pci_ecam, pci_ports))))]
 compile_error!("enable `pci-ecam` or `pci-ports`, or a `platform-…` feature");
 #[cfg(all(
+    target_arch = "x86_64",
     feature = "virtio-net",
     not(any(feature = "virtio-modern", virtio_legacy))
 ))]
@@ -31,7 +32,6 @@ compile_error!("`network-driver` comes with a driver: enable one, such as `virti
 extern crate alloc;
 
 pub mod abi;
-#[cfg(target_arch = "x86_64")]
 pub mod acpi;
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64/mod.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64/mod.rs")]

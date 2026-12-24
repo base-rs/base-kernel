@@ -73,10 +73,16 @@ case "$region" in
 us-central1 | us-east1 | us-west1) ;;
 *) echo "cloud/gcp.sh: $region is not one of the regions where GCP's free tier covers an e2-micro and its disk: us-central1, us-east1, us-west1" >&2 ;;
 esac
-# A standard persistent disk for e2's machines, which the free tier covers; others take their own default, as some offer none.
+# A standard persistent disk for e2's machines, which the free tier covers; Hyperdisk for those that boot from it alone, as C4's and Axion's do; others take their own default, as some offer none.
 disk=()
 case "$machine" in
 e2-*) disk=(--boot-disk-type=pd-standard --boot-disk-size=10GB) ;;
+c4-* | c4d-* | c4a-* | n4-* | n4a-*) disk=(--boot-disk-type=hyperdisk-balanced --boot-disk-size=4GB) ;;
+esac
+# The machine's architecture, aarch64 for Arm's (Axion's C4A and N4A, Ampere's T2A), which the image is built for, as a Linux arm64 Image the loader starts, and said to GCP.
+arch=x86_64 architecture=X86_64
+case "$machine" in
+c4a-* | n4a-* | t2a-*) arch=aarch64 architecture=ARM64 ;;
 esac
 name="base-kernel-test-$(date +%Y%m%d-%H%M%S)"
 bucket=${bucket:-"gs://$project-images"}
@@ -209,11 +215,18 @@ trap cleanup EXIT
 # The image: the network example, leased its address by DHCP, answering for `--duration` seconds.
 # For GCP alone (`platform-gce`), unless BASE_KERNEL_FEATURES gives cargo other arguments; set but empty, the default image, for every platform.
 # shellcheck disable=SC2086
-cargo build -q --release --target x86_64-unknown-hermit ${BASE_KERNEL_FEATURES---no-default-features --features platform-gce} --example network
-cargo build -q --release -p base-kernel-boot --target x86_64-unknown-uefi
+cargo build -q --release --target "$arch-unknown-hermit" ${BASE_KERNEL_FEATURES---no-default-features --features platform-gce} --example network
+cargo build -q --release -p base-kernel-boot --target "$arch-unknown-uefi"
+kernel="$target/$arch-unknown-hermit/release/examples/network"
+# On aarch64, flattened, as crates/system/run.sh flattens it, with BASE_KERNEL_OBJCOPY, or `llvm-objcopy`, or the toolchain's.
+if [ "$arch" = aarch64 ]; then
+	objcopy="${BASE_KERNEL_OBJCOPY:-$(command -v llvm-objcopy || echo "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy")}"
+	"$objcopy" -O binary "$kernel" "$directory/kernel"
+	kernel="$directory/kernel"
+fi
 cargo run -q -p base-kernel-image -- \
-	--loader "$target/x86_64-unknown-uefi/release/base-kernel-boot.efi" \
-	--kernel "$target/x86_64-unknown-hermit/release/examples/network" \
+	--loader "$target/$arch-unknown-uefi/release/base-kernel-boot.efi" \
+	--kernel "$kernel" \
 	--command-line "-- $duration${reset:+ reset=$reset}" --size 1024 --output "$directory/disk.raw"
 tar --format=oldgnu -Sczf "$directory/image.tar.gz" -C "$directory" disk.raw
 echo "image: $(du -h "$directory/image.tar.gz" | cut -f1) packed, of $(du -h --apparent-size "$directory/disk.raw" | cut -f1)" >&2
@@ -226,7 +239,7 @@ features=UEFI_COMPATIBLE nic=VIRTIO_NET
 if [ -n "$gvnic" ]; then
 	features=UEFI_COMPATIBLE,GVNIC nic=GVNIC
 fi
-cloud gcloud compute images create "$name" --source-uri="$bucket/$name.tar.gz" --guest-os-features="$features" --labels="$label"
+cloud gcloud compute images create "$name" --source-uri="$bucket/$name.tar.gz" --guest-os-features="$features" --architecture="$architecture" --labels="$label"
 # The default network, IPv4's alone; or, with --ipv6, a network of the run's own, whose subnet has an external IPv6 range too, as GCP's dual-stack subnets do, which GCE's DHCPv6 leases from.
 network=default
 interface="nic-type=$nic"

@@ -15,13 +15,19 @@ fn region(address: u64, size: u64, kind: u32) -> Region {
 #[test]
 fn maps_uefi_types() {
     for uefi in [1, 2, 3, 4, 7] {
-        assert_eq!(kind(uefi), RAM);
+        assert_eq!(kind(uefi, 0), RAM);
     }
-    assert_eq!(kind(9), ACPI);
-    assert_eq!(kind(10), ACPI_NVS);
-    // Reserved, runtime services, unusable, devices, persistent, and the loader's own.
+    assert_eq!(kind(9, 0), ACPI);
+    assert_eq!(kind(10, 0), ACPI_NVS);
+    // Reserved, runtime services, unusable, devices, persistent, and the loader's own; write-back, but for the firmware's own types, as devices' never are.
     for uefi in [0, 5, 6, 8, 11, 12, 13, 14, 0x8000_0000] {
-        assert_eq!(kind(uefi), RESERVED, "{uefi}");
+        assert_eq!(kind(uefi, 0), RESERVED, "{uefi}");
+    }
+    for uefi in [0, 5, 6] {
+        assert_eq!(kind(uefi, 1 << 3), FIRMWARE, "{uefi}");
+    }
+    for uefi in [8, 11, 12, 0x8000_0000] {
+        assert_eq!(kind(uefi, 1 << 3), RESERVED, "{uefi}");
     }
 }
 
@@ -40,7 +46,12 @@ fn sorts_and_merges() {
         // RAM, but not adjacent: separate.
         (0x40_0000, 0x10, 7),
     ];
-    let count = convert(entries.into_iter(), &mut regions);
+    let count = convert(
+        entries
+            .into_iter()
+            .map(|(address, pages, uefi)| (address, pages, uefi, 0)),
+        &mut regions,
+    );
     assert_eq!(
         &regions[..count],
         &[
@@ -62,7 +73,12 @@ fn keeps_the_lowest_when_full() {
         (0x1000, 1, 7),
         (0x9000, 1, 5),
     ];
-    let count = convert(entries.into_iter(), &mut regions);
+    let count = convert(
+        entries
+            .into_iter()
+            .map(|(address, pages, uefi)| (address, pages, uefi, 0)),
+        &mut regions,
+    );
     assert_eq!(
         &regions[..count],
         &[
@@ -70,10 +86,15 @@ fn keeps_the_lowest_when_full() {
             region(0x3000, 0x1000, RESERVED)
         ]
     );
-    assert_eq!(convert([(0, 1, 7)].into_iter(), &mut []), 0);
+    assert_eq!(convert([(0, 1, 7, 0)].into_iter(), &mut []), 0);
     // What merges takes no room: the reserved region stays, though a third entry came.
     let entries = [(0x5000, 1, 5), (0, 1, 7), (0x1000, 1, 7)];
-    let count = convert(entries.into_iter(), &mut regions);
+    let count = convert(
+        entries
+            .into_iter()
+            .map(|(address, pages, uefi)| (address, pages, uefi, 0)),
+        &mut regions,
+    );
     assert_eq!(
         &regions[..count],
         &[region(0, 0x2000, RAM), region(0x5000, 0x1000, RESERVED)]
@@ -87,6 +108,11 @@ fn keeps_the_lowest_when_full() {
         (0x4000, 1, 7),
         (0x3000, 1, 7),
     ];
-    let count = convert(entries.into_iter(), &mut regions);
+    let count = convert(
+        entries
+            .into_iter()
+            .map(|(address, pages, uefi)| (address, pages, uefi, 0)),
+        &mut regions,
+    );
     assert_eq!(&regions[..count], &[region(0, 0x5000, RAM)]);
 }

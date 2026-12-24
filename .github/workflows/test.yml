@@ -99,10 +99,10 @@ jobs:
             "https://github.com/hermit-os/rust-std-hermit/releases/download/$version/rust-std-$version-aarch64-unknown-hermit.tar.gz" | tar -xz -C "$RUNNER_TEMP"
           # The script takes no arguments: it installs the toolchain with rustup and the library into its sysroot.
           "$RUNNER_TEMP/rust-std-$version-aarch64-unknown-hermit/install.sh"
-      - name: Install QEMU for aarch64, which emulates it on the runner
+      - name: Install QEMU for aarch64, which emulates it on the runner, and AAVMF, its UEFI firmware
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends qemu-system-arm
+          sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-efi-aarch64
       - run: cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked -- -D warnings
       - name: Check an image without a network driver
         run: cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features ipv4 -- -D warnings
