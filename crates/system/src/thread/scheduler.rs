@@ -9,7 +9,7 @@
 
 use super::Thread;
 use crate::arch::switch::switch_context;
-use crate::arch::{self, apic};
+use crate::arch::{self, send_wake, set_deadline};
 use crate::{cpu, time};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
@@ -34,7 +34,7 @@ static MWAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 /// Choose how idle CPUs wait, before any idles: in MWAIT, where the CPU has it, unless the kernel parameters say `idle=halt`.
 pub fn configure<'a>(mut parameters: impl Iterator<Item = &'a [u8]>) {
     let halt = parameters.any(|word| word == b"idle=halt");
-    let mwait = arch::has_mwait() && !halt;
+    let mwait = arch::has_monitor() && !halt;
     MWAIT.store(mwait, Ordering::Relaxed);
     crate::kprintln!(
         "base-kernel: idle CPUs {}",
@@ -79,7 +79,7 @@ pub(crate) fn enqueue(thread: Arc<Thread>) {
     let halted = target.wake.idle.load(Ordering::SeqCst) == HALTED;
     drop(queue);
     if halted {
-        apic::send_wake(target.apic_id);
+        send_wake(target.hardware_id);
     }
 }
 
@@ -247,7 +247,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
             None if mwait => {
                 // Having polled: until work arrives, a device interrupts, or a timer is due, the monitor armed first, so that a write after the check below still ends the wait.
                 let longest = time::monotonic_nanoseconds() + MWAIT_NANOSECONDS;
-                apic::set_deadline(Some(
+                set_deadline(Some(
                     deadline.map_or(longest, |deadline| deadline.min(longest)),
                 ));
                 let since = cpu.begin_idle();
@@ -263,7 +263,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 cpu.wake.idle.store(BUSY, Ordering::SeqCst);
             }
             None => {
-                apic::set_deadline(deadline);
+                set_deadline(deadline);
                 let since = cpu.begin_idle();
                 arch::wait_for_interrupt();
                 cpu.end_idle(since);

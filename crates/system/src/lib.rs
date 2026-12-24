@@ -29,7 +29,8 @@ extern crate alloc;
 
 pub mod abi;
 pub mod acpi;
-#[path = "arch/x86_64/mod.rs"]
+#[cfg_attr(target_arch = "x86_64", path = "arch/x86_64/mod.rs")]
+#[cfg_attr(target_arch = "aarch64", path = "arch/aarch64/mod.rs")]
 pub mod arch;
 pub mod boot_info;
 pub mod console;
@@ -218,30 +219,21 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     }
 }
 
-/// Called by the startup trampoline on each application processor, in 64-bit mode on its idle stack.
+/// Called by the startup code on each application processor, on its idle stack, with its entry's index.
 extern "C" fn application_processor_main(index: usize) -> ! {
-    let setup = || -> Result<(), &'static str> {
-        arch::enable_fsgsbase()?;
-        // SAFETY: `index` is this CPU's entry, and FSGSBASE is enabled.
-        unsafe { cpu::enter(&cpu::all()[index]) };
-        arch::exceptions::load();
-        arch::gdt::init()?;
-        arch::apic::init()
-    };
-    setup().unwrap_or_else(|message| fail(message));
+    arch::prepare_application_processor(index).unwrap_or_else(|message| fail(message));
     arch::smp::STARTED.store(true, core::sync::atomic::Ordering::Release);
     thread::scheduler::idle_entry(index)
 }
 
-/// Called by the boot code in 64-bit mode, on the boot stack, with the physical address of the PVH start information.
+/// Called by the boot code, on the boot stack, with what its boot protocol hands over (`arch::boot_info`): on x86_64, the physical address of the PVH start information.
 #[unsafe(no_mangle)]
-extern "C" fn kernel_main(start_info: usize) -> ! {
+extern "C" fn kernel_main(handoff: usize) -> ! {
     console::init();
     kprintln!("base-kernel: booting");
-    arch::enable_fsgsbase().unwrap_or_else(|message| fail(message));
-    arch::exceptions::init();
-    // SAFETY: The boot code passed the PVH start information.
-    let info = unsafe { boot_info::read(start_info) }.unwrap_or_else(|message| fail(message));
+    arch::prepare().unwrap_or_else(|message| fail(message));
+    // SAFETY: The boot code passed what its protocol hands over.
+    let info = unsafe { arch::boot_info(handoff) }.unwrap_or_else(|message| fail(message));
     // SAFETY: Only the boot CPU runs, and nothing has used memory, the clock or thread-locals yet.
     unsafe {
         memory::init(&info).unwrap_or_else(|message| fail(message));
@@ -254,55 +246,12 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
         "base-kernel: entered {} after the machine started",
         Seconds(entered)
     );
-    arch::gdt::init().unwrap_or_else(|message| fail(message));
-    arch::apic::disable_legacy_pic();
-    arch::apic::init().unwrap_or_else(|message| fail(message));
-    // SAFETY: The ACPI tables are below 4 GiB, which is identity-mapped.
-    unsafe { acpi::init(info.rsdp) }.unwrap_or_else(|message| fail(message));
-    let mut apic_ids = acpi::cpus().unwrap_or_else(|message| fail(message));
-    let boot_apic_id = arch::apic::id();
-    let Some(boot_position) = apic_ids.iter().position(|&id| id == boot_apic_id) else {
-        fail("the MADT does not list the boot CPU");
-    };
-    apic_ids.swap(0, boot_position);
-    let thread_bits = arch::thread_bits();
-    // Every core's first thread before any second, the boot CPU first, so that threads placed on CPUs in turn, as shards' owners are, take a core each before any shares one, however the MADT lists them.
-    if let Some(bits) = thread_bits.filter(|&bits| bits > 0) {
-        let boot = apic_ids[0];
-        apic_ids.sort_by_key(|&id| (id & ((1 << bits) - 1), id >> bits));
-        let at = apic_ids
-            .iter()
-            .position(|&id| id == boot)
-            .expect("the boot CPU is listed");
-        apic_ids[..=at].rotate_right(1);
-    }
-    // Which CPUs are a core's hyperthreads, so that a serial log says how its work was placed.
-    let cores = match thread_bits {
-        Some(bits) => alloc::format!(
-            "; {} a core, cores {:?}",
-            match 1u32 << bits {
-                1 => alloc::string::String::from("1 thread"),
-                threads => alloc::format!("{threads} threads"),
-            },
-            apic_ids
-                .iter()
-                .map(|id| id >> bits)
-                .collect::<alloc::vec::Vec<_>>()
-        ),
-        None => alloc::string::String::new(),
-    };
-    kprintln!(
-        "base-kernel: {} CPUs, x2APIC IDs {apic_ids:?}{cores}",
-        apic_ids.len()
-    );
-    cpu::init(apic_ids);
-    // SAFETY: Entry 0 is the boot CPU's, and FSGSBASE is enabled.
+    arch::start_interrupts().unwrap_or_else(|message| fail(message));
+    let hardware_ids = arch::cpus(&info).unwrap_or_else(|message| fail(message));
+    cpu::init(hardware_ids);
+    // SAFETY: Entry 0 is the boot CPU's, and `arch::prepare` made the base usable.
     unsafe { cpu::enter(&cpu::all()[0]) };
-    // The power button and Ctrl-C, on the boot CPU, which takes their interrupts.
-    power::init();
-    if let Err(message) = console::enable_input() {
-        kprintln!("base-kernel: console input: {message}; Ctrl-C does nothing");
-    }
+    arch::start_platform();
 
     // Kernel parameters come before `--`, and the program's arguments after it. `env=KEY=VALUE` sets an environment variable.
     let command_line = info.command_line;
@@ -338,7 +287,7 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
         // SAFETY: On the boot CPU, one CPU at a time, with the kernel's page table.
         if !unsafe {
             arch::smp::start(
-                cpu.apic_id,
+                cpu.hardware_id,
                 cpu.index,
                 stack,
                 memory::page_table(),
@@ -346,9 +295,9 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
             )
         } {
             kprintln!(
-                "base-kernel: cpu {} (APIC {}) did not start",
+                "base-kernel: cpu {} (hardware ID {}) did not start",
                 cpu.index,
-                cpu.apic_id
+                cpu.hardware_id
             );
             exit::exit(exit::FAULT_STATUS);
         }

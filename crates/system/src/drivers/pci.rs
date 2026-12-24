@@ -266,20 +266,20 @@ impl Msix {
     }
 
     /// Deliver entry `entry` as `vector` to the CPU with this APIC ID, and unmask it: masked while its message changes, so that an entry routed before is not sent half-changed.
-    pub fn route(&self, entry: u16, apic_id: u32, vector: u8) -> Result<(), &'static str> {
+    pub fn route(&self, entry: u16, hardware_id: u32, vector: u32) -> Result<(), &'static str> {
         if entry >= self.entries {
             return Err("no such MSI-X entry");
         }
-        if apic_id > 0xFF {
+        if hardware_id > 0xFF {
             return Err("MSI-X cannot address APIC IDs above 255 without interrupt remapping");
         }
         let address = self.table + u64::from(entry) * 16;
         self.mask(entry);
         // SAFETY: As for `mask`: the message's address, its upper address, its data, then the vector control.
         unsafe {
-            write_volatile(address as *mut u32, 0xFEE0_0000u32 | (apic_id << 12));
+            write_volatile(address as *mut u32, 0xFEE0_0000u32 | (hardware_id << 12));
             write_volatile((address + 4) as *mut u32, 0);
-            write_volatile((address + 8) as *mut u32, u32::from(vector));
+            write_volatile((address + 8) as *mut u32, vector);
             write_volatile((address + 12) as *mut u32, 0);
         }
         Ok(())

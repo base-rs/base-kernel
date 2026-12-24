@@ -8,8 +8,47 @@ mod boot;
 pub mod exceptions;
 pub mod gdt;
 pub mod ioapic;
+pub mod kvmclock;
+pub mod serial;
+
+const DEBUG_EXIT_PORT: u16 = 0xF4;
+const I8042_COMMAND: u16 = 0x64;
+const I8042_RESET: u8 = 0xFE;
+
+/// Report the program's exit `status` to QEMU's `isa-debug-exit` device, which ends QEMU with `2 × (status + 1) + 1`; to nothing, without it.
+pub fn report_exit(status: i32) {
+    outl(DEBUG_EXIT_PORT, (status as u32).wrapping_add(1));
+}
+
+/// Enter ACPI soft-off, if the machine has it.
+pub fn power_off() {
+    crate::power::off();
+}
+
+pub use apic::{send_wake, set_deadline};
+
+/// Device vectors run from here, after the APIC's own (`apic::TIMER_VECTOR`, `WAKE_VECTOR`).
+pub const FIRST_DEVICE_VECTOR: u32 = 0x50;
+
+/// Acknowledge a device interrupt its stub left in service, for a handler that has now run (`interrupt::dispatch`): the local APIC's acknowledges the highest in service, which, as handlers run in order of priority, highest first, is that one, so `vector` is not needed.
+#[inline]
+pub fn end_late_interrupt(vector: u32) {
+    let _ = vector;
+    apic::end_of_interrupt();
+}
+
+/// Reset the machine through the keyboard controller's pulse of the reset line, which Firecracker stops on.
+pub fn reset() {
+    outb(I8042_COMMAND, I8042_RESET);
+}
+mod setup;
 pub mod smp;
 pub mod switch;
+
+pub use kvmclock::init as clock;
+pub use setup::{
+    boot_info, cpus, prepare, prepare_application_processor, start_interrupts, start_platform,
+};
 
 use core::arch::asm;
 
@@ -99,6 +138,12 @@ pub fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+/// A counter that rises steadily, at the same rate on every CPU: the time-stamp counter, which kvmclock converts to time.
+#[inline]
+pub fn counter() -> u64 {
+    rdtsc()
+}
+
 pub struct Cpuid {
     pub eax: u32,
     pub ebx: u32,
@@ -133,7 +178,7 @@ pub fn has_gigabyte_pages() -> bool {
 }
 
 /// A random 64-bit value from the processor's random number generator.
-pub fn rdrand() -> Option<u64> {
+pub fn random() -> Option<u64> {
     for _ in 0..10 {
         let mut value = 0;
         // SAFETY: The target enables `rdrand`; the hypervisor exposes it with `-cpu host`.
@@ -189,7 +234,7 @@ pub fn enable_fsgsbase() -> Result<(), &'static str> {
 /// # Safety
 /// `base` must point at a valid thread control block for the running thread.
 #[inline]
-pub unsafe fn set_fs_base(base: u64) {
+pub unsafe fn set_thread_pointer(base: u64) {
     // SAFETY: Upheld by the caller; `enable_fsgsbase` ran on this CPU.
     unsafe { asm!("wrfsbase {}", in(reg) base, options(nostack, preserves_flags)) };
 }
@@ -198,13 +243,13 @@ pub unsafe fn set_fs_base(base: u64) {
 ///
 /// # Safety
 /// `base` must point at this CPU's data, which must outlive its use.
-pub unsafe fn set_gs_base(base: u64) {
+pub unsafe fn set_cpu_base(base: u64) {
     // SAFETY: Upheld by the caller; `enable_fsgsbase` ran on this CPU.
     unsafe { asm!("wrgsbase {}", in(reg) base, options(nostack, preserves_flags)) };
 }
 
 #[inline]
-pub fn gs_base() -> u64 {
+pub fn cpu_base() -> u64 {
     let base: u64;
     // SAFETY: Reading the GS base has no side effects.
     unsafe { asm!("rdgsbase {}", out(reg) base, options(nomem, nostack, preserves_flags)) };
@@ -227,7 +272,7 @@ pub fn disable_interrupts() {
 /// Enable interrupts for exactly one `hlt`, then disable them again.
 ///
 /// Whether the CPU has MONITOR and MWAIT: which GCE's C4 machines, and KVM with `-overcommit cpu-pm=on`, give guests to wait in without exiting; others may advertise them without (see `scheduler`).
-pub fn has_mwait() -> bool {
+pub fn has_monitor() -> bool {
     cpuid(1, 0).ecx & (1 << 3) != 0
 }
 

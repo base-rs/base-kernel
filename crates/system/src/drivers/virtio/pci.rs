@@ -359,7 +359,7 @@ impl Transport {
     }
 
     /// Deliver MSI-X entry `entry` as `vector` to the CPU with this APIC ID, and unmask it.
-    pub fn route(&self, entry: u16, apic_id: u32, vector: u8) -> Result<(), &'static str> {
-        self.msix.route(entry, apic_id, vector)
+    pub fn route(&self, entry: u16, hardware_id: u32, vector: u32) -> Result<(), &'static str> {
+        self.msix.route(entry, hardware_id, vector)
     }
 }

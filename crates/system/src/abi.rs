@@ -260,7 +260,7 @@ pub unsafe extern "C" fn sys_clock_gettime(clock: clockid_t, time: *mut timespec
 pub unsafe extern "C" fn sys_read_entropy(buffer: *mut u8, length: usize, _flags: u32) -> isize {
     let mut filled = 0;
     while filled < length {
-        let Some(value) = crate::arch::rdrand() else {
+        let Some(value) = crate::arch::random() else {
             return if filled > 0 {
                 filled as isize
             } else {

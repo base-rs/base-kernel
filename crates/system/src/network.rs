@@ -203,9 +203,9 @@ type Forward = (Steering, Vec<u8>, bool);
 
 /// A random number from the processor's generator; or, should it fail, as it is retried ten times, the time stamp counter, which is not secret, but differs between boots, where zero would be the same every boot.
 fn random() -> u64 {
-    arch::rdrand().unwrap_or_else(|| {
+    arch::random().unwrap_or_else(|| {
         kprintln!("base-kernel: network: the processor's random number generator failed; using the time stamp counter");
-        arch::rdtsc()
+        arch::counter()
     })
 }
 
@@ -678,7 +678,7 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
             for (shard, pair) in shards.iter_mut().zip(pairs) {
                 if let Some(registration) = &shard.registration
                     && let Err(message) =
-                        pair.route_interrupts(registration.apic_id, registration.vector)
+                        pair.route_interrupts(registration.hardware_id, registration.vector)
                 {
                     kprintln!(
                         "base-kernel: network: shard {}'s interrupts cannot be routed: {message}",
@@ -885,7 +885,7 @@ impl Shard {
             return false;
         };
         if device
-            .route_interrupts(registration.apic_id, registration.vector)
+            .route_interrupts(registration.hardware_id, registration.vector)
             .is_err()
         {
             return false;
@@ -903,7 +903,7 @@ impl Shard {
         };
         let registration =
             interrupt::register(thread::current()).ok_or("no free interrupt vector")?;
-        device.route_interrupts(registration.apic_id, registration.vector)?;
+        device.route_interrupts(registration.hardware_id, registration.vector)?;
         self.registration = Some(registration);
         self.owner = Some(thread::current());
         // Shard 0's owner looks at the device when it raises its management interrupt.

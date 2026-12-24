@@ -243,7 +243,7 @@ pub fn start(rate: u32) -> Result<(), &'static str> {
         return Err("a profile is being taken");
     }
     let now = crate::time::monotonic_nanoseconds();
-    let cycles = crate::time::tsc_at(now + 1_000_000_000) - crate::time::tsc_at(now);
+    let cycles = crate::time::counter_at(now + 1_000_000_000) - crate::time::counter_at(now);
     PERIOD.store(
         (cycles / u64::from(rate)).clamp(1_000, LONGEST_PERIOD),
         Ordering::Relaxed,

@@ -11,8 +11,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-/// Device vectors run from here, after the APIC's own vectors.
-pub const FIRST_DEVICE_VECTOR: u8 = 0x50;
+/// Device vectors run from here (`arch::FIRST_DEVICE_VECTOR`): on x86_64, after the APIC's own vectors; on aarch64, GICv3's first LPI.
+pub const FIRST_DEVICE_VECTOR: u32 = crate::arch::FIRST_DEVICE_VECTOR;
 /// One bit each in `Cpu::interrupts`.
 pub const DEVICE_VECTORS: usize = 64;
 
@@ -20,8 +20,9 @@ pub const DEVICE_VECTORS: usize = 64;
 pub struct Registration {
     cpu: usize,
     slot: usize,
-    pub vector: u8,
-    pub apic_id: u32,
+    pub vector: u32,
+    /// The CPU's identity to the interrupt controller (`cpu::Cpu::hardware_id`).
+    pub hardware_id: u32,
 }
 
 /// What a device vector does.
@@ -61,8 +62,8 @@ fn allocate(index: usize, target: Target) -> Option<Registration> {
     Some(Registration {
         cpu: index,
         slot,
-        vector: FIRST_DEVICE_VECTOR + slot as u8,
-        apic_id: cpu.apic_id,
+        vector: FIRST_DEVICE_VECTOR + slot as u32,
+        hardware_id: cpu.hardware_id,
     })
 }
 
@@ -89,7 +90,7 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
     }
     cpu.interrupted.fetch_or(pending, Ordering::Relaxed);
     // The vectors whose stubs left them in service: one acknowledgement each.
-    let late = pending & cpu.late_eoi.load(Ordering::Acquire);
+    let mut late = pending & cpu.late_eoi.load(Ordering::Acquire);
     let (mut threads, mut handlers) = (Vec::new(), Vec::new());
     {
         let registered = cpu.interrupt_threads.lock();
@@ -105,8 +106,9 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
     for handler in handlers {
         handler();
     }
-    for _ in 0..late.count_ones() {
-        crate::arch::apic::end_of_interrupt();
+    while late != 0 {
+        crate::arch::end_late_interrupt(FIRST_DEVICE_VECTOR + late.trailing_zeros());
+        late &= late - 1;
     }
     for thread in &threads {
         scheduler::unpark(thread);

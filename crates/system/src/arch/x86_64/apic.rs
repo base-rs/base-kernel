@@ -145,7 +145,7 @@ pub fn set_deadline(deadline: Option<u64>) {
     let rate = TICKS_PER_NANOSECOND.load(Ordering::Relaxed);
     if cfg!(feature = "timer-tsc-deadline") && rate == 0 {
         // SAFETY: Arming the timer only delivers `TIMER_VECTOR`.
-        unsafe { wrmsr(IA32_TSC_DEADLINE, deadline.map_or(0, time::tsc_at)) };
+        unsafe { wrmsr(IA32_TSC_DEADLINE, deadline.map_or(0, time::counter_at)) };
         return;
     }
     // A count of ticks rounded up, so as not to be early, and at least one, which fires at once for a deadline passed; zero stops the timer.

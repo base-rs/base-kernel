@@ -28,7 +28,7 @@ struct Device {
     description: gvnic::Description,
     pairs: usize,
     intervals: gvnic::Intervals,
-    management: Option<(u32, u8)>,
+    management: Option<(u32, u32)>,
 }
 
 /// The least time between the queues' interrupts, which `set_interrupt_intervals` may change before the device is set up.
@@ -217,7 +217,7 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
     // The management interrupt, after the notification blocks' entries, to a handler on this, the boot, CPU, kept for the machine's life.
     let management = match interrupt::register_handler(cpu::current_index(), management) {
         Some(registration) => {
-            let route = (registration.apic_id, registration.vector);
+            let route = (registration.hardware_id, registration.vector);
             route_management(&msix, device.blocks, route);
             core::mem::forget(registration);
             Some(route)
@@ -265,9 +265,9 @@ pub fn resettable() -> bool {
     DEVICE.get().is_some()
 }
 
-/// Route the device's management interrupt, its MSI-X entry after its notification blocks', to `(apic_id, vector)`.
-fn route_management(msix: &Msix, blocks: u16, (apic_id, vector): (u32, u8)) {
-    if let Err(message) = msix.route(blocks, apic_id, vector) {
+/// Route the device's management interrupt, its MSI-X entry after its notification blocks', to `(hardware_id, vector)`.
+fn route_management(msix: &Msix, blocks: u16, (hardware_id, vector): (u32, u32)) {
+    if let Err(message) = msix.route(blocks, hardware_id, vector) {
         kprintln!("base-kernel: gVNIC: its management interrupt cannot be routed: {message}");
     }
 }
@@ -351,11 +351,11 @@ impl QueuePair {
     }
 
     /// Route both of the pair's interrupts to `vector` on the CPU with this APIC ID.
-    pub fn route_interrupts(&self, apic_id: u32, vector: u8) -> Result<(), &'static str> {
+    pub fn route_interrupts(&self, hardware_id: u32, vector: u32) -> Result<(), &'static str> {
         self.pair
             .entries()
             .into_iter()
-            .try_for_each(|entry| self.msix.route(entry, apic_id, vector))
+            .try_for_each(|entry| self.msix.route(entry, hardware_id, vector))
     }
 
     /// Hand up to `limit` received frames to `handle`, with whether the device says their checksums need no verifying, and a transmitter for any answers.

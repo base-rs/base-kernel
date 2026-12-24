@@ -129,7 +129,7 @@ impl ThreadLocals {
     /// They must outlive the thread's use of them.
     pub unsafe fn activate(&self) {
         // SAFETY: Upheld by the caller.
-        unsafe { crate::arch::set_fs_base(self.thread_pointer) };
+        unsafe { crate::arch::set_thread_pointer(self.thread_pointer) };
     }
 }
 
