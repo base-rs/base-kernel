@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; Linux's servers are not profiled. On an Arm machine type (Axion's c4a and n4a, Ampere's t2a), for the server, the client or both, what runs there is built for aarch64 and booted from Debian's arm64 image, and oha is its arm64 release; the Linux programs are linked by CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER, or else by Zig, through cloud/zig-cc-aarch64-linux-gnu, and --profile is for x86_64 alone so far. As an x86 client and an Arm server may not be placed together, compare an Arm server's from an Arm client (`--client-type c4a-standard-8`, say), or with `--placement none`. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
+# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; Linux's servers are not profiled. On an Arm machine type (Axion's c4a and n4a, Ampere's t2a), for the server, the client or both, what runs there is built for aarch64: our kernel as the arm64 Image its loader starts, and the Linux programs, which Debian's arm64 image runs, linked by the linker the environment names (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER), or else by Zig, through cloud/zig-cc-aarch64-linux-gnu, against glibc 2.36, with rustup's aarch64-unknown-linux-gnu target installed for this checkout's toolchain; oha is its arm64 release; and --profile is for x86_64 alone so far. As machines of different architectures may not be placed together, an x86 client and an Arm server could not, measure an Arm server from an Arm client (`--client-type c4a-standard-8`, say), or else with `--placement none`, whose round trips, about 780 µs between them, cap both kernels' requests alike. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
@@ -67,12 +67,18 @@ case "$client" in
 c4-* | c4d-* | c4a-* | n4-* | n4a-*) client_disk=(--boot-disk-type=hyperdisk-balanced) ;;
 esac
 # A Linux program for aarch64 is linked by the linker cargo is given for aarch64-unknown-linux-gnu, or else by cloud/zig-cc-aarch64-linux-gnu, against a glibc Debian 13's runs, with Zig, which this host's own linker for x86_64 cannot do.
+toolchain=""
 if [ "$arch" = aarch64 ] || [ "$client_arch" = aarch64 ]; then
 	if [ -z "${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-}" ]; then
 		command -v zig >/dev/null || { echo "cloud/gcp_bench.sh: an Arm machine's Linux programs need a linker for aarch64-unknown-linux-gnu: zig, for cloud/zig-cc-aarch64-linux-gnu, or CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER" >&2; exit 2; }
 		export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$PWD/cloud/zig-cc-aarch64-linux-gnu"
 	fi
 	export CC_aarch64_unknown_linux_gnu="${CC_aarch64_unknown_linux_gnu:-$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER}"
+	# This checkout's toolchain, which builds them all, base-scheduler's echo client too, as base-scheduler's checkout names none; with aarch64's standard library for Linux.
+	toolchain=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+	[ -n "$toolchain" ] || { echo "cloud/gcp_bench.sh: no toolchain's channel in rust-toolchain.toml" >&2; exit 2; }
+	rustup target list --installed --toolchain "$toolchain" | grep -qx aarch64-unknown-linux-gnu ||
+		{ echo "cloud/gcp_bench.sh: an Arm machine's Linux programs need aarch64's standard library: rustup target add --toolchain $toolchain aarch64-unknown-linux-gnu" >&2; exit 2; }
 fi
 # The profiler samples by x86_64's performance counters' non-maskable interrupts, which aarch64 does not have yet.
 [ -z "$profile" ] || [ "$arch" = x86_64 ] || { echo "cloud/gcp_bench.sh: --profile is for x86_64 machine types alone so far" >&2; exit 2; }
@@ -153,10 +159,9 @@ build_kernel() {
 		(cd "$1" && CARGO_TARGET_DIR="$2" cargo build -q --release --target "$arch-unknown-hermit" --no-default-features --features platform-gce --example bench)
 		cp "$2/$arch-unknown-hermit/release/examples/bench" "$3"
 	fi
-	# On aarch64, flattened, as crates/system/run.sh flattens it, with BASE_KERNEL_OBJCOPY, or `llvm-objcopy`, or the toolchain's.
+	# On aarch64, flattened too, beside the ELF, which names its addresses, as crates/system/run.sh flattens it, with BASE_KERNEL_OBJCOPY, or `llvm-objcopy`, or the toolchain's.
 	if [ "$arch" = aarch64 ]; then
-		"$(llvm_tool objcopy BASE_KERNEL_OBJCOPY)" -O binary "$3" "$3.flat"
-		mv "$3.flat" "$3"
+		"$(llvm_tool objcopy BASE_KERNEL_OBJCOPY)" -O binary "$3" "${3%.elf}.image"
 	fi
 }
 # An LLVM tool, `llvm-$1`: the one variable $2 names, or the PATH's, or the toolchain's, from rustup's `llvm-tools`.
@@ -165,11 +170,11 @@ llvm_tool() {
 	echo "${named:-$(command -v "llvm-$1" || echo "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-$1")}"
 }
 cargo build -q --release -p base-kernel-boot --target "$arch-unknown-uefi"
-# The image of the ELF $1, as the archive $2, with the kernel parameters $3 before the program's arguments.
+# The image of the ELF $1, or on aarch64 of its flat Image beside it, as the archive $2, with the kernel parameters $3 before the program's arguments.
 build_image() {
 	cargo run -q -p base-kernel-image -- \
 		--loader "$target/$arch-unknown-uefi/release/base-kernel-boot.efi" \
-		--kernel "$1" \
+		--kernel "$([ "$arch" = x86_64 ] && echo "$1" || echo "${1%.elf}.image")" \
 		--command-line "${3:+$3 }-- both 7" --size 1024 --output "$directory/disk.raw"
 	tar --format=oldgnu -Sczf "$2" -C "$directory" disk.raw
 	rm "$directory/disk.raw"
@@ -182,12 +187,12 @@ if [ -n "$baseline" ]; then
 fi
 cargo build -q --release --target "$arch-unknown-linux-gnu" --example bench
 cp "$target/$arch-unknown-linux-gnu/release/examples/bench" "$directory/bench"
-# For an aarch64 client, with this checkout's toolchain, which has aarch64's standard library, base-scheduler's checkout naming none; for x86_64's, with the one it builds with, as before.
-toolchain=""
-[ "$client_arch" = x86_64 ] || toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-(cd "$scheduler" && env ${toolchain:+RUSTUP_TOOLCHAIN=$toolchain} CARGO_TARGET_DIR="$target/base-scheduler" cargo build -q --release --locked --target "$client_arch-unknown-linux-gnu" -p base-scheduler-benchmark-echo)
+# For an aarch64 client, with this checkout's toolchain, as found above; for x86_64's, with the one base-scheduler's checkout builds with, as before.
+client_toolchain=""
+[ "$client_arch" = x86_64 ] || client_toolchain=$toolchain
+(cd "$scheduler" && env ${client_toolchain:+RUSTUP_TOOLCHAIN=$client_toolchain} CARGO_TARGET_DIR="$target/base-scheduler" cargo build -q --release --locked --target "$client_arch-unknown-linux-gnu" -p base-scheduler-benchmark-echo)
 cp "$target/base-scheduler/$client_arch-unknown-linux-gnu/release/base-scheduler-benchmark-echo" "$directory/echo-client"
-# Built against this host's glibc, the Linux programs must need no newer one than Debian's.
+# Built against this host's glibc, or Zig's 2.36 for aarch64, the Linux programs must need no newer one than Debian's.
 for program in bench echo-client; do
 	# The host's objdump for an x86_64 program; LLVM's, which reads any, for an aarch64 one.
 	program_arch=$arch
@@ -228,7 +233,7 @@ fi
 # C4 machines boot from Hyperdisk alone, of 4 GB at least, which our kernel's image, of 1 GB, is grown to; Debian's is larger.
 disk=() small=()
 case "$machine" in
-c4-* | c4d-* | c4a-*) disk=(--boot-disk-type=hyperdisk-balanced) small=(--boot-disk-size=4GB) ;;
+c4-* | c4d-* | c4a-* | n4-* | n4a-*) disk=(--boot-disk-type=hyperdisk-balanced) small=(--boot-disk-size=4GB) ;;
 esac
 
 # The client: each server its metadata names in turn, once it answers on both ports, each measurement's result a short line on the serial port, and a line when the round is done.
