@@ -27,7 +27,16 @@ struct Device {
     msix: Arc<Msix>,
     description: gvnic::Description,
     pairs: usize,
+    intervals: gvnic::Intervals,
     management: Option<(u32, u8)>,
+}
+
+/// The least time between the queues' interrupts, which `set_interrupt_intervals` may change before the device is set up.
+static INTERVALS: Mutex<Option<gvnic::Intervals>> = Mutex::new(None);
+
+/// Space the device's interrupts, of its receive and transmit queues, at least `receive` and `transmit` microseconds apart, each at most `gvnic::Intervals::MAXIMUM`, rather than `gvnic::Intervals::default()`: for the device set up after.
+pub fn set_interrupt_intervals(receive: u32, transmit: u32) {
+    *INTERVALS.lock() = Some(gvnic::Intervals { receive, transmit });
 }
 
 /// The device's status when its management interrupt was last looked into, and how many times it has been, to say each change.
@@ -172,13 +181,18 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
         "base-kernel: gVNIC: revision {revision}, {} MSI-X entries, registers {registers:#x} ({registers_size} bytes), doorbells {doorbells:#x} ({doorbells_size} bytes)",
         msix.entries()
     );
-    let device = gvnic::start(bars, revision, msix.entries(), pairs)
+    let intervals = INTERVALS.lock().unwrap_or_default();
+    let device = gvnic::start_with(bars, revision, msix.entries(), pairs, intervals)
         .map_err(|error| alloc::format!("{error}"))?;
     kprintln!(
         "base-kernel: gVNIC: {}; link {}; {} notification blocks",
         match device.description.format {
-            gvnic::Format::Gqi => "GQI's queues with queue page lists",
-            gvnic::Format::Dqo => "DQO's queues with raw addressing",
+            gvnic::Format::Gqi => alloc::string::String::from("GQI's queues with queue page lists"),
+            gvnic::Format::Dqo => alloc::format!(
+                "DQO's queues with raw addressing, their interrupts at least {} µs apart receiving and {} µs transmitting",
+                intervals.receive / 2 * 2,
+                intervals.transmit / 2 * 2
+            ),
         },
         if device.link { "up" } else { "down" },
         device.blocks
@@ -215,6 +229,7 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
         msix: msix.clone(),
         description: device.description.clone(),
         pairs: device.pairs.len(),
+        intervals,
         management,
     });
     Ok(Gvnic {
@@ -279,6 +294,7 @@ pub fn restart(pairs: Vec<super::QueuePair>) -> Result<Vec<QueuePair>, String> {
         device.revision,
         device.msix.entries(),
         device.pairs,
+        device.intervals,
         &device.description,
     );
     // A device that did not say it was reset may still reach its memory, which is kept, to be freed after a reset it does say.

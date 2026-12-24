@@ -8,6 +8,7 @@
 //!
 //! - `dns=ADDRESS[,ADDRESS...]` names the DNS servers to ask, of either family, before any that DHCP or routers name: for an interface configured by hand, which learns of none.
 //! - `offload=off` has the device complete no checksums nor cut any TCP segments, the kernel doing both: for a device whose offloads are suspect. `offload=on` is the default.
+//! - `interrupt-intervals=RECEIVE,TRANSMIT` spaces the device's interrupts, of its receive and transmit queues, at least so many microseconds apart, up to `INTERRUPT_INTERVAL_LIMIT` each, where it can: gVNIC's DQO queues, in 2 µs units, by default 20 and 50, as Linux's driver spaces them. `interrupt-intervals=0,0` has them come at once.
 //!
 //! So one image serves every setup: a cloud that leases IPv4 addresses, a virtual machine monitor that assigns them, or a network of one family alone. Where a parameter is given more than once, the last is used, as Linux uses it, so that a later one overrides. A value that cannot be parsed is a mistake to be fixed, not guessed at: the interface is then left unconfigured. A router that cannot be parsed is left out, with a warning; one beyond the address's network, or, for IPv6, neither link-local nor in the address's prefix, is used, reached on the link, with a warning, since it is often a typing mistake.
 
@@ -50,7 +51,12 @@ pub struct Parameters {
     pub dns: Vec<IpAddr>,
     /// Whether the device may complete checksums and cut TCP segments, if it can.
     pub offload: bool,
+    /// The least time between the device's interrupts, of its receive and its transmit queues, in microseconds, if given; otherwise its driver's.
+    pub interrupt_intervals: Option<(u32, u32)>,
 }
+
+/// The longest interval `interrupt-intervals=` gives: as much as gVNIC's field holds, 12 bits of 2 µs.
+pub const INTERRUPT_INTERVAL_LIMIT: u32 = 8190;
 
 /// IPv4's configuration unless the parameters say otherwise: by DHCP, or off without IPv4 built in.
 #[cfg(feature = "ipv4")]
@@ -66,6 +72,7 @@ impl Default for Parameters {
             ipv6: Ipv6::Slaac,
             dns: Vec::new(),
             offload: true,
+            interrupt_intervals: None,
         }
     }
 }
@@ -176,12 +183,30 @@ impl Parameters {
             Some("off") => false,
             Some(text) => return Err(format!("cannot parse offload={text}")),
         };
+        let interrupt_intervals = match value("interrupt-intervals") {
+            None => None,
+            Some(text) => {
+                let (receive, transmit) = text
+                    .split_once(',')
+                    .and_then(|(receive, transmit)| {
+                        Some((receive.parse().ok()?, transmit.parse().ok()?))
+                    })
+                    .ok_or_else(|| format!("cannot parse interrupt-intervals={text}"))?;
+                if receive > INTERRUPT_INTERVAL_LIMIT || transmit > INTERRUPT_INTERVAL_LIMIT {
+                    return Err(format!(
+                        "interrupt-intervals={text} is beyond {INTERRUPT_INTERVAL_LIMIT} µs"
+                    ));
+                }
+                Some((receive, transmit))
+            }
+        };
         Ok((
             Self {
                 ipv4,
                 ipv6,
                 dns,
                 offload,
+                interrupt_intervals,
             },
             warnings,
         ))
@@ -213,6 +238,7 @@ mod tests {
             },
             dns: Vec::new(),
             offload: true,
+            interrupt_intervals: None,
         }
     }
 
@@ -328,6 +354,31 @@ mod tests {
     }
 
     #[test]
+    fn spaces_interrupts_as_asked() {
+        let intervals =
+            |text: &str| parse(&[text]).map(|(parameters, _)| parameters.interrupt_intervals);
+        assert_eq!(parse(&[]).unwrap().0.interrupt_intervals, None);
+        assert_eq!(intervals("interrupt-intervals=20,50"), Ok(Some((20, 50))));
+        assert_eq!(intervals("interrupt-intervals=0,8190"), Ok(Some((0, 8190))));
+        for text in [
+            "interrupt-intervals=20",
+            "interrupt-intervals=a,1",
+            "interrupt-intervals=1,-1",
+            "interrupt-intervals=",
+        ] {
+            assert_eq!(intervals(text), Err(format!("cannot parse {text}")));
+        }
+        assert_eq!(
+            intervals("interrupt-intervals=8191,0"),
+            Err(String::from("interrupt-intervals=8191,0 is beyond 8190 µs"))
+        );
+        assert_eq!(
+            intervals("interrupt-intervals=0,8191"),
+            Err(String::from("interrupt-intervals=0,8191 is beyond 8190 µs"))
+        );
+    }
+
+    #[test]
     fn turns_offloads_off() {
         assert!(parse(&["offload=on"]).unwrap().0.offload);
         assert!(!parse(&["offload=off"]).unwrap().0.offload);
@@ -348,6 +399,7 @@ mod tests {
                 ipv6: Ipv6::Off,
                 dns: Vec::new(),
                 offload: true,
+                interrupt_intervals: None,
             }
         );
     }
@@ -419,6 +471,7 @@ mod tests {
                     ipv6: Ipv6::Slaac,
                     dns: Vec::new(),
                     offload: true,
+                    interrupt_intervals: None,
                 },
                 vec![]
             ))
