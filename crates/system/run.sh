@@ -162,7 +162,8 @@ if [ -n "$aarch64" ]; then
 	if [ "$(uname -m)" = aarch64 ] && [ -w /dev/kvm ]; then
 		accelerator=(-accel kvm -cpu host)
 	else
-		accelerator=(-accel tcg -cpu max)
+		# A Neoverse N2, an Armv9.0 core as Axion's Neoverse V2 is, rather than `max`, whose newer features Ubuntu's AAVMF of 2025.11 stops at; with QEMU's own pointer authentication, as emulating the architecture's QARMA is slow.
+		accelerator=(-accel tcg -cpu neoverse-n2,pauth-impdef=on)
 		network=("${network[@]/vhost=on/vhost=off}")
 	fi
 	# No option ROM, which only firmware would run, and which a QEMU installed without its recommended packages lacks.
