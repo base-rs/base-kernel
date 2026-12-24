@@ -1,0 +1,12 @@
+[package]
+name = "base-kernel-devicetree"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/base-rs/base-kernel"
+description = "base-kernel's reader of flattened device trees, which aarch64's virtual machines describe themselves with: no_std, independent of the kernel, so that it builds and tests on the host."
+readme = "readme.md"
+include = ["src/**", "Cargo.toml", "readme.md", "license.md"]
+
+[dependencies]

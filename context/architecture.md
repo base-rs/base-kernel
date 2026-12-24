@@ -187,6 +187,8 @@ base-kernel/
   crates/net/           base-kernel-net: no_std: ethernet.rs, arp.rs, ipv4.rs, icmp.rs, udp.rs,
                         dhcp.rs, neighbors.rs, udp_sockets.rs, stack.rs, tcp/ (header.rs,
                         connection.rs, sockets.rs), siphash.rs
+  crates/devicetree/    base-kernel-devicetree: no_std: flattened device trees, for the aarch64
+                        port: memory, CPUs, PSCI, the GIC, the timer, PCI hosts, the console
   examples/             bench, smoke, network (ping and UDP echo), udp_send, stop (signals)
   tests/                conformance suites, run in QEMU
   bench/                the Linux comparison
@@ -438,6 +440,7 @@ Then where a machine's CPUs are, which the kernel says at boot: each CPU's x2API
 
 - `base-kernel-net` on the host: unit tests per protocol, recorded packet traces replayed through the TCP state machine, and fuzzing of every parser.
 - `base-kernel-gvnic` on the host, against a model of the device, and on GCE with `cloud/gcp.sh --gvnic`.
+- `base-kernel-devicetree` on the host, against trees written by its tests: approximations of those QEMU's `virt` machine and Firecracker give an arm64 guest, and malformed trees, which it refuses without reading beyond them. For the aarch64 port, which QEMU, Firecracker and Cloud Hypervisor boot through Linux's arm64 Image protocol with a device tree's address in `x0`, it finds what the kernel needs in the tree, independent of the kernel: memory and its reservations, the command line, the CPUs and PSCI, the GIC, the timer's interrupts, PCI hosts with an ECAM, and the console's UART.
 - Kernel and selector in QEMU: the examples through `test.sh`; from milestone 4, the `base-scheduler-conformance` suites, one boot per case since the target aborts on panic (the proof of concept's harness, `conformance.sh` and `tests/conformance.rs` in commit `89185e5`, is the starting point); and TCP interoperability against Linux peers on the tap network, and through loss on a tap device in a user and network namespace (`bench/lossy.sh`), where IPv6 autoconfiguration is also checked against a router advertisement and Linux's pings (`bench/ipv6.sh`), and DNS against a server of its own (`bench/dns.sh`).
 - Performance: `bench/run.py`, extended to the kernel as a second guest, with the Linux guest as the reference.
 - Inlining: a probe program built with the release profile, whose disassembly is checked so that the fast paths (`Instant::now`, allocation, uncontended lock release, an operation on the current shard) contain no calls into the kernel, as a test that fails when a change stops them inlining.

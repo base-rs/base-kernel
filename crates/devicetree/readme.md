@@ -1,0 +1,5 @@
+# `base-kernel-devicetree`
+
+The reader of flattened device trees of [`base-kernel`](https://github.com/base-rs/base-kernel), for its aarch64 port: QEMU's `virt` machine, Firecracker and Cloud Hypervisor boot a kernel through Linux's arm64 Image protocol with a device tree's address in `x0`, and the tree says where the machine's memory, CPUs, GIC, timer, PCI host bridges and console are. It is `no_std` with `alloc`, without dependencies, and independent of the kernel, so that it builds and tests on any host.
+
+It follows the devicetree specification (v0.4), reading trees of version 16 and 17, and Linux's bindings for what it finds in them. A tree is checked whole as it is parsed, its header, its blocks' bounds and its structure's tokens, so that a malformed tree is refused with an error rather than read out of bounds; its nodes are then found by path, alias, `compatible` or phandle, their `reg` and `interrupts` decoded, and the queries the kernel needs leave out disabled nodes and what they cannot decode.
