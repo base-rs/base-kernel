@@ -253,6 +253,25 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
         fail("the MADT does not list the boot CPU");
     };
     apic_ids.swap(0, boot_position);
+    // Which CPUs are a core's hyperthreads, so that a serial log says how its work was placed.
+    let cores = match arch::thread_bits() {
+        Some(bits) => alloc::format!(
+            "; {} a core, cores {:?}",
+            match 1u32 << bits {
+                1 => alloc::string::String::from("1 thread"),
+                threads => alloc::format!("{threads} threads"),
+            },
+            apic_ids
+                .iter()
+                .map(|id| id >> bits)
+                .collect::<alloc::vec::Vec<_>>()
+        ),
+        None => alloc::string::String::new(),
+    };
+    kprintln!(
+        "base-kernel: {} CPUs, x2APIC IDs {apic_ids:?}{cores}",
+        apic_ids.len()
+    );
     cpu::init(apic_ids);
     // SAFETY: Entry 0 is the boot CPU's, and FSGSBASE is enabled.
     unsafe { cpu::enter(&cpu::all()[0]) };
