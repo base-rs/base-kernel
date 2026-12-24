@@ -55,7 +55,9 @@ fn connects_transfers_and_closes_over_loopback() {
     assert_eq!(stack.tcp_accept(listening), Err(Error::WouldBlock));
     assert_eq!(stack.tcp_readable(listening), Ok(false));
     let (_, accepting) = waker();
-    stack.tcp_wait_readable(listening, &accepting).unwrap();
+    stack
+        .tcp_wait_readable(listening, &accepting, None)
+        .unwrap();
     let client = stack.tcp_open();
     let client_local = stack.tcp_bind(client, loopback(0)).unwrap();
     assert_eq!(stack.tcp_peer_address(client), Err(Error::NotConnected));
@@ -78,9 +80,12 @@ fn connects_transfers_and_closes_over_loopback() {
     assert_eq!(stack.tcp_peer_address(server), Ok(peer));
     // Data and its end.
     let (woken, reader) = waker();
-    stack.tcp_wait_readable(server, &reader).unwrap();
-    stack.tcp_wait_readable(server, &reader).unwrap();
-    assert_eq!(stack.tcp_waiters(server), Ok(1), "one waker per task");
+    let registration = stack.tcp_wait_readable(server, &reader, None).unwrap();
+    assert_eq!(
+        stack.tcp_wait_readable(server, &reader, Some(registration)),
+        Ok(registration)
+    );
+    assert_eq!(stack.tcp_waiters(server), Ok(1), "one waiter per operation");
     assert_eq!(
         stack.tcp_write(client, &[b"hello, ", b"world"], 0, &mut frames),
         Ok(12)
@@ -187,7 +192,7 @@ fn sends_owned_output_without_its_writer() {
         Err(Error::WouldBlock)
     );
     let (_, flushing) = waker();
-    stack.tcp_wait_writable(client, &flushing).unwrap();
+    stack.tcp_wait_writable(client, &flushing, None).unwrap();
     // The reader alone drives the output.
     let mut received = Vec::new();
     while received.len() < total + 4 {
@@ -530,17 +535,43 @@ fn wakes_every_waiter_when_asked_and_forgets_abandoned_ones() {
     let mut stack = Stack::new(None);
     let (_, client, server) = connected(&mut stack);
     let (_, waiting) = waker();
-    stack.tcp_wait_readable(server, &waiting).unwrap();
-    stack.tcp_wait_writable(client, &waiting).unwrap();
-    stack.tcp_forget_waiter(client, crate::WakerIdentity::of(&waiting));
-    stack.tcp_forget_waiter(
-        TcpId::default_for_tests(),
-        crate::WakerIdentity::of(&waiting),
-    );
+    stack.tcp_wait_readable(server, &waiting, None).unwrap();
+    let writing = stack.tcp_wait_writable(client, &waiting, None).unwrap();
+    // One task reading and writing the same socket: forgetting its read leaves its write.
+    let reading = stack.tcp_wait_readable(client, &waiting, None).unwrap();
+    assert_ne!(reading, writing);
+    stack.tcp_forget_waiter(client, reading);
+    assert_eq!(stack.tcp_waiters(client), Ok(1));
+    stack.tcp_forget_waiter(client, writing);
+    stack.tcp_forget_waiter(TcpId::default_for_tests(), writing);
     assert_eq!(stack.tcp_waiters(client), Ok(0));
-    assert_eq!(stack.take_all_waiters().len(), 1);
+    // Another task's waker, polled for the same operation, replaces the first's.
+    let (other, another) = waker();
+    let registration = stack.tcp_wait_readable(client, &waiting, None).unwrap();
+    stack
+        .tcp_wait_readable(client, &another, Some(registration))
+        .unwrap();
+    assert_eq!(stack.tcp_waiters(client), Ok(1));
+    let wakers = stack.take_all_waiters();
+    assert_eq!(wakers.len(), 2);
+    wakers.into_iter().for_each(Waker::wake);
+    assert_eq!(other.0.load(Ordering::SeqCst), 1);
+    // Once woken, an operation polled again waits by a new registration, which another's forgetting does not reach.
+    let again = stack
+        .tcp_wait_readable(client, &waiting, Some(registration))
+        .unwrap();
+    assert_ne!(again, registration);
+    stack.tcp_forget_waiter(client, registration);
+    assert_eq!(stack.tcp_waiters(client), Ok(1));
+    // An operation that waited to read and now waits to write waits only to write.
+    let writing = stack
+        .tcp_wait_writable(client, &waiting, Some(again))
+        .unwrap();
+    assert_eq!(stack.tcp_waiters(client), Ok(1));
+    stack.tcp_forget_waiter(client, writing);
+    assert_eq!(stack.tcp_waiters(client), Ok(0));
     assert_eq!(
-        stack.tcp_wait_readable(TcpId::default_for_tests(), &waiting),
+        stack.tcp_wait_readable(TcpId::default_for_tests(), &waiting, None),
         Err(Error::InvalidSocket)
     );
     stack
@@ -848,7 +879,10 @@ fn rejects_closed_and_unconnected_sockets() {
         ),
         invalid
     );
-    assert_eq!(stack.tcp_wait_writable(gone, &waiting), invalid);
+    assert_eq!(
+        stack.tcp_wait_writable(gone, &waiting, None).map(|_| ()),
+        invalid
+    );
     assert_eq!(stack.tcp_waiters(gone).map(|_| ()), invalid);
     // An unconnected socket has no connection to use.
     let unconnected = stack.tcp_open();
@@ -992,8 +1026,8 @@ fn reads_shut_down_and_readiness_of_connections() {
     assert_eq!(read(&mut stack, server, 1).unwrap(), b"");
     // A waiter registered and forgotten leaves nothing behind.
     let (_, waiting) = waker();
-    stack.tcp_wait_readable(client, &waiting).unwrap();
-    stack.tcp_forget_waiter(client, crate::WakerIdentity::of(&waiting));
+    let registration = stack.tcp_wait_readable(client, &waiting, None).unwrap();
+    stack.tcp_forget_waiter(client, registration);
     assert_eq!(stack.tcp_waiters(client), Ok(0));
     // A connection blocked on a full device stays blocked while another one finishes.
     let blocked = stack.tcp_open();

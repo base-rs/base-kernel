@@ -37,27 +37,6 @@ mod udp_sockets;
 
 pub use error::Error;
 
-/// Which task a waker wakes, as `Waker::will_wake` compares wakers: its data and its vtable, by address, without a clone of it, which would count one more reference to the task. Valid as long as the waker it was taken from could be: for a future's own task, while the future lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WakerIdentity {
-    data: usize,
-    vtable: usize,
-}
-
-impl WakerIdentity {
-    pub fn of(waker: &core::task::Waker) -> Self {
-        Self {
-            data: waker.data() as usize,
-            vtable: core::ptr::from_ref(waker.vtable()) as usize,
-        }
-    }
-
-    /// Whether `waker` wakes the task this identifies.
-    pub fn matches(&self, waker: &core::task::Waker) -> bool {
-        *self == Self::of(waker)
-    }
-}
-
 /// Whether this build carries IPv4: the default `ipv4` feature. The selector and the kernel consult it, so that they agree with the stack.
 pub const IPV4: bool = cfg!(feature = "ipv4");
 pub use stack::{

@@ -14,4 +14,4 @@ pub(crate) mod sockets;
 pub use connection::{Connection, State, Statistics};
 pub use header::{Flags, Header, Options, SackBlocks, Timestamp};
 pub use sequence::Sequence;
-pub use sockets::{Emit, Output, Owner, Settings, Shutdown, SocketId, TcpSockets};
+pub use sockets::{Emit, Output, Owner, Registration, Settings, Shutdown, SocketId, TcpSockets};
