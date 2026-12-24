@@ -116,7 +116,6 @@ pub fn resettable() -> bool {
     false
 }
 
-/// Whether the network device asks to be reset: gVNIC's may, through its management interrupt.
 /// Space the network device's interrupts, of its receive and transmit queues, at least `receive` and `transmit` microseconds apart, for the device `probe` sets up after, where its driver can: gVNIC's.
 pub fn set_interrupt_intervals(receive: u32, transmit: u32) {
     #[cfg(feature = "gvnic")]
@@ -125,6 +124,7 @@ pub fn set_interrupt_intervals(receive: u32, transmit: u32) {
     let _ = (receive, transmit);
 }
 
+/// Whether the network device asks to be reset: gVNIC's may, through its management interrupt.
 pub fn reset_requested() -> bool {
     #[cfg(feature = "gvnic")]
     return gvnic::reset_requested();

@@ -111,6 +111,8 @@ const BATCH: u32 = 32;
 const ENABLE: u32 = 1 << 0;
 const NO_UPDATE: u32 = 3 << 3;
 const INTERVAL_SHIFT: u32 = 5;
+/// The interval field's 12 bits (Linux's `GVE_ITR_INTERVAL_DQO_MASK`).
+const INTERVAL_MASK: u32 = 0xFFF;
 
 /// A transmit buffer: free, in flight, or missed by the device, which is to re-inject it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,7 +334,7 @@ impl<H: Hardware> QueuePair<H> {
         transmit.doorbell = doorbell(&self.hardware, transmit.resources.read32(0))?;
         self.hardware.ring(
             self.interrupts[0],
-            (ENABLE | (self.intervals.transmit / 2) << INTERVAL_SHIFT).to_le(),
+            (ENABLE | ((self.intervals.transmit / 2) & INTERVAL_MASK) << INTERVAL_SHIFT).to_le(),
         );
         Ok(())
     }
@@ -356,7 +358,7 @@ impl<H: Hardware> QueuePair<H> {
         receive.doorbell = doorbell(&self.hardware, receive.resources.read32(0))?;
         self.hardware.ring(
             self.interrupts[1],
-            (ENABLE | (self.intervals.receive / 2) << INTERVAL_SHIFT).to_le(),
+            (ENABLE | ((self.intervals.receive / 2) & INTERVAL_MASK) << INTERVAL_SHIFT).to_le(),
         );
         self.post();
         Ok(())

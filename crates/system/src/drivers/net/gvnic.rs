@@ -188,11 +188,17 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
         "base-kernel: gVNIC: {}; link {}; {} notification blocks",
         match device.description.format {
             gvnic::Format::Gqi => alloc::string::String::from("GQI's queues with queue page lists"),
-            gvnic::Format::Dqo => alloc::format!(
-                "DQO's queues with raw addressing, their interrupts at least {} µs apart receiving and {} µs transmitting",
-                intervals.receive / 2 * 2,
-                intervals.transmit / 2 * 2
-            ),
+            gvnic::Format::Dqo => {
+                let apart = |microseconds: u32| match microseconds / 2 * 2 {
+                    0 => alloc::string::String::from("unthrottled"),
+                    microseconds => alloc::format!("at least {microseconds} µs apart"),
+                };
+                alloc::format!(
+                    "DQO's queues with raw addressing, their interrupts {} for receiving, {} for transmitting",
+                    apart(intervals.receive),
+                    apart(intervals.transmit)
+                )
+            }
         },
         if device.link { "up" } else { "down" },
         device.blocks
