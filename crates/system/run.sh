@@ -26,7 +26,7 @@ if [ "$vmm" != qemu ] && [ -z "${BASE_KERNEL_TAP:-}" ] && [ -n "${BASE_KERNEL_US
 	echo "base-kernel: $vmm has no user-mode network; use BASE_KERNEL_TAP" >&2
 	exit 125
 fi
-# An aarch64 image (its ELF machine, at byte 18, is 183, EM_AARCH64): flattened to a Linux arm64 Image (BASE_KERNEL_OBJCOPY, or `llvm-objcopy`, or the toolchain's), which QEMU's `virt` machine boots with a GICv3, under KVM on an aarch64 host and emulated elsewhere; the machine has no debug exit device, so the status is the one the console says. Cloud Hypervisor and Firecracker, which boot the same Image on an aarch64 host, and its network, are still to come.
+# An aarch64 image (its ELF machine, at byte 18, is 183, EM_AARCH64): flattened to a Linux arm64 Image (BASE_KERNEL_OBJCOPY, or `llvm-objcopy`, or the toolchain's), which QEMU's `virt` machine boots with a GICv3, under KVM on an aarch64 host and emulated elsewhere; the machine has no debug exit device, so the status is the one the console says. Without a network device, which is still to come: rather than QEMU's default, whose option ROM a QEMU installed without its recommended packages lacks. Cloud Hypervisor and Firecracker, which boot the same Image on an aarch64 host, are still to come.
 if [ "$(od -An -tu2 -j18 -N2 "$image" | tr -d ' ')" = 183 ]; then
 	if [ "$vmm" != qemu ]; then
 		echo "base-kernel: aarch64 images boot under QEMU alone so far" >&2
@@ -46,7 +46,7 @@ if [ "$(od -An -tu2 -j18 -N2 "$image" | tr -d ' ')" = 183 ]; then
 	qemu-system-aarch64 \
 		-machine virt,gic-version=3 "${accelerator[@]}" \
 		-smp "$cpus" -m "${BASE_KERNEL_MEMORY:-512M}" \
-		-display none -serial stdio -no-reboot \
+		-display none -serial stdio -no-reboot -nic none \
 		-kernel "$flat" -append "${BASE_KERNEL_PARAMETERS:-} -- $*" | tee "$output"
 	report_status "$output" QEMU
 fi
