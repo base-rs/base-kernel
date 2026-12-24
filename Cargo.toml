@@ -11,7 +11,7 @@ readme = "readme.md"
 include = ["src/**", "context/**", "Cargo.toml", "readme.md", "license.md", "releases.md"]
 
 [workspace]
-members = [".", "crates/system", "crates/net", "crates/gvnic", "crates/boot", "crates/image", "bake"]
+members = [".", "crates/system", "crates/net", "crates/gvnic", "crates/devicetree", "crates/boot", "crates/image", "bake"]
 
 [workspace.metadata.bake]
 manifest = "bake/Cargo.toml"
