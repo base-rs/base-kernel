@@ -50,7 +50,7 @@ pub struct MsiMap {
 }
 
 impl<'a> DeviceTree<'a> {
-    /// The enabled PCI host bridges with an ECAM whose `reg` can be decoded, in the tree's order. Without `bus-range`, a bridge reaches buses 0 to 255; its windows are those of its `ranges` that can be decoded, of 3 cells a PCI address, as many as its parent's `#address-cells` a CPU address, and its own `#size-cells` a size.
+    /// The enabled PCI host bridges with an ECAM whose `reg` can be decoded, in the tree's order. Without `bus-range`, or with one that cannot be decoded or ends before it starts, a bridge reaches buses 0 to 255; its windows are those of its `ranges` that can be decoded, of 3 cells a PCI address, as many as its parent's `#address-cells` a CPU address, and its own `#size-cells` a size.
     pub fn pci_hosts(&self) -> Vec<PciHost> {
         self.nodes()
             .filter(|node| node.is_enabled() && node.is_compatible("pci-host-ecam-generic"))
@@ -58,6 +58,7 @@ impl<'a> DeviceTree<'a> {
                 let [first_bus, last_bus] = node
                     .property("bus-range")
                     .and_then(|property| records(property.value, [1, 1])?.next())
+                    .filter(|[first, last]| first <= last)
                     .unwrap_or([0, 255]);
                 let msi_map = node
                     .property("msi-map")

@@ -978,10 +978,15 @@ fn reads_pci_hosts_defaults_and_malformed_properties() {
         root.node("pcie@3", |pci| {
             pci.string("compatible", "pci-host-ecam-generic");
         });
+        root.node("pcie@4", |pci| {
+            pci.string("compatible", "pci-host-ecam-generic")
+                .cells("reg", &[0, 0x5000_0000, 0, 0x1000_0000])
+                .cells("bus-range", &[5, 2]);
+        });
     });
     let parsed = parse(&bytes);
     let hosts = parsed.pci_hosts();
-    assert_eq!(hosts.len(), 2);
+    assert_eq!(hosts.len(), 3);
     let (first, second) = (&hosts[0], &hosts[1]);
     // A malformed `bus-range` or `msi-map` is as none.
     assert_eq!(
@@ -1017,6 +1022,8 @@ fn reads_pci_hosts_defaults_and_malformed_properties() {
     // Buses beyond 255 are bounded to it; `ranges` of a bridge without PCI's 3 cells an address are left out.
     assert_eq!((second.first_bus, second.last_bus), (255, 255));
     assert_eq!(second.windows, []);
+    // A `bus-range` that ends before it starts is as none.
+    assert_eq!((hosts[2].first_bus, hosts[2].last_bus), (0, 255));
 }
 
 #[test]
