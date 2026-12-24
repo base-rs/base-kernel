@@ -3,7 +3,7 @@
 
 //! The GICv3 interrupt controller (Arm IHI 0069): its distributor, for shared peripheral interrupts (SPIs) such as a UART's; a redistributor for each CPU, for its software-generated interrupts (SGIs), the kernel's wakes, and its private ones (PPIs), the virtual timer's; and each CPU's interface, its system registers, through which the IRQ path (`exceptions`) takes and ends them.
 //!
-//! Every interrupt is in group 1, at one priority, so that none preempts another, and ends in two steps (EOImode 1): its priority dropped as it is taken, and it is deactivated then too, but for a kernel handler's, which `end_late_interrupt` deactivates once the handler has run, so that a level-triggered source is quiet before it can interrupt again. Device vectors are LPIs, which MSI-X delivers through an ITS, from `FIRST_LPI`, a block of `interrupt::DEVICE_VECTORS` for each CPU, as an LPI is delivered to one.
+//! Every interrupt is in group 1, at one priority, so that none preempts another, and ends in two steps (EOImode 1): its priority dropped as it is taken, and it is deactivated then too, but for a kernel handler's, which `end_late_interrupts` deactivates once the handler has run, so that a level-triggered source is quiet before it can interrupt again. Device vectors are LPIs, which MSI-X delivers through an ITS, from `FIRST_LPI`, a block of `interrupt::DEVICE_VECTORS` for each CPU, as an LPI is delivered to one.
 
 use crate::interrupt::DEVICE_VECTORS;
 use core::arch::asm;
@@ -24,7 +24,7 @@ pub const SPI_END: u32 = 1020;
 pub static SPI_SLOTS: [AtomicU8; (SPI_END - FIRST_SPI) as usize] =
     [const { AtomicU8::new(0) }; (SPI_END - FIRST_SPI) as usize];
 
-/// For each of the boot CPU's slots, the SPI routed to it, or 0: what `end_late_interrupt` deactivates.
+/// For each of the boot CPU's slots, the SPI routed to it, or 0: what `end_late_interrupts` deactivates.
 static SLOT_SPIS: [AtomicU32; DEVICE_VECTORS] = [const { AtomicU32::new(0) }; DEVICE_VECTORS];
 
 /// The distributor's registers, and the redistributors' regions, up to four, as the device tree gives them: their addresses and sizes.
@@ -242,12 +242,15 @@ pub fn send_wake(hardware_id: u32) {
     unsafe { asm!("dsb ishst", "msr icc_sgi1r_el1, {}", "isb", in(reg) value, options(nostack)) };
 }
 
-/// Deactivate the interrupt of the boot CPU's slot `slot`, whose priority the IRQ path dropped, for a handler that has now run (`interrupt::dispatch`): the SPI routed to it, as handlers' interrupts are; an LPI has no active state.
-pub fn end_late_interrupt(slot: usize) {
-    let interrupt = u64::from(SLOT_SPIS[slot].load(Ordering::Relaxed));
-    if interrupt == 0 {
-        return;
+/// Deactivate the interrupts of the boot CPU's slots in `slots`, one bit each, whose priority the IRQ path dropped, for handlers that have now run (`interrupt::dispatch`): the SPIs routed to them, as handlers' interrupts are; an LPI has no active state.
+pub fn end_late_interrupts(mut slots: u64) {
+    while slots != 0 {
+        let slot = slots.trailing_zeros() as usize;
+        slots &= slots - 1;
+        let interrupt = u64::from(SLOT_SPIS[slot].load(Ordering::Relaxed));
+        if interrupt != 0 {
+            // SAFETY: Deactivating an interrupt this CPU took.
+            unsafe { asm!("msr icc_dir_el1, {}", "isb", in(reg) interrupt, options(nostack)) };
+        }
     }
-    // SAFETY: Deactivating an interrupt this CPU took.
-    unsafe { asm!("msr icc_dir_el1, {}", "isb", in(reg) interrupt, options(nostack)) };
 }

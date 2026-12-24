@@ -101,11 +101,12 @@ pub const fn device_vector(cpu: usize, slot: usize) -> u32 {
     FIRST_DEVICE_VECTOR + slot as u32
 }
 
-/// Acknowledge the device interrupt of this CPU's slot `slot`, which its stub left in service, for a handler that has now run (`interrupt::dispatch`): the local APIC's acknowledges the highest in service, which, as handlers run in order of priority, highest first, is that one, so the slot is not needed.
+/// Acknowledge the device interrupts of this CPU's slots in `slots`, one bit each, which their stubs left in service, for handlers that have now run (`interrupt::dispatch`): the local APIC's acknowledges the highest in service, which, as handlers run in order of priority, highest first, is the next of them, so one acknowledgement each is all it takes.
 #[inline]
-pub fn end_late_interrupt(slot: usize) {
-    let _ = slot;
-    apic::end_of_interrupt();
+pub fn end_late_interrupts(slots: u64) {
+    for _ in 0..slots.count_ones() {
+        apic::end_of_interrupt();
+    }
 }
 
 /// Reset the machine through the keyboard controller's pulse of the reset line, which Firecracker stops on.

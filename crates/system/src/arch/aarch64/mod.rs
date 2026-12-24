@@ -18,7 +18,7 @@ pub mod smp;
 pub mod switch;
 pub mod timer;
 
-pub use gic::{device_vector, end_late_interrupt, send_wake};
+pub use gic::{device_vector, end_late_interrupts, send_wake};
 pub use setup::{
     boot_info, cpus, prepare, prepare_application_processor, start_interrupts, start_platform,
 };

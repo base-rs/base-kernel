@@ -137,7 +137,7 @@ interrupt_entry:
     msr     icc_dir_el1, x0
     b       5f
 6:
-    // A slot's SPI: its bit set; deactivated now unless a handler's, which `gic::end_late_interrupt` deactivates.
+    // A slot's SPI: its bit set; deactivated now unless a handler's, which `gic::end_late_interrupts` deactivates.
     mrs     x1, tpidr_el1
     mov     x3, #1
     lsl     x2, x3, x2

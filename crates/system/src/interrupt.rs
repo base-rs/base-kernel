@@ -88,7 +88,7 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
     }
     cpu.interrupted.fetch_or(pending, Ordering::Relaxed);
     // The vectors whose stubs left them in service: one acknowledgement each.
-    let mut late = pending & cpu.late_eoi.load(Ordering::Acquire);
+    let late = pending & cpu.late_eoi.load(Ordering::Acquire);
     let (mut threads, mut handlers) = (Vec::new(), Vec::new());
     {
         let registered = cpu.interrupt_threads.lock();
@@ -104,10 +104,7 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
     for handler in handlers {
         handler();
     }
-    while late != 0 {
-        crate::arch::end_late_interrupt(late.trailing_zeros() as usize);
-        late &= late - 1;
-    }
+    crate::arch::end_late_interrupts(late);
     for thread in &threads {
         scheduler::unpark(thread);
     }
