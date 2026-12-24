@@ -263,6 +263,7 @@ dependencies = [
 name = "base-kernel-system"
 version = "0.1.0"
 dependencies = [
+ "base-kernel-devicetree",
  "base-kernel-gvnic",
  "base-kernel-net",
  "hermit-abi",

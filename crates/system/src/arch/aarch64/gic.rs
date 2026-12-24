@@ -112,7 +112,11 @@ fn redistributor() -> Option<u64> {
             if kind & TYPE_LAST != 0 {
                 break;
             }
-            frame += if kind & TYPE_VIRTUAL_LPIS != 0 { 4 * FRAME } else { 2 * FRAME };
+            frame += if kind & TYPE_VIRTUAL_LPIS != 0 {
+                4 * FRAME
+            } else {
+                2 * FRAME
+            };
         }
     }
     None
@@ -133,7 +137,12 @@ pub fn init_cpu() -> Result<(), &'static str> {
     write(private + SGI_GROUP as u64, u32::MAX);
     for interrupt in [WAKE, timer] {
         // SAFETY: A byte of the priority registers, which are byte-accessible.
-        unsafe { super::write8((private + SGI_PRIORITY as u64) as usize + interrupt as usize, PRIORITY) };
+        unsafe {
+            super::write8(
+                (private + SGI_PRIORITY as u64) as usize + interrupt as usize,
+                PRIORITY,
+            )
+        };
     }
     write(private + SGI_ENABLE as u64, (1 << WAKE) | (1 << timer));
     // SAFETY: This CPU's interface's registers: system register access (`ICC_SRE_EL1.SRE`), every priority let through, no subpriorities, ending in two steps (`ICC_CTLR_EL1.EOImode`), and group 1 enabled.
@@ -160,7 +169,12 @@ pub fn init_cpu() -> Result<(), &'static str> {
 }
 
 /// Deliver SPI `interrupt`, level-triggered if `level`, to the CPU of `hardware_id` as its slot `slot`, and enable it.
-pub fn route_spi(interrupt: u32, level: bool, hardware_id: u32, slot: usize) -> Result<(), &'static str> {
+pub fn route_spi(
+    interrupt: u32,
+    level: bool,
+    hardware_id: u32,
+    slot: usize,
+) -> Result<(), &'static str> {
     if !(FIRST_SPI..SPI_END).contains(&interrupt) {
         return Err("not a shared peripheral interrupt");
     }
@@ -173,13 +187,17 @@ pub fn route_spi(interrupt: u32, level: bool, hardware_id: u32, slot: usize) -> 
     );
     // SAFETY: A byte of the priority registers, which are byte-accessible.
     unsafe {
-        super::write8((distributor + DISTRIBUTOR_PRIORITY as u64) as usize + interrupt as usize, PRIORITY)
+        super::write8(
+            (distributor + DISTRIBUTOR_PRIORITY as u64) as usize + interrupt as usize,
+            PRIORITY,
+        )
     };
     let (configuration, field) = (u64::from(interrupt / 16) * 4, (interrupt % 16) * 2);
     let edge = if level { 0 } else { 2 << field };
     write(
         distributor + DISTRIBUTOR_CONFIGURATION as u64 + configuration,
-        (read(distributor + DISTRIBUTOR_CONFIGURATION as u64 + configuration) & !(3 << field)) | edge,
+        (read(distributor + DISTRIBUTOR_CONFIGURATION as u64 + configuration) & !(3 << field))
+            | edge,
     );
     let route = distributor + DISTRIBUTOR_ROUTE as u64 + u64::from(interrupt - FIRST_SPI) * 8;
     let affinity = super::mpidr(hardware_id);
@@ -192,7 +210,12 @@ pub fn route_spi(interrupt: u32, level: bool, hardware_id: u32, slot: usize) -> 
 /// Wake the CPU of `hardware_id` with the wake SGI. The stores that made its work ready are complete first, as the SGI's register write is not ordered with them otherwise (Linux's `dsb(ishst)` in `gic_ipi_send_mask`).
 pub fn send_wake(hardware_id: u32) {
     let mpidr = super::mpidr(hardware_id);
-    let (aff0, aff1, aff2, aff3) = (mpidr & 0xFF, (mpidr >> 8) & 0xFF, (mpidr >> 16) & 0xFF, (mpidr >> 32) & 0xFF);
+    let (aff0, aff1, aff2, aff3) = (
+        mpidr & 0xFF,
+        (mpidr >> 8) & 0xFF,
+        (mpidr >> 16) & 0xFF,
+        (mpidr >> 32) & 0xFF,
+    );
     // ICC_SGI1R_EL1: the target's Aff3, Aff2 and Aff1, the range of 16 its Aff0 is in, its bit in that range, and the SGI.
     let value = (aff3 << 48)
         | (aff2 << 32)

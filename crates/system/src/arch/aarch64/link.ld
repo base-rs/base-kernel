@@ -50,15 +50,15 @@ SECTIONS
         QUAD(MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)))
     }
 
+    /* The boot tables and stacks, in use while the entry clears the rest: before it, so that `.bss.*` does not take them in. */
     . = ALIGN(4096);
+    .bss.boot (NOLOAD) : { *(.bss.boot) }
     .bss (NOLOAD) : {
         __bss_start = .;
         *(.bss .bss.*) *(COMMON)
         . = ALIGN(16);
         __bss_end = .;
     }
-    /* The boot tables and stacks, in use while the entry clears the rest. */
-    .bss.boot (NOLOAD) : { *(.bss.boot) }
     . = ALIGN(4096);
     _end = .;
 

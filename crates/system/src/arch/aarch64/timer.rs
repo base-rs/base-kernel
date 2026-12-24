@@ -23,7 +23,9 @@ const ENABLE: u64 = 1;
 pub unsafe fn init() -> Result<Conversion, &'static str> {
     let frequency: u64;
     // SAFETY: Reading the register has no side effects.
-    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack, preserves_flags))
+    };
     if frequency == 0 {
         return Err("the generic timer has no frequency (CNTFRQ_EL0 is 0)");
     }
@@ -63,7 +65,11 @@ pub fn set_deadline(deadline: Option<u64>) {
         },
         // SAFETY: As above.
         None => unsafe {
-            asm!("msr cntv_ctl_el0, xzr", "isb", options(nomem, nostack, preserves_flags))
+            asm!(
+                "msr cntv_ctl_el0, xzr",
+                "isb",
+                options(nomem, nostack, preserves_flags)
+            )
         },
     }
 }

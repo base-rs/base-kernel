@@ -144,7 +144,10 @@ unsafe fn map_identity(end: u64, memory_map: &[MemoryRegion]) -> Result<(), &'st
         for region in memory_map.iter().filter(|region| {
             region.kind == MemoryRegion::RAM || region.kind == MemoryRegion::RESERVED_RAM
         }) {
-            covered += region.end().min(end).saturating_sub(region.address.max(start));
+            covered += region
+                .end()
+                .min(end)
+                .saturating_sub(region.address.max(start));
         }
         (covered == size, covered > 0)
     };

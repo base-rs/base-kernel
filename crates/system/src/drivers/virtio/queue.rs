@@ -41,7 +41,10 @@ pub struct Used {
 pub enum Notify {
     Memory(u64),
     #[cfg(feature = "virtio-legacy")]
-    Port { port: u16, queue: u16 },
+    Port {
+        port: u16,
+        queue: u16,
+    },
 }
 
 /// The most buffers a queue has, whatever its size.

@@ -60,6 +60,12 @@ pub unsafe fn fill(destination: *mut u8, value: u8, count: usize) {
     }
 }
 
+/// This CPU's x2APIC ID, from CPUID's leaf 0xB, which every CPU with an x2APIC, as the kernel requires, has.
+#[inline]
+pub fn hardware_id() -> u32 {
+    cpuid(0xB, 0).edx
+}
+
 /// The memory-mapped PCI configuration spaces, from ACPI's MCFG; none without one.
 pub fn pci_segments() -> alloc::vec::Vec<crate::drivers::pci::PciSegment> {
     crate::acpi::pci_segments()

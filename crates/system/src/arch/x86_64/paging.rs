@@ -38,7 +38,13 @@ pub const fn block(address: u64, memory: Memory) -> u64 {
     match memory {
         Memory::Normal => address | PRESENT | WRITABLE | PAGE_SIZE_BIT,
         Memory::Device => {
-            address | PRESENT | WRITABLE | PAGE_SIZE_BIT | WRITE_THROUGH | CACHE_DISABLE | NO_EXECUTE
+            address
+                | PRESENT
+                | WRITABLE
+                | PAGE_SIZE_BIT
+                | WRITE_THROUGH
+                | CACHE_DISABLE
+                | NO_EXECUTE
         }
     }
 }

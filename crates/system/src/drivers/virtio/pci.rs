@@ -77,9 +77,7 @@ enum Registers {
         device: u64,
     },
     #[cfg(feature = "virtio-legacy")]
-    Legacy {
-        base: u16,
-    },
+    Legacy { base: u16 },
 }
 
 /// A device's registers and its MSI-X table.

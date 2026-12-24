@@ -118,6 +118,8 @@ primary_entry:
     stp     xzr, xzr, [x0], #16
     b       8b
 9:
+    adrp    x0, BOOT_DEVICE_TREE
+    str     x19, [x0, :lo12:BOOT_DEVICE_TREE]
     adrp    x0, boot_exception_stack_top
     add     x0, x0, :lo12:boot_exception_stack_top
     mov     sp, x0
@@ -173,8 +175,10 @@ enter_el1:
     mrs     x0, id_aa64pfr0_el1
     ubfx    x0, x0, #24, #4
     cbz     x0, 1f
+    // ICC_SRE_EL2: system registers, and EL1's use of its own (SRE and Enable).
     mrs     x0, s3_4_c12_c9_5
-    orr     x0, x0, #0x9
+    mov     x1, #0x9
+    orr     x0, x0, x1
     msr     s3_4_c12_c9_5, x0
     isb
 1:

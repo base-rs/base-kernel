@@ -5,7 +5,6 @@
 //!
 //! The target aborts on panic, so a panic in any thread ends the program, as it does under Hermit.
 
-use base_kernel_system as _;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,10 +12,9 @@ use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The x2APIC ID of the CPU running the caller.
-fn apic_id() -> u32 {
-    // CPUID leaf 0xB is available with an x2APIC, which the kernel requires.
-    std::arch::x86_64::__cpuid_count(0xB, 0).edx
+/// The hardware ID of the CPU running the caller: its x2APIC ID, or its MPIDR's affinity fields.
+fn hardware_id() -> u32 {
+    base_kernel_system::arch::hardware_id()
 }
 
 fn check(name: &str, passed: bool, detail: String) -> bool {
@@ -31,7 +29,7 @@ fn main() {
 
     // Placement: one thread per CPU, each reporting where it ran.
     let places: BTreeSet<u32> = (0..cpus)
-        .map(|_| thread::spawn(apic_id))
+        .map(|_| thread::spawn(hardware_id))
         .collect::<Vec<_>>()
         .into_iter()
         .map(|handle| handle.join().unwrap())

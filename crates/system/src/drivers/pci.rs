@@ -9,6 +9,7 @@
 use crate::arch::{inb, inl, inw, outl, outw};
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
+#[cfg(feature = "pci-ports")]
 use spin::Mutex;
 
 /// A range of PCI buses whose configuration space is memory-mapped (ECAM).

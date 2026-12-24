@@ -18,7 +18,7 @@ pub mod smp;
 pub mod switch;
 pub mod timer;
 
-pub use gic::{end_late_interrupt, send_wake};
+pub use gic::{device_vector, end_late_interrupt, send_wake};
 pub use setup::{
     boot_info, cpus, prepare, prepare_application_processor, start_interrupts, start_platform,
 };
@@ -121,14 +121,30 @@ pub fn monitor(address: *const u8) {
 #[inline(never)]
 pub fn wait_for_write_or_interrupt() {
     // SAFETY: The handlers preserve every register and return here. Not `nomem`: other CPUs change memory meanwhile.
-    unsafe { asm!("msr daifclr, #2", "wfe", "msr daifset, #2", options(nostack)) };
+    unsafe {
+        asm!(
+            "msr daifclr, #2",
+            "wfe",
+            "msr daifset, #2",
+            options(nostack)
+        )
+    };
 }
 
 /// Threads always run with IRQs masked: a CPU takes them only here, while idle. `WFI` ends when an IRQ is pending, masked or not, so one pending before the call still ends it; it is then taken in the moment IRQs are unmasked after, which the `isb` makes certain, before they are masked again.
 #[inline(never)]
 pub fn wait_for_interrupt() {
     // SAFETY: As for `wait_for_write_or_interrupt`.
-    unsafe { asm!("dsb sy", "wfi", "msr daifclr, #2", "isb", "msr daifset, #2", options(nostack)) };
+    unsafe {
+        asm!(
+            "dsb sy",
+            "wfi",
+            "msr daifclr, #2",
+            "isb",
+            "msr daifset, #2",
+            options(nostack)
+        )
+    };
 }
 
 /// Wait for an interrupt with IRQs masked, for a CPU that has stopped.
@@ -315,6 +331,28 @@ pub unsafe fn write8(address: usize, value: u8) {
     unsafe {
         asm!("strb {value:w}, [{address}]", address = in(reg) address, value = in(reg) u32::from(value), options(nostack, preserves_flags))
     };
+}
+
+/// The memory-mapped PCI configuration spaces, from the device tree's host bridges (`pci-host-ecam-generic`); none without one.
+pub fn pci_segments() -> alloc::vec::Vec<crate::drivers::pci::PciSegment> {
+    let Ok(tree) = setup::tree() else {
+        return alloc::vec::Vec::new();
+    };
+    tree.pci_hosts()
+        .iter()
+        .map(|host| crate::drivers::pci::PciSegment {
+            base: host.ecam.address,
+            segment: host.domain as u16,
+            first_bus: host.first_bus,
+            last_bus: host.last_bus,
+        })
+        .collect()
+}
+
+/// The MSI message that delivers `vector` to the CPU of `hardware_id`: on GICv3, a write to an ITS's translation register, which the ITS maps to the vector's LPI, still to come.
+pub fn msi_message(hardware_id: u32, vector: u32) -> Result<(u64, u32), &'static str> {
+    let _ = (hardware_id, vector);
+    Err("MSI-X on aarch64 needs the GICv3 ITS, which the kernel does not yet drive")
 }
 
 /// QEMU's `virt` machine has no device to report a status to: the console's line says it (`exit`).
