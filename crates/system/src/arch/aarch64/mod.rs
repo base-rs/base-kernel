@@ -103,9 +103,9 @@ pub fn disable_interrupts() {
     unsafe { asm!("msr daifset, #2", options(nostack)) };
 }
 
-/// Whether the CPU can wait for a write to a line (`monitor`, `wait_for_write_or_interrupt`): every aarch64 CPU can, through its exclusive monitor and `WFE`, though a hypervisor that traps `WFE`, as KVM may, makes the wait a yield to it.
+/// Whether the idle loop should wait for a write to a line (`monitor`, `wait_for_write_or_interrupt`) rather than for an interrupt: not on aarch64, though every CPU can, through its exclusive monitor and `WFE`, as KVM traps `WFE` when the vCPU shares its CPU, and QEMU's emulation does always, each making it a yield that returns at once; so that an idle CPU would never halt. It waits in `WFI`, woken by the wake SGI.
 pub fn has_monitor() -> bool {
-    true
+    false
 }
 
 /// Arm the exclusive monitor on the line holding `address`, eight bytes aligned to eight: a write to it by another CPU clears the monitor, which ends `wait_for_write_or_interrupt`.
@@ -117,7 +117,7 @@ pub fn monitor(address: *const u8) {
     };
 }
 
-/// Wait in `WFE` until another CPU writes the line `monitor` armed, an IRQ is taken, or an event; with IRQs taken meanwhile. The IRQ handler sets the event register (`sevl`) before it returns, so that an IRQ taken before `WFE` still ends it.
+/// Wait in `WFE` until another CPU writes the line `monitor` armed, an IRQ is taken, or an event; with IRQs taken meanwhile. An exception's return sets the event register, so that an IRQ taken before `WFE` still ends it.
 #[inline(never)]
 pub fn wait_for_write_or_interrupt() {
     // SAFETY: The handlers preserve every register and return here. Not `nomem`: other CPUs change memory meanwhile.

@@ -3,7 +3,7 @@
 
 //! Exceptions, at EL1: the vector table (`VBAR_EL1`), whose first group, for exceptions taken from code on `SP_EL0`, as every thread and idle loop runs, is the one the kernel uses; the second, from code on `SP_EL1`, the exception stack, would be a fault while handling one.
 //!
-//! Faults save every register on the CPU's exception stack, where a thread's stack overflow can still be reported, and report them, as x86_64's do, before the machine stops. IRQs, taken only while the CPU is idle, are taken and ended in assembly: an LPI, or an SPI a slot was routed (`gic::route_spi`), sets its slot's bit in the CPU's pending interrupts (`cpu::Cpu::interrupts`), which the idle loop dispatches; the virtual timer's is quieted by turning the timer off, which the idle loop arms again; the wake SGI only wakes. Each sets the event register before returning, so that a `WFE` it interrupted, or comes before, ends.
+//! Faults save every register on the CPU's exception stack, where a thread's stack overflow can still be reported, and report them, as x86_64's do, before the machine stops. IRQs, taken only while the CPU is idle, are taken and ended in assembly: an LPI, or an SPI a slot was routed (`gic::route_spi`), sets its slot's bit in the CPU's pending interrupts (`cpu::Cpu::interrupts`), which the idle loop dispatches; the virtual timer's is quieted by turning the timer off, which the idle loop arms again; the wake SGI only wakes.
 
 use crate::cpu::Cpu;
 use core::arch::asm;
@@ -153,7 +153,6 @@ interrupt_entry:
     stxr    w0, x3, [x1]
     cbnz    w0, 9b
 5:
-    sevl
     ldp     x2, x3, [sp, #16]
     ldp     x0, x1, [sp], #32
     eret
@@ -278,10 +277,10 @@ pub fn init() {
     load();
 }
 
-/// Take exceptions through the kernel's vectors, on this CPU.
+/// Take exceptions through the kernel's vectors, on this CPU, and SErrors, asynchronous aborts such as a bad device access's, which are reported rather than left pending.
 pub fn load() {
     // SAFETY: The table is the kernel's, aligned to 2 KiB as `VBAR_EL1` needs.
     unsafe {
-        asm!("msr vbar_el1, {}", "isb", in(reg) &raw const exception_vectors, options(nostack, preserves_flags))
+        asm!("msr vbar_el1, {}", "isb", "msr daifclr, #4", in(reg) &raw const exception_vectors, options(nostack, preserves_flags))
     };
 }

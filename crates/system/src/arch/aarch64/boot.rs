@@ -28,6 +28,7 @@ primary_entry:
     mov     x19, x0
     bl      enter_el1
     msr     daifset, #0xf
+    msr     spsel, #1
     mov     x0, #(3 << 20)
     msr     cpacr_el1, x0
     isb
@@ -59,13 +60,13 @@ primary_entry:
     b.eq    3f
     cmp     x3, x6
     b.eq    3f
-    // Device-nGnRE (attribute 1), accessed, never executed.
-    mov     x8, #0x405
+    // Device-nGnRE (attribute 1), accessed, never executed; not global, as are all the boot tables' entries, so that none can match the kernel's tables', loaded under another ASID (`paging::load`), which map the same addresses in other sizes.
+    mov     x8, #0xc05
     movk    x8, #0x60, lsl #48
     b       4f
 3:
-    // Normal (attribute 0), inner shareable, accessed, not executed at EL0.
-    mov     x8, #0x701
+    // Normal (attribute 0), inner shareable, accessed, not executed at EL0, not global.
+    mov     x8, #0xf01
     movk    x8, #0x40, lsl #48
 4:
     orr     x8, x8, x7
@@ -74,6 +75,7 @@ primary_entry:
     cmp     x3, #512
     b.ne    2b
     // Written with the MMU off, past any cache: lines of them cached before would be found instead by walks through the cache, so they are invalidated.
+    dmb     sy
     mrs     x2, ctr_el0
     ubfx    x2, x2, #16, #4
     mov     x3, #4
@@ -120,6 +122,11 @@ primary_entry:
 9:
     adrp    x0, BOOT_DEVICE_TREE
     str     x19, [x0, :lo12:BOOT_DEVICE_TREE]
+    // Exceptions vectored before any Rust runs, which the console's reading of the device tree is.
+    adrp    x0, exception_vectors
+    add     x0, x0, :lo12:exception_vectors
+    msr     vbar_el1, x0
+    isb
     adrp    x0, boot_exception_stack_top
     add     x0, x0, :lo12:boot_exception_stack_top
     mov     sp, x0
@@ -142,6 +149,7 @@ secondary_entry:
     mov     x19, x0
     bl      enter_el1
     msr     daifset, #0xf
+    msr     spsel, #1
     mov     x0, #(3 << 20)
     msr     cpacr_el1, x0
     isb
@@ -182,6 +190,14 @@ enter_el1:
     msr     s3_4_c12_c9_5, x0
     isb
 1:
+    // EL1's reads of its ID registers find the CPU's own, which `hardware_id` and the GIC go by; and its performance counters all its own, untrapped.
+    mrs     x0, midr_el1
+    msr     vpidr_el2, x0
+    mrs     x0, mpidr_el1
+    msr     vmpidr_el2, x0
+    mrs     x0, pmcr_el0
+    ubfx    x0, x0, #11, #5
+    msr     mdcr_el2, x0
     mov     x0, #0x33ff
     msr     cptr_el2, x0
     msr     hstr_el2, xzr
@@ -200,8 +216,9 @@ enter_el1:
 enable_mmu:
     mov     x1, #0x04ff
     msr     mair_el1, x1
+    // T1SZ 16 too, though TTBR1 is never walked.
     mov     x1, #0x3510
-    orr     x1, x1, #(1 << 23)
+    movk    x1, #0x0090, lsl #16
     mrs     x2, id_aa64mmfr0_el1
     and     x2, x2, #0xf
     mov     x3, #5

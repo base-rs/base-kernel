@@ -87,7 +87,10 @@ pub fn publish() {
     unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
 }
 
-/// Load the translation table at `root` into `TTBR0_EL1`, and forget every translation cached from the one before.
+/// The ASID the kernel's tables are loaded under: the boot tables', all of whose entries are not global, are under 0, so that none of theirs, which map the same addresses in other block sizes, can match the kernel's, global, entries, which would be a TLB conflict.
+const KERNEL_ASID: u64 = 1;
+
+/// Load the translation table at `root` into `TTBR0_EL1`, under `KERNEL_ASID`, and forget every translation cached from the one before.
 ///
 /// # Safety
 /// `root` must be a complete table that maps the running code and its data, as the one before did.
@@ -101,7 +104,7 @@ pub unsafe fn load(root: u64) {
             "tlbi vmalle1",
             "dsb ish",
             "isb",
-            root = in(reg) root,
+            root = in(reg) root | (KERNEL_ASID << 48),
             options(nostack, preserves_flags),
         )
     };
