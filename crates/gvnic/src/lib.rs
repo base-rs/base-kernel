@@ -14,6 +14,7 @@ extern crate alloc;
 extern crate std;
 
 mod admin;
+mod barrier;
 mod description;
 mod dqo;
 mod memory;
@@ -222,6 +223,8 @@ pub fn start_with<H: Hardware + Clone>(
         hardware.write8(DRIVER_VERSION, byte);
     }
     let memory = allocate(&hardware, PAGE)?;
+    // The queue zeroed before the device is told of it.
+    barrier::order_writes();
     if revision == 0 {
         // A page number of 32 bits: the queue must be below 16 TiB.
         let page = u32::try_from(memory.address() / PAGE as u64)

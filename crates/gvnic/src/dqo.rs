@@ -12,12 +12,12 @@
 //! A completion queue's entry is the driver's when its generation bit differs from the driver's, which flips each time the queue wraps, from 0. Each queue raises its notification block's MSI-X entry, which masks itself when it fires; the driver enables it through its interrupt doorbell. The device writes a queue's completions back only while its interrupt is enabled, after the first, as GCE's C3 machines showed: so, as Linux does after each poll, the driver enables the receive queue's whenever it has taken all there was, and the transmit queue's whenever frames are in flight, not only when it would wait.
 
 use crate::admin::{AdminQueue, ReceiveQueue, TransmitQueue};
+use crate::barrier;
 use crate::description::Description;
 use crate::memory::Memory;
 use crate::queue::{Doorbells, Placement, doorbell};
 use crate::{Error, Hardware, allocate};
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, fence};
 
 pub use crate::Hold;
 
@@ -384,7 +384,7 @@ impl<H: Hardware> QueuePair<H> {
             receive.tail = (receive.tail + 1) & mask;
             if receive.tail.is_multiple_of(BATCH) {
                 // The descriptors before the device is told of them.
-                fence(Ordering::Release);
+                barrier::order_writes();
                 self.hardware.ring(receive.doorbell, receive.tail.to_le());
             }
         }
@@ -424,7 +424,7 @@ impl<H: Hardware> QueuePair<H> {
         let mut taken = 0;
         while taken < limit && self.received() {
             // What the device wrote, after the completion that says it has.
-            fence(Ordering::Acquire);
+            barrier::order_reads();
             let receive = &mut self.receive;
             let entry = receive.completions.memory.part(
                 receive.completions.head as usize * RECEIVE_COMPLETION,
@@ -540,7 +540,7 @@ impl<H: Hardware> QueuePair<H> {
         let transmit = &mut self.transmit;
         if core::mem::take(&mut transmit.pending) {
             // The frames and their descriptors before the device is told of them.
-            fence(Ordering::Release);
+            barrier::order_writes();
             self.hardware.ring(transmit.doorbell, transmit.tail.to_le());
             self.arm(0);
         }
@@ -552,7 +552,8 @@ impl<H: Hardware> QueuePair<H> {
         let mut taken = false;
         while self.completed() {
             taken = true;
-            fence(Ordering::Acquire);
+            // The completion after its generation says it is the device's latest.
+            barrier::order_reads();
             let transmit = &mut self.transmit;
             let entry = transmit.completions.memory.part(
                 transmit.completions.head as usize * TRANSMIT_COMPLETION,
@@ -628,7 +629,7 @@ impl<H: Hardware> QueuePair<H> {
             .ring(self.interrupts[which], (ENABLE | NO_UPDATE).to_le());
         self.armed[which] = true;
         // Whatever arrived before the interrupt was enabled, after it was.
-        fence(Ordering::SeqCst);
+        barrier::order_with_device();
         !ready(self)
     }
 

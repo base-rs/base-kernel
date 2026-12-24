@@ -8,11 +8,11 @@
 //! Each queue raises the MSI-X entry of its notification block, which its interrupt doorbell masks and unmasks.
 
 use crate::admin::{AdminQueue, RECEIVE_BUFFER, ReceiveQueue, TransmitQueue};
+use crate::barrier;
 use crate::description::Description;
 use crate::memory::Memory;
 use crate::{Error, Hardware, PAGE};
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, fence};
 
 /// Each notification block's interrupt doorbell index, which the device writes, in a cache line of its own.
 pub(crate) const INTERRUPT_STRIDE: usize = 64;
@@ -288,7 +288,8 @@ impl<H: Hardware> QueuePair<H> {
         receive.filled = receive.size;
         self.hardware
             .ring(self.interrupts[1], INTERRUPT_MASK.to_be());
-        fence(Ordering::Release);
+        // The ring and its pages before the device is told of them.
+        barrier::order_writes();
         self.hardware.ring(receive.doorbell, receive.filled.to_be());
         Ok(())
     }
@@ -325,7 +326,7 @@ impl<H: Hardware> QueuePair<H> {
         let mut taken = 0;
         while taken < limit && self.received() {
             // What the device wrote, after the descriptor that says it has.
-            fence(Ordering::Acquire);
+            barrier::order_reads();
             let receive = &mut self.receive;
             let index = (receive.taken & (receive.size - 1)) as usize;
             let descriptor = receive
@@ -377,7 +378,7 @@ impl<H: Hardware> QueuePair<H> {
             let receive = &mut self.receive;
             receive.filled = receive.filled.wrapping_add(taken as u32);
             // The frames were read before the device may write their pages again.
-            fence(Ordering::Release);
+            barrier::order_accesses();
             self.hardware.ring(receive.doorbell, receive.filled.to_be());
         }
         taken
@@ -395,7 +396,7 @@ impl<H: Hardware> QueuePair<H> {
         let transmit = &mut self.transmit;
         if core::mem::take(&mut transmit.pending) {
             // The frames and their descriptors before the device is told of them.
-            fence(Ordering::Release);
+            barrier::order_writes();
             self.hardware
                 .ring(transmit.doorbell, transmit.posted.to_be());
         }
@@ -405,6 +406,8 @@ impl<H: Hardware> QueuePair<H> {
     pub fn reclaim(&mut self) -> usize {
         let transmit = &mut self.transmit;
         let finished = transmit.counter.read32(0);
+        // The device's count read before the room it frees is written again.
+        barrier::order_reads();
         let count = finished
             .wrapping_sub(transmit.done)
             .min(transmit.posted.wrapping_sub(transmit.done));
@@ -447,7 +450,7 @@ impl<H: Hardware> QueuePair<H> {
             (INTERRUPT_ACKNOWLEDGE | INTERRUPT_EVENT).to_be(),
         );
         // Whatever arrived before the interrupt was unmasked, after it was.
-        fence(Ordering::SeqCst);
+        barrier::order_with_device();
         if ready(self) {
             self.mask(which);
             return false;
