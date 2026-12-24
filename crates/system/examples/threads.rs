@@ -13,8 +13,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// The hardware ID of the CPU running the caller: its x2APIC ID, or its MPIDR's affinity fields.
+#[cfg(target_os = "hermit")]
 fn hardware_id() -> u32 {
     base_kernel_system::arch::hardware_id()
+}
+
+/// On the host, where the example only builds, every thread is placed on the one CPU it knows of.
+#[cfg(not(target_os = "hermit"))]
+fn hardware_id() -> u32 {
+    0
 }
 
 fn check(name: &str, passed: bool, detail: String) -> bool {
