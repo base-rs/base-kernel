@@ -383,8 +383,8 @@ impl<H: Hardware> QueuePair<H> {
             receive.posted[usize::from(buffer)] = true;
             receive.tail = (receive.tail + 1) & mask;
             if receive.tail.is_multiple_of(BATCH) {
-                // The descriptors before the device is told of them.
-                barrier::order_writes();
+                // The descriptors before the device is told of them, and the frames last in these buffers read before it may write them again.
+                barrier::order_accesses();
                 self.hardware.ring(receive.doorbell, receive.tail.to_le());
             }
         }
