@@ -529,7 +529,7 @@ pub fn functions() -> Vec<Function> {
     let mut functions = Vec::new();
     let segments = crate::arch::pci_segments();
     // The ECAM, if ACPI describes one and the image reaches it so (`pci-ecam`).
-    let ecam = !segments.is_empty() && cfg!(feature = "pci-ecam");
+    let ecam = !segments.is_empty() && cfg!(pci_ecam);
     for segment in segments.iter().filter(|_| ecam) {
         // On QEMU the configuration space lies below 4 GiB; elsewhere, map it before reading.
         let size = (u64::from(segment.last_bus) + 1) << 20;

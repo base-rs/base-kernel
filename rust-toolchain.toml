@@ -3,5 +3,5 @@
 channel = "1.99.0"
 # Every job that installs the toolchain from this file, such as bake-cargo's publishing workflow, which sets up stable, needs these.
 components = ["clippy", "rustfmt"]
-# The UEFI loader (crates/boot), which disk images for the clouds boot the kernel with.
-targets = ["x86_64-unknown-uefi"]
+# The UEFI loader (crates/boot), which disk images for the clouds boot the kernel with, on x86_64 and aarch64.
+targets = ["x86_64-unknown-uefi", "aarch64-unknown-uefi"]

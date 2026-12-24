@@ -417,7 +417,7 @@ image_check() {
 	rm -rf "$directory"
 }
 
-# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, the network leased by DHCP and echoing TCP (`dhcp_check`), and every conformance case on 2 CPUs.
+# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, the network leased by DHCP and echoing TCP (`dhcp_check`), booted directly and, where AAVMF, aarch64's UEFI firmware, is found, through UEFI, as GCP's Axion machines boot, the machine then described by ACPI's tables, and every conformance case on 2 CPUs.
 # Skipped without them, but for `--aarch64`, which asks for these checks alone and fails without them.
 aarch64_check() {
 	local missing=""
@@ -450,6 +450,16 @@ aarch64_check() {
 	done
 	# The network, from the PCI device whose BARs the kernel placed, its MSI-X through the ITS.
 	CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64" "BARs placed in the host bridge's windows|shard 0's first interrupt"
+	# Through UEFI and the loader, the firmware's BARs, ACPI's CPUs started through PSCI, and MSI-X through the ITS by the IORT's device IDs; the loader and the disk's writer built first, so that their building is not the boot's wait.
+	if [ -r /usr/share/edk2/aarch64/QEMU_EFI.fd ] || [ -r /usr/share/AAVMF/AAVMF_CODE.fd ] || [ -n "${BASE_KERNEL_AAVMF_CODE:-}" ]; then
+		cargo build -q -p base-kernel-boot --target aarch64-unknown-uefi && cargo build -q -p base-kernel-image
+		CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64, through UEFI" "booted through UEFI; ACPI's tables|shard 0's first interrupt" BASE_KERNEL_BOOT=uefi
+	elif [ -n "$AARCH64_ONLY" ]; then
+		echo "FAIL aarch64: no AAVMF, aarch64's UEFI firmware (qemu-efi-aarch64, edk2-aarch64), for booting through UEFI"
+		failures=$((failures + 1))
+	else
+		echo "skip aarch64 through UEFI: no AAVMF, aarch64's UEFI firmware"
+	fi
 	if BASE_KERNEL_TARGET=aarch64-unknown-hermit BASE_KERNEL_CPUS=2 CONFORMANCE_TIMEOUT=180 ./conformance.sh ${PROFILE:-} >/dev/null 2>&1; then
 		echo "ok   aarch64: conformance on 2 CPUs"
 	else

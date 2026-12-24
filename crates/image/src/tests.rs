@@ -53,3 +53,25 @@ fn writes_the_disk() {
     assert!(write(&directory.join("missing/disk.raw"), &contents(), None).is_err());
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// A PE header's start, as `loader_path` reads it: the offset at 0x3C, the signature, and the machine.
+fn pe(machine: u16) -> Vec<u8> {
+    let mut bytes = vec![0; 0x48];
+    bytes[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+    bytes[0x44..0x46].copy_from_slice(&machine.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn places_the_loader_where_firmware_of_its_machine_looks() {
+    assert_eq!(loader_path(&pe(0xAA64)), "EFI/BOOT/BOOTAA64.EFI");
+    assert_eq!(loader_path(&pe(0x8664)), "EFI/BOOT/BOOTX64.EFI");
+    assert_eq!(loader_path(b"loader"), "EFI/BOOT/BOOTX64.EFI");
+    let mut truncated = pe(0xAA64);
+    truncated.truncate(0x44);
+    assert_eq!(loader_path(&truncated), "EFI/BOOT/BOOTX64.EFI");
+    let mut unsigned = pe(0xAA64);
+    unsigned[0x40] = b'X';
+    assert_eq!(loader_path(&unsigned), "EFI/BOOT/BOOTX64.EFI");
+}

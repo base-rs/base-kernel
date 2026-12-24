@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Disk images that boot through UEFI, as clouds boot them: a GPT disk (`gpt`) with one partition, an EFI system partition formatted FAT32 (`fat`), holding base-kernel's loader where firmware looks without being configured (`\EFI\BOOT\BOOTX64.EFI`), the kernel (`\base-kernel\kernel`) and its command line (`\base-kernel\command-line`), which the loader reads (`crates/boot`).
+//! Disk images that boot through UEFI, as clouds boot them: a GPT disk (`gpt`) with one partition, an EFI system partition formatted FAT32 (`fat`), holding base-kernel's loader where firmware looks without being configured (`\EFI\BOOT\BOOTX64.EFI`, or `BOOTAA64.EFI` for an aarch64 loader, `loader_path`), the kernel (`\base-kernel\kernel`) and its command line (`\base-kernel\command-line`), which the loader reads (`crates/boot`).
 
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -20,12 +20,31 @@ pub struct Contents<'a> {
     pub command_line: &'a str,
 }
 
+/// PE's machine types, in its COFF header, of the loaders whose path differs from x86_64's.
+const MACHINE_AARCH64: u16 = 0xAA64;
+
+/// Where firmware looks for `loader`, by the machine its PE header names: `\EFI\BOOT\BOOTAA64.EFI` for aarch64's, and x86_64's `BOOTX64.EFI` for any other.
+pub fn loader_path(loader: &[u8]) -> &'static str {
+    let machine = loader
+        .get(0x3C..0x40)
+        .map(|offset| u32::from_le_bytes(offset.try_into().unwrap()) as usize)
+        // An offset of 32 bits, which 6 more cannot overflow.
+        .and_then(|offset| loader.get(offset..offset + 6))
+        .filter(|header| header.starts_with(b"PE\0\0"))
+        .map(|header| u16::from_le_bytes([header[4], header[5]]));
+    if machine == Some(MACHINE_AARCH64) {
+        "EFI/BOOT/BOOTAA64.EFI"
+    } else {
+        "EFI/BOOT/BOOTX64.EFI"
+    }
+}
+
 impl Contents<'_> {
     /// The partition's files.
     fn files(&self) -> [fat::File<'_>; 3] {
         [
             fat::File {
-                path: "EFI/BOOT/BOOTX64.EFI",
+                path: loader_path(self.loader),
                 bytes: self.loader,
             },
             fat::File {

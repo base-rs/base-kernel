@@ -337,8 +337,12 @@ pub unsafe fn write8(address: usize, value: u8) {
     };
 }
 
-/// The memory-mapped PCI configuration spaces, from the device tree's host bridges (`pci-host-ecam-generic`); none without one.
+/// The memory-mapped PCI configuration spaces, from the device tree's host bridges (`pci-host-ecam-generic`), or booted through UEFI from the MCFG; none without one.
 pub fn pci_segments() -> alloc::vec::Vec<crate::drivers::pci::PciSegment> {
+    // Booted through UEFI, the MCFG's, whose functions' BARs the firmware assigned.
+    if setup::booted_through_uefi() {
+        return crate::acpi::pci_segments();
+    }
     let Ok(tree) = setup::tree() else {
         return alloc::vec::Vec::new();
     };

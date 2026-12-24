@@ -1,10 +1,24 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The serial console on aarch64: the UART the device tree names for its standard output, or its first, at its memory-mapped registers: an Arm PL011, as QEMU's `virt` machine and Cloud Hypervisor have, or a 16550, as Firecracker has, its registers `register_shift` apart and `register_width` wide. Until one is found, and on a machine without one, what is written is dropped.
+//! The serial console on aarch64: the UART the device tree names for its standard output, or its first, or, booted through UEFI, the one ACPI's SPCR names (`set_up`), at its memory-mapped registers: an Arm PL011, as QEMU's `virt` machine and Cloud Hypervisor have, or a subset of one, as SBSA's generic UART is, or a 16550, as Firecracker has, its registers `register_shift` apart and `register_width` wide. Until one is set up, the first 8 KiB written are kept, and written once it is, as ACPI's tables are read only once the identity map is made; on a machine without one, what is written is dropped.
 
 use base_kernel_devicetree::{DeviceTree, UartKind};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+/// A console UART's kind.
+#[derive(Clone, Copy, Debug)]
+pub enum Uart {
+    /// An Arm PL011, or a subset of one, as SBSA's generic UART is, which has no line or control registers to set: whether it has them.
+    Pl011 { configurable: bool },
+    /// A 16550, its registers `1 << shift` bytes apart, and 4 bytes wide if `words`.
+    Ns16550 { shift: u8, words: bool },
+}
+
+/// What is written before a UART is set up, to be written once one is; and how much.
+const EARLY_SIZE: usize = 8 << 10;
+static EARLY: [AtomicU8; EARLY_SIZE] = [const { AtomicU8::new(0) }; EARLY_SIZE];
+static EARLY_LENGTH: AtomicUsize = AtomicUsize::new(0);
 
 /// The UART's registers; 0 before `init`, or without one.
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -50,27 +64,40 @@ pub fn init() {
     let Some(uart) = tree.console() else {
         return;
     };
-    let base = uart.region.address as usize;
-    match uart.kind {
-        UartKind::Pl011 => {
-            // SAFETY: The device tree names the PL011's registers there, which the boot tables map as device memory.
-            unsafe {
-                super::write32(base + PL011_LINE_CONTROL, 0x70);
-                super::write32(base + PL011_CONTROL, 0x301);
-            }
-            KIND.store(PL011, Ordering::Relaxed);
-        }
+    let kind = match uart.kind {
+        UartKind::Pl011 => Uart::Pl011 { configurable: true },
         UartKind::Ns16550 {
             register_shift,
             register_width,
-        } => {
-            SHIFT.store(register_shift as u8, Ordering::Relaxed);
+        } => Uart::Ns16550 {
+            shift: register_shift as u8,
+            words: register_width == 4,
+        },
+    };
+    // SAFETY: The device tree names the UART's registers there, which the boot tables map as device memory.
+    unsafe { set_up(kind, uart.region.address as usize) };
+}
+
+/// Set up the UART of kind `uart` at `base` as the console, and write what was written before it.
+///
+/// # Safety
+/// `base` must be the UART's registers, mapped as device memory; on the boot CPU alone, before any other runs.
+pub unsafe fn set_up(uart: Uart, base: usize) {
+    match uart {
+        Uart::Pl011 { configurable } => {
+            if configurable {
+                // SAFETY: Upheld by the caller: 8-bit characters through the FIFOs, and the UART, its transmitter and receiver enabled.
+                unsafe {
+                    super::write32(base + PL011_LINE_CONTROL, 0x70);
+                    super::write32(base + PL011_CONTROL, 0x301);
+                }
+            }
+            KIND.store(PL011, Ordering::Relaxed);
+        }
+        Uart::Ns16550 { shift, words } => {
+            SHIFT.store(shift, Ordering::Relaxed);
             KIND.store(
-                if register_width == 4 {
-                    NS16550_WORDS
-                } else {
-                    NS16550
-                },
+                if words { NS16550_WORDS } else { NS16550 },
                 Ordering::Relaxed,
             );
             BASE.store(base, Ordering::Relaxed);
@@ -81,6 +108,10 @@ pub fn init() {
         }
     }
     BASE.store(base, Ordering::Relaxed);
+    let early = EARLY_LENGTH.swap(0, Ordering::Relaxed);
+    for byte in &EARLY[..early] {
+        write_byte(byte.load(Ordering::Relaxed));
+    }
 }
 
 /// A 16550's register `index`, spaced and as wide as the device tree says.
@@ -113,6 +144,12 @@ fn write_register(index: usize, value: u8) {
 pub fn write_byte(byte: u8) {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 {
+        // Kept for the UART yet to be set up, by the writer holding the console.
+        let at = EARLY_LENGTH.load(Ordering::Relaxed);
+        if at < EARLY_SIZE {
+            EARLY[at].store(byte, Ordering::Relaxed);
+            EARLY_LENGTH.store(at + 1, Ordering::Relaxed);
+        }
         return;
     }
     if KIND.load(Ordering::Relaxed) == PL011 {
