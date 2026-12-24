@@ -25,7 +25,7 @@ pub use setup::{
 };
 pub use timer::{init as clock, set_deadline};
 
-/// Device vectors run from here: GICv3's first LPI, each CPU's 64 in a block of their own (`gic::device_vector`).
+/// Device vectors run from here: GICv3's first LPI, each CPU's 64 slots in a block of their own, each slot's `gic::LPIS_PER_SLOT` LPIs together (`gic::device_vector`).
 pub const FIRST_DEVICE_VECTOR: u32 = gic::FIRST_LPI;
 
 /// The generic timer's virtual counter, which rises steadily, at the same rate on every CPU, from about 0 when the machine was made: read after the instructions before, as Linux's `arch_timer_read_cntvct_el0` does, so that a time taken after an event is not read before it.
@@ -375,14 +375,16 @@ pub fn pci_segments() -> alloc::vec::Vec<crate::drivers::pci::PciSegment> {
         .collect()
 }
 
-/// Whether an MSI message can reach the CPU of `hardware_id`: through an ITS, to a CPU the kernel runs on.
+/// Whether an MSI message can reach the CPU of `hardware_id`: through an ITS, to a CPU the kernel runs on whose redistributor the ITS reaches (`gic::redistributor_of`). What it does not check, the function's device in the host's `msi-map` and a free LPI of the slot, `msi_message` fails on, its entry left masked.
 pub fn check_msi_target(hardware_id: u32) -> Result<(), &'static str> {
     its::translater().ok_or("MSI-X on aarch64 needs a GICv3 ITS, which the machine has none of")?;
-    crate::cpu::all()
+    let cpu = crate::cpu::all()
         .iter()
-        .any(|cpu| cpu.hardware_id == hardware_id)
-        .then_some(())
-        .ok_or("no CPU has the hardware ID")
+        .position(|cpu| cpu.hardware_id == hardware_id)
+        .ok_or("no CPU has the hardware ID")?;
+    gic::redistributor_of(cpu)
+        .map(|_| ())
+        .ok_or("the ITS does not reach the CPU's redistributor")
 }
 
 /// The MSI message that delivers `vector`, an LPI, to the CPU of `hardware_id`, from entry `entry` of the function `requester`: a write of the entry's number, its event, to the ITS's translation register, the ITS told first to map the event, of the device its host's `msi-map` names the function as, to the LPI, at that CPU.

@@ -557,13 +557,22 @@ pub fn functions() -> Vec<Function> {
     }
     // Otherwise the legacy ports, from bus 0, if the image has them (`pci-ports`) and the machine does: the address port keeps its enable bit only where it is.
     let reason = if segments.is_empty() {
-        "without the firmware's description of PCI's configuration space (an MCFG, or a device tree's host bridge)"
+        if cfg!(target_arch = "aarch64") {
+            "without a PCI host bridge in the device tree"
+        } else {
+            "without an MCFG"
+        }
     } else {
         "this image being built without `pci-ecam`"
     };
     #[cfg(not(pci_ports))]
     crate::kprintln!(
-        "base-kernel: no PCI devices: {reason}, and without `pci-ports`, there is no way to reach them"
+        "base-kernel: no PCI devices: {reason}, and without {}, there is no way to reach them",
+        if cfg!(target_arch = "aarch64") {
+            "legacy configuration ports, which aarch64 has none of"
+        } else {
+            "`pci-ports`"
+        }
     );
     #[cfg(pci_ports)]
     if ports_present() {

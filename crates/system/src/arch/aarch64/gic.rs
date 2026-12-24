@@ -32,8 +32,8 @@ static REDISTRIBUTOR_FRAMES: [AtomicU64; MAXIMUM_CPUS] =
     [const { AtomicU64::new(0) }; MAXIMUM_CPUS];
 static PROCESSOR_NUMBERS: [AtomicU64; MAXIMUM_CPUS] = [const { AtomicU64::new(0) }; MAXIMUM_CPUS];
 
-/// The most CPUs whose redistributors are kept, as many as the LPIs have room for (`its`): 15 bits' worth, 24576, of 256 each.
-pub const MAXIMUM_CPUS: usize = 96;
+/// The most CPUs whose redistributors are kept, as many as the LPIs have room for (`its`): 16 bits' worth, 57344, of 256 each.
+pub const MAXIMUM_CPUS: usize = 224;
 
 /// The ITS's registers, as the device tree gives them; 0 without one.
 static ITS: AtomicU64 = AtomicU64::new(0);
@@ -83,6 +83,27 @@ pub fn locate(distributor: u64, redistributors: &[(u64, u64)], its: Option<u64>)
     }
 }
 
+/// Make the GIC's registers addressable where the identity map does not reach them, as QEMU's `virt` machine's redistributors for its CPUs past the 123rd, at 256 GiB: the distributor's, 64 KiB, the ITS's, 128 KiB, and every redistributor region. Called before the GIC is set up, while the boot CPU alone runs.
+pub fn map_registers() -> Result<(), &'static str> {
+    let mut regions = [
+        (DISTRIBUTOR.load(Ordering::Relaxed), 64 << 10),
+        (ITS.load(Ordering::Relaxed), 128 << 10),
+    ]
+    .into_iter()
+    .chain(REDISTRIBUTORS.iter().map(|(address, size)| {
+        (
+            address.load(Ordering::Relaxed),
+            size.load(Ordering::Relaxed),
+        )
+    }));
+    regions.try_for_each(|(address, size)| {
+        if address == 0 || size == 0 {
+            return Ok(());
+        }
+        crate::memory::map_device(address, size)
+    })
+}
+
 fn read(address: u64) -> u32 {
     // SAFETY: The GIC's registers, which the device tree names and the identity map maps as device memory.
     unsafe { super::read32(address as usize) }
@@ -118,11 +139,12 @@ pub fn init_distributor() -> Result<(), &'static str> {
     }
     let its = ITS.load(Ordering::Relaxed);
     let kind = read(distributor + DISTRIBUTOR_TYPE as u64);
-    let lpis = kind & TYPE_LPIS != 0 && (kind >> 19) & 0x1F >= 14;
+    let id_bits = ((kind >> 19) & 0x1F) + 1;
+    let lpis = kind & TYPE_LPIS != 0 && id_bits >= 15;
     // Without it, the machine boots on, its devices' MSI-X undelivered, as before the ITS was driven.
     if its != 0
         && lpis
-        && let Err(message) = super::its::init(its)
+        && let Err(message) = super::its::init(its, id_bits)
     {
         crate::kprintln!("base-kernel: GICv3 ITS: {message}; MSI-X is not delivered");
     }
@@ -192,14 +214,22 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
     }
     write(private + SGI_ENABLE as u64, (1 << WAKE) | (1 << timer));
     let physical_lpis = read64(frame + REDISTRIBUTOR_TYPE as u64) & 1 != 0;
+    if index == MAXIMUM_CPUS {
+        crate::kprintln!(
+            "base-kernel: GICv3 ITS: CPUs from {MAXIMUM_CPUS} on are not delivered MSI-X, as the LPIs have room for {MAXIMUM_CPUS} CPUs' alone"
+        );
+    }
     if index < MAXIMUM_CPUS && physical_lpis {
-        if let Err(message) = super::its::init_cpu(frame, processor, index) {
-            crate::kprintln!(
+        // Kept only for a CPU the ITS reaches, so that no MSI-X entry is routed to one it does not (`arch::check_msi_target`).
+        match super::its::init_cpu(frame, processor, index) {
+            Ok(()) => {
+                PROCESSOR_NUMBERS[index].store(processor, Ordering::Relaxed);
+                REDISTRIBUTOR_FRAMES[index].store(frame, Ordering::Release);
+            }
+            Err(message) => crate::kprintln!(
                 "base-kernel: GICv3 ITS: CPU {index}: {message}; its MSI-X is not delivered"
-            );
+            ),
         }
-        PROCESSOR_NUMBERS[index].store(processor, Ordering::Relaxed);
-        REDISTRIBUTOR_FRAMES[index].store(frame, Ordering::Release);
     }
     // SAFETY: This CPU's interface's registers: system register access (`ICC_SRE_EL1.SRE`), every priority let through, no subpriorities, ending in two steps (`ICC_CTLR_EL1.EOImode`), and group 1 enabled.
     unsafe {

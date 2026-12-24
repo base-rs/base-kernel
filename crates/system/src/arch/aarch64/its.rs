@@ -10,7 +10,7 @@
 use crate::memory;
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
 const CONTROL: u64 = 0x0000;
@@ -46,9 +46,14 @@ const PENDING_ZEROED: u64 = 1 << 62;
 /// The redistributor's caches for its tables: inner write-back, read- and write-allocating (bits 7 to 9).
 const REDISTRIBUTOR_WRITE_BACK: u64 = 0b111 << 7;
 
-/// The LPIs' interrupt ID bits: 15, so 8192 to 32767, room for 96 CPUs' 64 slots of `gic::LPIS_PER_SLOT` each (`gic::MAXIMUM_CPUS`).
-const LPI_BITS: u32 = 15;
-const LPI_END: u32 = 1 << LPI_BITS;
+/// The LPIs' interrupt ID bits, as many as the distributor has to 16, as Linux takes: 16, LPIs 8192 to 65535, room for 224 CPUs' 64 slots of `gic::LPIS_PER_SLOT` each (`gic::MAXIMUM_CPUS`), or 15, to 32767, for 96 CPUs'. Set by `init`.
+static LPI_BITS: AtomicU32 = AtomicU32::new(0);
+const MOST_LPI_BITS: u32 = 16;
+
+/// The first interrupt ID past the LPIs.
+fn lpi_end() -> u32 {
+    1 << LPI_BITS.load(Ordering::Relaxed)
+}
 /// Each LPI's configuration: the one priority every interrupt has, bit 1, which is reserved as one, and enabled.
 const LPI_ENABLED: u8 = 0x80 | 0b10 | 1;
 
@@ -111,7 +116,10 @@ fn table(size: usize, align: usize) -> Result<u64, &'static str> {
 }
 
 /// Set up the ITS at `base`, on the boot CPU, after the distributor and before any CPU's redistributor: its device and collection tables, its command queue, and the LPIs' configuration table; and enable it. Without one, MSI-X is not delivered.
-pub fn init(base: u64) -> Result<(), &'static str> {
+///
+/// `id_bits` is how many bits of interrupt ID the distributor has (`GICD_TYPER.IDbits`, plus one), at least 15.
+pub fn init(base: u64, id_bits: u32) -> Result<(), &'static str> {
+    LPI_BITS.store(id_bits.min(MOST_LPI_BITS), Ordering::Relaxed);
     let kind = read64(base + TYPE);
     let device_bits = ((kind >> 13) & 0x1F) + 1;
     for index in 0..8 {
@@ -155,7 +163,7 @@ pub fn init(base: u64) -> Result<(), &'static str> {
         VALID | INNER_WRITE_BACK | queue | INNER_SHAREABLE | (QUEUE_SIZE / 4096 - 1) as u64,
     );
     write64(base + COMMAND_WRITE, 0);
-    let properties = table((LPI_END - super::gic::FIRST_LPI) as usize, 4096)?;
+    let properties = table((lpi_end() - super::gic::FIRST_LPI) as usize, 4096)?;
     PROPERTIES.store(properties, Ordering::Relaxed);
     *COMMANDS.lock() = Some(Commands {
         queue,
@@ -170,17 +178,24 @@ pub fn init(base: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Enable LPIs at this CPU's redistributor, at `frame`, of processor number `processor`, and make the CPU, entry `index`, the ITS's collection `index`.
+/// Enable LPIs at this CPU's redistributor, at `frame`, of processor number `processor`, and make the CPU, entry `index`, the ITS's collection `index`: an error if its slots' LPIs lie past the LPIs the distributor has.
 pub fn init_cpu(frame: u64, processor: u64, index: usize) -> Result<(), &'static str> {
     let properties = PROPERTIES.load(Ordering::Relaxed);
     if properties == 0 {
         return Ok(());
     }
+    let last = super::gic::device_vector(index, crate::interrupt::DEVICE_VECTORS - 1);
+    if last + super::gic::LPIS_PER_SLOT > lpi_end() {
+        return Err("the CPU's LPIs lie past those the distributor has");
+    }
     write64(
         frame + PROPERTIES_BASE,
-        properties | INNER_SHAREABLE | REDISTRIBUTOR_WRITE_BACK | u64::from(LPI_BITS - 1),
+        properties
+            | INNER_SHAREABLE
+            | REDISTRIBUTOR_WRITE_BACK
+            | u64::from(LPI_BITS.load(Ordering::Relaxed) - 1),
     );
-    let pending = table((LPI_END / 8) as usize, 64 << 10)?;
+    let pending = table((lpi_end() / 8) as usize, 64 << 10)?;
     write64(
         frame + PENDING_BASE,
         PENDING_ZEROED | pending | INNER_SHAREABLE | REDISTRIBUTOR_WRITE_BACK,
@@ -236,7 +251,7 @@ pub fn map(
     frame: u64,
     processor: u64,
 ) -> Result<(), &'static str> {
-    if vector < super::gic::FIRST_LPI || vector + super::gic::LPIS_PER_SLOT > LPI_END {
+    if vector < super::gic::FIRST_LPI || vector + super::gic::LPIS_PER_SLOT > lpi_end() {
         return Err("no LPI for the vector");
     }
     let mut commands = COMMANDS.lock();

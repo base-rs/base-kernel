@@ -134,8 +134,9 @@ pub unsafe fn boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
     })
 }
 
-/// Set up the GIC: its distributor and ITS, and the boot CPU's redistributor and interface.
+/// Set up the GIC: its registers mapped, its distributor and ITS, and the boot CPU's redistributor and interface.
 pub fn start_interrupts() -> Result<(), &'static str> {
+    gic::map_registers()?;
     gic::init_distributor()?;
     gic::init_cpu(0)
 }
