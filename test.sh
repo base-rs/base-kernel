@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, profile one under load, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and by hand, with and without IPv4 built in, and, given the tap device, ping the network example and send UDP bursts from it: test.sh [--release]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, profile one under load, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and by hand, with and without IPv4 built in, and, given the tap device, ping the network example and send UDP bursts from it; and boot the examples and conformance suites built for aarch64 (`aarch64_check`), which `--aarch64` runs alone: test.sh [--release] [--aarch64]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -417,6 +417,38 @@ image_check() {
 	rm -rf "$directory"
 }
 
+# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, and every conformance case on 2 CPUs.
+aarch64_check() {
+	if ! command -v qemu-system-aarch64 >/dev/null; then
+		echo "skip aarch64: no qemu-system-aarch64"
+		return
+	fi
+	if [ ! -d "$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-hermit" ]; then
+		echo "skip aarch64: no standard library for aarch64-unknown-hermit (rust-std-hermit)"
+		return
+	fi
+	local check status cpus example output actual
+	for check in "0 1 hello" "0 4 threads" "70 2 overflow"; do
+		read -r status cpus example <<<"$check"
+		output=$(BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_PARAMETERS="env=GREETING=hello" timeout 300 \
+			cargo run -q ${PROFILE:-} --target aarch64-unknown-hermit -p base-kernel-system --example "$example" 2>&1)
+		actual=$?
+		if [ "$actual" -eq "$status" ] && { [ "$example" != overflow ] || grep -q "a thread overflowed its stack" <<<"$output"; }; then
+			echo "ok   aarch64: $example on $cpus CPUs: status $actual"
+		else
+			echo "FAIL aarch64: $example on $cpus CPUs: status $actual, expected $status"
+			echo "$output" | tail -20 | sed 's/^/     /'
+			failures=$((failures + 1))
+		fi
+	done
+	if BASE_KERNEL_TARGET=aarch64-unknown-hermit BASE_KERNEL_CPUS=2 CONFORMANCE_TIMEOUT=180 ./conformance.sh ${PROFILE:-} >/dev/null 2>&1; then
+		echo "ok   aarch64: conformance on 2 CPUs"
+	else
+		echo "FAIL aarch64: conformance on 2 CPUs (BASE_KERNEL_TARGET=aarch64-unknown-hermit BASE_KERNEL_CPUS=2 ./conformance.sh ${PROFILE:-})"
+		failures=$((failures + 1))
+	fi
+}
+
 # profile_check: profile the bench example under load, on QEMU's user-mode network, through its HTTP port, built with frame pointers, in a target directory of its own, as its flags differ: each CPU's performance counter must sample, by non-maskable interrupts, none of them stray, some samples with their callers, and the samples be named with the program's ELF, where llvm-symbolizer is found; skipped where the CPU, as KVM gives it, has no counter the profiler uses.
 profile_check() {
 	local log profile target="${CARGO_TARGET_DIR:-target}/frame-pointers"
@@ -487,7 +519,18 @@ LOAD
 	rm -f "$log" "$profile"
 }
 
-PROFILE="${1:-}"
+PROFILE=""
+AARCH64_ONLY=""
+for argument in "$@"; do
+	case "$argument" in
+	--release) PROFILE=--release ;;
+	--aarch64) AARCH64_ONLY=1 ;;
+	*)
+		echo "test.sh: unknown argument $argument" >&2
+		exit 2
+		;;
+	esac
+done
 # Frame pointers, for the profiler's stacks: added to the hermit target's flags (.cargo/config.toml), which cargo keeps.
 FRAME_POINTERS="-C force-frame-pointers=yes"
 # Each check says which image it builds; one given from outside would build some of them differently from the rest.
@@ -497,6 +540,12 @@ ADDRESS="${BASE_KERNEL_TEST_ADDRESS:-10.77.0.2}"
 HOST_ADDRESS="${BASE_KERNEL_TEST_HOST_ADDRESS:-10.77.0.1}"
 # An address on the tap's network with no host.
 ABSENT_ADDRESS="${BASE_KERNEL_TEST_ABSENT_ADDRESS:-10.77.0.99}"
+
+if [ -n "$AARCH64_ONLY" ]; then
+	aarch64_check
+	[ "$failures" -eq 0 ]
+	exit
+fi
 
 # The protocols, on the host.
 if cargo test -q -p base-kernel-net >/dev/null 2>&1; then
@@ -552,6 +601,7 @@ monitor_check Firecracker firecracker BASE_KERNEL_FIRECRACKER
 image_check
 uefi_check
 gce_check
+aarch64_check
 if ip link show "$TAP" >/dev/null 2>&1; then
 	for cpus in 1 4; do
 		network_check "$cpus"
