@@ -5,3 +5,8 @@ boot = "run --target x86_64-unknown-hermit"
 [target.x86_64-unknown-hermit]
 rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--image-base=0x200000"]
 runner = "crates/system/run.sh"
+
+# aarch64's images, linked at 0 as static position-independent executables by the script that puts the Linux arm64 Image header first, so that they can be flattened to an Image that monitors place anywhere in RAM (`crates/system/src/arch/aarch64/link.ld`); the path is the workspace's, from which cargo runs the linker.
+[target.aarch64-unknown-hermit]
+rustflags = ["-C", "link-arg=-Tcrates/system/src/arch/aarch64/link.ld"]
+runner = "crates/system/run.sh"

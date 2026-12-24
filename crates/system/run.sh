@@ -26,6 +26,30 @@ if [ "$vmm" != qemu ] && [ -z "${BASE_KERNEL_TAP:-}" ] && [ -n "${BASE_KERNEL_US
 	echo "base-kernel: $vmm has no user-mode network; use BASE_KERNEL_TAP" >&2
 	exit 125
 fi
+# An aarch64 image (its ELF machine, at byte 18, is 183, EM_AARCH64): flattened to a Linux arm64 Image (BASE_KERNEL_OBJCOPY, or `llvm-objcopy`, or the toolchain's), which QEMU's `virt` machine boots with a GICv3, under KVM on an aarch64 host and emulated elsewhere; the machine has no debug exit device, so the status is the one the console says. Without a network device, which is still to come: rather than QEMU's default, whose option ROM a QEMU installed without its recommended packages lacks. Cloud Hypervisor and Firecracker, which boot the same Image on an aarch64 host, are still to come.
+if [ "$(od -An -tu2 -j18 -N2 "$image" | tr -d ' ')" = 183 ]; then
+	if [ "$vmm" != qemu ]; then
+		echo "base-kernel: aarch64 images boot under QEMU alone so far" >&2
+		exit 125
+	fi
+	flat=$(mktemp)
+	output=$(mktemp)
+	trap 'rm -f "$flat" "$output"' EXIT
+	# The toolchain's own, from rustup's `llvm-tools`, where there is no `llvm-objcopy` on the PATH.
+	objcopy="${BASE_KERNEL_OBJCOPY:-$(command -v llvm-objcopy || echo "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy")}"
+	"$objcopy" -O binary "$image" "$flat" || exit 125
+	if [ "$(uname -m)" = aarch64 ] && [ -w /dev/kvm ]; then
+		accelerator=(-accel kvm -cpu host)
+	else
+		accelerator=(-accel tcg -cpu max)
+	fi
+	qemu-system-aarch64 \
+		-machine virt,gic-version=3 "${accelerator[@]}" \
+		-smp "$cpus" -m "${BASE_KERNEL_MEMORY:-512M}" \
+		-display none -serial stdio -no-reboot -nic none \
+		-kernel "$flat" -append "${BASE_KERNEL_PARAMETERS:-} -- $*" | tee "$output"
+	report_status "$output" QEMU
+fi
 # Cloud Hypervisor (BASE_KERNEL_VMM=cloud-hypervisor, its binary BASE_KERNEL_CLOUD_HYPERVISOR or `cloud-hypervisor`): the same PVH image, with its virtio-net device on BASE_KERNEL_TAP; it has no debug exit device and no user-mode network, so the status is the one the kernel prints as it exits.
 if [ "$vmm" = cloud-hypervisor ]; then
 	network=()

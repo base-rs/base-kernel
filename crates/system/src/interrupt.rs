@@ -11,8 +11,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-/// Device vectors run from here, after the APIC's own vectors.
-pub const FIRST_DEVICE_VECTOR: u8 = 0x50;
 /// One bit each in `Cpu::interrupts`.
 pub const DEVICE_VECTORS: usize = 64;
 
@@ -20,8 +18,9 @@ pub const DEVICE_VECTORS: usize = 64;
 pub struct Registration {
     cpu: usize,
     slot: usize,
-    pub vector: u8,
-    pub apic_id: u32,
+    pub vector: u32,
+    /// The CPU's identity to the interrupt controller (`cpu::Cpu::hardware_id`).
+    pub hardware_id: u32,
 }
 
 /// What a device vector does.
@@ -61,8 +60,8 @@ fn allocate(index: usize, target: Target) -> Option<Registration> {
     Some(Registration {
         cpu: index,
         slot,
-        vector: FIRST_DEVICE_VECTOR + slot as u8,
-        apic_id: cpu.apic_id,
+        vector: crate::arch::device_vector(index, slot),
+        hardware_id: cpu.hardware_id,
     })
 }
 
@@ -105,9 +104,7 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
     for handler in handlers {
         handler();
     }
-    for _ in 0..late.count_ones() {
-        crate::arch::apic::end_of_interrupt();
-    }
+    crate::arch::end_late_interrupts(late);
     for thread in &threads {
         scheduler::unpark(thread);
     }

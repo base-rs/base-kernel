@@ -36,8 +36,8 @@ fn main() -> std::io::Result<()> {
                     while start.elapsed() < Duration::from_millis(1) {
                         std::hint::spin_loop();
                     }
-                    // The x2APIC ID of the CPU running this task.
-                    std::arch::x86_64::__cpuid_count(0xB, 0).edx
+                    // The hardware ID of the CPU running this task: its x2APIC ID, or its MPIDR's affinity fields.
+                    base_kernel_system::arch::hardware_id()
                 })
                 .expect("spawn")
         })

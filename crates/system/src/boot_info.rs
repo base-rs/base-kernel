@@ -1,10 +1,12 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The PVH start information (`hvm_start_info`, Xen's `arch-x86/hvm/start_info.h`): the memory map and command line.
+//! What booting says of the machine (`BootInfo`): its memory map and command line, and on x86_64 where the ACPI tables are; read from the PVH start information (`hvm_start_info`, Xen's `arch-x86/hvm/start_info.h`) on x86_64, and from the device tree on aarch64 (`arch::boot_info`).
 
+#[cfg(target_arch = "x86_64")]
 const MAGIC: u32 = 0x336E_C578;
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 struct StartInfo {
     magic: u32,
@@ -30,7 +32,19 @@ pub struct MemoryRegion {
 }
 
 impl MemoryRegion {
+    /// Usable RAM, E820's kind 1.
     pub const RAM: u32 = 1;
+    /// RAM the kernel must leave as it is, as the device tree's `/memreserve/` entries and `/reserved-memory` nodes, and the device tree itself, are: mapped as RAM, but not allocated from. Not one of E820's kinds.
+    pub const RESERVED_RAM: u32 = 0x1000;
+
+    pub const fn new(address: u64, size: u64, kind: u32) -> Self {
+        Self {
+            address,
+            size,
+            kind,
+            reserved: 0,
+        }
+    }
 
     pub fn end(&self) -> u64 {
         self.address.saturating_add(self.size)
@@ -47,6 +61,7 @@ pub struct BootInfo {
 ///
 /// # Safety
 /// `address` must be the start information passed by a PVH boot, in identity-mapped memory that remains intact.
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn read(address: usize) -> Result<BootInfo, &'static str> {
     // SAFETY: Upheld by the caller.
     let info = unsafe { &*(address as *const StartInfo) };

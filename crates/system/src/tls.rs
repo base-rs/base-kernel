@@ -1,16 +1,18 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Thread-local storage for the standard library's thread-locals (static executable, initial-exec model, x86-64 variant II).
+//! Thread-local storage for the standard library's thread-locals (static executable, initial-exec model).
 //!
-//! A thread's TLS block lies immediately below its thread pointer, which the FS base holds. The thread pointer addresses a control block whose first word points to itself. The block starts as a copy of the image's TLS template: its initialized data, then zeros.
+//! On x86_64 (variant II), a thread's TLS block lies immediately below its thread pointer, which the FS base holds, and the thread pointer addresses a control block whose first word points to itself. On aarch64 (variant I), the thread pointer, `TPIDR_EL0`, addresses a control block of 16 bytes, and the TLS block follows it, at the next multiple of its alignment. Either way, the block starts as a copy of the image's TLS template: its initialized data, then zeros.
 
 use crate::memory;
 use core::alloc::Layout;
 use core::ptr;
 
+#[cfg(target_arch = "x86_64")]
 const PT_TLS: u32 = 7;
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 struct ElfHeader {
     ident: [u8; 16],
@@ -26,6 +28,7 @@ struct ElfHeader {
     program_header_count: u16,
 }
 
+#[cfg(target_arch = "x86_64")]
 #[repr(C)]
 struct ProgramHeader {
     kind: u32,
@@ -52,6 +55,7 @@ static TEMPLATE: crate::BootCell<Option<Template>> = crate::BootCell::new(None);
 ///
 /// # Safety
 /// Call once, on the boot CPU, before any thread's TLS is created.
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn init() {
     unsafe extern "C" {
         static __ehdr_start: ElfHeader;
@@ -76,6 +80,32 @@ pub unsafe fn init() {
     }
 }
 
+/// Find the image's TLS template where its linker script says (`arch/aarch64/link.ld`), as the Image holds no program headers.
+///
+/// # Safety
+/// As for x86_64's.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn init() {
+    unsafe extern "C" {
+        static __tdata_start: u8;
+        static __tdata_end: u8;
+        static __tbss_end: u8;
+        static __tls_alignment: u64;
+    }
+    // SAFETY: The linker script defines the symbols, and writes the alignment.
+    unsafe {
+        let start = (&raw const __tdata_start) as u64;
+        let file_size = (&raw const __tdata_end) as usize - start as usize;
+        let memory_size = (&raw const __tbss_end) as usize - start as usize;
+        *TEMPLATE.get() = (memory_size > 0).then(|| Template {
+            address: start,
+            file_size,
+            memory_size,
+            align: (__tls_alignment as usize).max(1),
+        });
+    }
+}
+
 /// A thread's TLS block and control block.
 pub struct ThreadLocals {
     allocation: *mut u8,
@@ -85,6 +115,7 @@ pub struct ThreadLocals {
 
 impl ThreadLocals {
     /// Allocate a thread's TLS from the template.
+    #[cfg(target_arch = "x86_64")]
     pub fn new() -> Option<Self> {
         // SAFETY: `init` ran before any thread starts.
         let template = unsafe { *TEMPLATE.get() }.unwrap_or(Template {
@@ -106,7 +137,10 @@ impl ThreadLocals {
         // SAFETY: The allocation holds the block and the control block; the template is in the image.
         unsafe {
             let block = allocation.add(block_size.next_multiple_of(16) - block_size);
-            ptr::copy_nonoverlapping(template.address as *const u8, block, template.file_size);
+            // Not from a null address, even for none, which the copy does not allow.
+            if template.file_size > 0 {
+                ptr::copy_nonoverlapping(template.address as *const u8, block, template.file_size);
+            }
             ptr::write_bytes(
                 block.add(template.file_size),
                 0,
@@ -123,13 +157,51 @@ impl ThreadLocals {
         }
     }
 
+    /// Allocate a thread's TLS from the template: the control block, 16 bytes, at the thread pointer, then the block, at the next multiple of the template's alignment, where the linker addresses thread-locals from the thread pointer.
+    #[cfg(target_arch = "aarch64")]
+    pub fn new() -> Option<Self> {
+        // SAFETY: `init` ran before any thread starts.
+        let template = unsafe { *TEMPLATE.get() }.unwrap_or(Template {
+            address: 0,
+            file_size: 0,
+            memory_size: 0,
+            align: 1,
+        });
+        let offset = 16usize.next_multiple_of(template.align);
+        let layout =
+            Layout::from_size_align(offset + template.memory_size, template.align.max(16)).ok()?;
+        let allocation = memory::allocate(layout);
+        if allocation.is_null() {
+            return None;
+        }
+        // SAFETY: The allocation holds the control block and the block; the template is in the image.
+        unsafe {
+            ptr::write_bytes(allocation, 0, offset);
+            let block = allocation.add(offset);
+            // Not from a null address, even for none, which the copy does not allow.
+            if template.file_size > 0 {
+                ptr::copy_nonoverlapping(template.address as *const u8, block, template.file_size);
+            }
+            ptr::write_bytes(
+                block.add(template.file_size),
+                0,
+                template.memory_size - template.file_size,
+            );
+        }
+        Some(Self {
+            allocation,
+            layout,
+            thread_pointer: allocation as u64,
+        })
+    }
+
     /// Make these the running thread's thread-locals.
     ///
     /// # Safety
     /// They must outlive the thread's use of them.
     pub unsafe fn activate(&self) {
         // SAFETY: Upheld by the caller.
-        unsafe { crate::arch::set_fs_base(self.thread_pointer) };
+        unsafe { crate::arch::set_thread_pointer(self.thread_pointer) };
     }
 }
 

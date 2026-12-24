@@ -5,6 +5,7 @@
 //!
 //! A legacy device offers only 32 feature bits, so never `VERSION_1`, and has no `FEATURES_OK` step; fixes each queue's size itself; takes each queue as one region, at a page number, laid out as `Queue` lays out every queue; and is notified by writing the queue's index to an I/O port.
 
+#[cfg(virtio_legacy)]
 use crate::arch::{inb, inl, inw, outb, outl, outw};
 use crate::drivers::pci::{self, Function, Msix};
 use crate::drivers::virtio::queue::Notify;
@@ -32,17 +33,28 @@ const QUEUE_DRIVER: u64 = 0x28;
 const QUEUE_DEVICE: u64 = 0x30;
 
 // Offsets of a legacy device's registers in its I/O BAR; its device-specific configuration follows the MSI-X vectors, MSI-X being enabled.
+#[cfg(virtio_legacy)]
 const LEGACY_DEVICE_FEATURES: u16 = 0;
+#[cfg(virtio_legacy)]
 const LEGACY_DRIVER_FEATURES: u16 = 4;
+#[cfg(virtio_legacy)]
 const LEGACY_QUEUE_PAGE: u16 = 8;
+#[cfg(virtio_legacy)]
 const LEGACY_QUEUE_SIZE: u16 = 12;
+#[cfg(virtio_legacy)]
 const LEGACY_QUEUE_SELECT: u16 = 14;
+#[cfg(virtio_legacy)]
 const LEGACY_QUEUE_NOTIFY: u16 = 16;
+#[cfg(virtio_legacy)]
 const LEGACY_DEVICE_STATUS: u16 = 18;
+#[cfg(virtio_legacy)]
 const LEGACY_CONFIG_VECTOR: u16 = 20;
+#[cfg(virtio_legacy)]
 const LEGACY_QUEUE_VECTOR: u16 = 22;
+#[cfg(virtio_legacy)]
 const LEGACY_DEVICE_CONFIG: u16 = 24;
 /// The page size a legacy device's queue addresses count in.
+#[cfg(virtio_legacy)]
 const LEGACY_PAGE_SHIFT: u32 = 12;
 
 pub const STATUS_ACKNOWLEDGE: u8 = 1;
@@ -64,9 +76,8 @@ enum Registers {
         notify_multiplier: u32,
         device: u64,
     },
-    Legacy {
-        base: u16,
-    },
+    #[cfg(virtio_legacy)]
+    Legacy { base: u16 },
 }
 
 /// A device's registers and its MSI-X table.
@@ -137,6 +148,17 @@ fn modern(function: &Function) -> Option<Registers> {
     })
 }
 
+/// A legacy device's registers, at I/O port `base`, if the image drives legacy devices (`virtio-legacy`).
+fn legacy(base: u16) -> Result<Registers, &'static str> {
+    #[cfg(virtio_legacy)]
+    return Ok(Registers::Legacy { base });
+    #[cfg(not(virtio_legacy))]
+    {
+        let _ = base;
+        Err("the device is legacy, and this image was built without `virtio-legacy`")
+    }
+}
+
 impl Transport {
     /// Locate a virtio device's registers, modern or else legacy, and its MSI-X table, and map them.
     pub fn new(function: Function) -> Result<Self, &'static str> {
@@ -145,12 +167,8 @@ impl Transport {
             && let Some(registers) = modern(&function)
         {
             registers
-        } else if cfg!(feature = "virtio-legacy")
-            && let Some(base) = function.io_bar(0)
-        {
-            Registers::Legacy { base }
-        } else if !cfg!(feature = "virtio-legacy") && function.io_bar(0).is_some() {
-            return Err("the device is legacy, and this image was built without `virtio-legacy`");
+        } else if let Some(base) = function.io_bar(0) {
+            legacy(base)?
         } else if !cfg!(feature = "virtio-modern")
             && function
                 .capabilities(pci::CAPABILITY_VENDOR)
@@ -174,13 +192,17 @@ impl Transport {
 
     /// Whether the device is driven through its legacy interface.
     pub fn is_legacy(&self) -> bool {
-        matches!(self.registers, Registers::Legacy { .. })
+        #[cfg(virtio_legacy)]
+        return matches!(self.registers, Registers::Legacy { .. });
+        #[cfg(not(virtio_legacy))]
+        false
     }
 
     pub fn status(&self) -> u8 {
         match self.registers {
             // SAFETY: The common configuration was mapped in `new`.
             Registers::Modern { common, .. } => unsafe { read(common + DEVICE_STATUS) },
+            #[cfg(virtio_legacy)]
             Registers::Legacy { base } => inb(base + LEGACY_DEVICE_STATUS),
         }
     }
@@ -189,6 +211,7 @@ impl Transport {
         match self.registers {
             // SAFETY: As above.
             Registers::Modern { common, .. } => unsafe { write(common + DEVICE_STATUS, status) },
+            #[cfg(virtio_legacy)]
             Registers::Legacy { base } => outb(base + LEGACY_DEVICE_STATUS, status),
         }
     }
@@ -211,6 +234,7 @@ impl Transport {
                 let high: u32 = read(common + DEVICE_FEATURE);
                 u64::from(low) | (u64::from(high) << 32)
             },
+            #[cfg(virtio_legacy)]
             Registers::Legacy { base } => u64::from(inl(base + LEGACY_DEVICE_FEATURES)),
         }
     }
@@ -224,6 +248,7 @@ impl Transport {
                 write(common + DRIVER_FEATURE_SELECT, 1u32);
                 write(common + DRIVER_FEATURE, (features >> 32) as u32);
             },
+            #[cfg(virtio_legacy)]
             Registers::Legacy { base } => outl(base + LEGACY_DRIVER_FEATURES, features as u32),
         }
     }
@@ -254,6 +279,7 @@ impl Transport {
                 // SAFETY: As above. Configuration changes are not handled, so they raise no interrupt.
                 unsafe { write(common + CONFIG_MSIX_VECTOR, NO_VECTOR) };
             }
+            #[cfg(virtio_legacy)]
             Registers::Legacy { base } => {
                 self.set_driver_features(features);
                 outw(base + LEGACY_CONFIG_VECTOR, NO_VECTOR);
@@ -270,6 +296,7 @@ impl Transport {
                 write(common + QUEUE_SELECT, index);
                 read(common + QUEUE_SIZE)
             },
+            #[cfg(virtio_legacy)]
             Registers::Legacy { base } => {
                 outw(base + LEGACY_QUEUE_SELECT, index);
                 inw(base + LEGACY_QUEUE_SIZE)
@@ -312,6 +339,7 @@ impl Transport {
                     ))
                 }
             }
+            #[cfg(virtio_legacy)]
             Registers::Legacy { base } => {
                 outw(base + LEGACY_QUEUE_SELECT, index);
                 outw(base + LEGACY_QUEUE_VECTOR, vector);
@@ -340,6 +368,7 @@ impl Transport {
         match self.registers {
             // SAFETY: The device configuration was mapped in `new`.
             Registers::Modern { device, .. } => unsafe { read(device + u64::from(offset)) },
+            #[cfg(virtio_legacy)]
             Registers::Legacy { base } => inb(base + LEGACY_DEVICE_CONFIG + offset),
         }
     }
@@ -349,6 +378,7 @@ impl Transport {
         match self.registers {
             // SAFETY: As above.
             Registers::Modern { device, .. } => unsafe { read(device + u64::from(offset)) },
+            #[cfg(virtio_legacy)]
             Registers::Legacy { base } => inw(base + LEGACY_DEVICE_CONFIG + offset),
         }
     }
@@ -359,7 +389,7 @@ impl Transport {
     }
 
     /// Deliver MSI-X entry `entry` as `vector` to the CPU with this APIC ID, and unmask it.
-    pub fn route(&self, entry: u16, apic_id: u32, vector: u8) -> Result<(), &'static str> {
-        self.msix.route(entry, apic_id, vector)
+    pub fn route(&self, entry: u16, hardware_id: u32, vector: u32) -> Result<(), &'static str> {
+        self.msix.route(entry, hardware_id, vector)
     }
 }

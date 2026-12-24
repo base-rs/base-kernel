@@ -258,7 +258,7 @@ impl ResolverNetwork for KernelNetwork<'_> {
     }
 
     fn random(&self) -> u64 {
-        arch::rdrand().unwrap_or_else(|| time::monotonic_nanoseconds().rotate_left(29))
+        arch::random().unwrap_or_else(|| time::monotonic_nanoseconds().rotate_left(29))
     }
 
     fn name_servers(&self) -> Vec<IpAddr> {

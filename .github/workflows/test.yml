@@ -83,6 +83,32 @@ jobs:
       - name: Boot the examples and check their results
         run: ./test.sh --release
 
+  kernel-aarch64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: clippy, llvm-tools
+          cache-shared-key: kernel-aarch64-v1
+      - name: Install Hermit's prebuilt standard library for the pinned toolchain, for aarch64
+        run: |
+          version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          curl --fail --location --silent --show-error \
+            "https://github.com/hermit-os/rust-std-hermit/releases/download/$version/rust-std-$version-aarch64-unknown-hermit.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          # The script takes no arguments: it installs the toolchain with rustup and the library into its sysroot.
+          "$RUNNER_TEMP/rust-std-$version-aarch64-unknown-hermit/install.sh"
+      - name: Install QEMU for aarch64, which emulates it on the runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-arm
+      - run: cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked -- -D warnings
+      - name: Check an image without a network driver
+        run: cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features ipv4 -- -D warnings
+      - name: Boot the examples and conformance suites built for aarch64, emulated
+        run: ./test.sh --release --aarch64
+
   minimum-rust:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -140,7 +166,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, kernel, minimum-rust, license, releases]
+    needs: [test, kernel, kernel-aarch64, minimum-rust, license, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

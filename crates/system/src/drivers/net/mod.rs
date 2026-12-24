@@ -263,8 +263,8 @@ impl QueuePair {
     }
 
     /// Route the pair's interrupts to `vector` on the CPU with this APIC ID.
-    pub fn route_interrupts(&self, apic_id: u32, vector: u8) -> Result<(), &'static str> {
-        each!(self, pair => pair.route_interrupts(apic_id, vector))
+    pub fn route_interrupts(&self, hardware_id: u32, vector: u32) -> Result<(), &'static str> {
+        each!(self, pair => pair.route_interrupts(hardware_id, vector))
     }
 
     /// Hand up to `limit` received frames to `handle`, with whether their TCP or UDP checksums need no verifying, and a transmitter for any answers; and return the receive buffers to the device. Returns how many frames were received.

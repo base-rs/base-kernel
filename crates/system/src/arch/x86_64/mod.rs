@@ -8,8 +8,119 @@ mod boot;
 pub mod exceptions;
 pub mod gdt;
 pub mod ioapic;
+pub mod kvmclock;
+pub mod paging;
+pub mod serial;
+
+const DEBUG_EXIT_PORT: u16 = 0xF4;
+const I8042_COMMAND: u16 = 0x64;
+const I8042_RESET: u8 = 0xFE;
+
+/// Copy `count` bytes from `source` to `destination`, first to last.
+///
+/// # Safety
+/// Both ranges must be valid for `count` bytes, and the destination must not start inside the source after its start.
+#[inline(always)]
+pub unsafe fn copy_forward(destination: *mut u8, source: *const u8, count: usize) {
+    // SAFETY: Upheld by the caller.
+    unsafe {
+        asm!("rep movsb", inout("rcx") count => _, inout("rdi") destination => _, inout("rsi") source => _, options(nostack, preserves_flags));
+    }
+}
+
+/// Copy `count` bytes, at least one, from `source` to `destination`, last to first, for a destination that starts inside the source.
+///
+/// # Safety
+/// Both ranges must be valid for `count` bytes, and `count` nonzero.
+#[inline(always)]
+pub unsafe fn copy_backward(destination: *mut u8, source: *const u8, count: usize) {
+    // SAFETY: Upheld by the caller; the direction flag is clear again after.
+    unsafe {
+        asm!(
+            "std",
+            "rep movsb",
+            "cld",
+            inout("rcx") count => _,
+            inout("rdi") destination.add(count - 1) => _,
+            inout("rsi") source.add(count - 1) => _,
+            options(nostack),
+        );
+    }
+}
+
+/// Set `count` bytes at `destination` to `value`.
+///
+/// # Safety
+/// The range must be valid for `count` bytes.
+#[inline(always)]
+pub unsafe fn fill(destination: *mut u8, value: u8, count: usize) {
+    // SAFETY: Upheld by the caller.
+    unsafe {
+        asm!("rep stosb", inout("rcx") count => _, inout("rdi") destination => _, in("al") value, options(nostack, preserves_flags));
+    }
+}
+
+/// This CPU's x2APIC ID, from CPUID's leaf 0xB, which every CPU with an x2APIC, as the kernel requires, has.
+#[inline]
+pub fn hardware_id() -> u32 {
+    cpuid(0xB, 0).edx
+}
+
+/// The memory-mapped PCI configuration spaces, from ACPI's MCFG; none without one.
+pub fn pci_segments() -> alloc::vec::Vec<crate::drivers::pci::PciSegment> {
+    crate::acpi::pci_segments()
+}
+
+/// The MSI message, its address and data, that delivers `vector` to the CPU of x2APIC ID `hardware_id`: the local APIC's address range, in physical destination mode, which reaches IDs to 255 without interrupt remapping.
+pub fn msi_message(hardware_id: u32, vector: u32) -> Result<(u64, u32), &'static str> {
+    if hardware_id > 0xFF {
+        return Err("MSI-X cannot address APIC IDs above 255 without interrupt remapping");
+    }
+    Ok((u64::from(0xFEE0_0000u32 | (hardware_id << 12)), vector))
+}
+
+/// Report the program's exit `status` to QEMU's `isa-debug-exit` device, which ends QEMU with `2 × (status + 1) + 1`; to nothing, without it.
+pub fn report_exit(status: i32) {
+    outl(DEBUG_EXIT_PORT, (status as u32).wrapping_add(1));
+}
+
+/// Enter ACPI soft-off, if the machine has it.
+pub fn power_off() {
+    crate::power::off();
+}
+
+pub use apic::{send_wake, set_deadline};
+
+/// Device vectors run from here, after the APIC's own (`apic::TIMER_VECTOR`, `WAKE_VECTOR`).
+const FIRST_DEVICE_VECTOR: u32 = 0x50;
+
+/// The vector of device slot `slot` on CPU `cpu`: each CPU's vectors are its own, so every CPU's slots are the same vectors.
+#[inline]
+pub const fn device_vector(cpu: usize, slot: usize) -> u32 {
+    let _ = cpu;
+    FIRST_DEVICE_VECTOR + slot as u32
+}
+
+/// Acknowledge the device interrupts of this CPU's slots in `slots`, one bit each, which their stubs left in service, for handlers that have now run (`interrupt::dispatch`): the local APIC's acknowledges the highest in service, which, as handlers run in order of priority, highest first, is the next of them, so one acknowledgement each is all it takes.
+#[inline]
+pub fn end_late_interrupts(slots: u64) {
+    for _ in 0..slots.count_ones() {
+        apic::end_of_interrupt();
+    }
+}
+
+/// Reset the machine through the keyboard controller's pulse of the reset line, which Firecracker stops on.
+pub fn reset() {
+    outb(I8042_COMMAND, I8042_RESET);
+}
+mod setup;
 pub mod smp;
 pub mod switch;
+
+pub use kvmclock::init as clock;
+pub use setup::{
+    boot_info, cpus, prepare, prepare_application_processor, start_interrupts, start_platform,
+};
 
 use core::arch::asm;
 
@@ -99,6 +210,12 @@ pub fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+/// A counter that rises steadily, at the same rate on every CPU: the time-stamp counter, which kvmclock converts to time.
+#[inline]
+pub fn counter() -> u64 {
+    rdtsc()
+}
+
 pub struct Cpuid {
     pub eax: u32,
     pub ebx: u32,
@@ -127,13 +244,8 @@ pub fn thread_bits() -> Option<u32> {
     ((level.ecx >> 8) & 0xFF == 1).then_some(level.eax & 0x1F)
 }
 
-/// Whether the processor supports 1 GiB pages.
-pub fn has_gigabyte_pages() -> bool {
-    cpuid(0x8000_0001, 0).edx & (1 << 26) != 0
-}
-
 /// A random 64-bit value from the processor's random number generator.
-pub fn rdrand() -> Option<u64> {
+pub fn random() -> Option<u64> {
     for _ in 0..10 {
         let mut value = 0;
         // SAFETY: The target enables `rdrand`; the hypervisor exposes it with `-cpu host`.
@@ -142,13 +254,6 @@ pub fn rdrand() -> Option<u64> {
         }
     }
     None
-}
-
-/// # Safety
-/// `pml4` must be the physical address of a valid level-4 page table mapping the running code and data.
-pub unsafe fn load_page_table(pml4: u64) {
-    // SAFETY: Upheld by the caller.
-    unsafe { asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags)) };
 }
 
 pub fn read_cr2() -> u64 {
@@ -189,7 +294,7 @@ pub fn enable_fsgsbase() -> Result<(), &'static str> {
 /// # Safety
 /// `base` must point at a valid thread control block for the running thread.
 #[inline]
-pub unsafe fn set_fs_base(base: u64) {
+pub unsafe fn set_thread_pointer(base: u64) {
     // SAFETY: Upheld by the caller; `enable_fsgsbase` ran on this CPU.
     unsafe { asm!("wrfsbase {}", in(reg) base, options(nostack, preserves_flags)) };
 }
@@ -198,13 +303,13 @@ pub unsafe fn set_fs_base(base: u64) {
 ///
 /// # Safety
 /// `base` must point at this CPU's data, which must outlive its use.
-pub unsafe fn set_gs_base(base: u64) {
+pub unsafe fn set_cpu_base(base: u64) {
     // SAFETY: Upheld by the caller; `enable_fsgsbase` ran on this CPU.
     unsafe { asm!("wrgsbase {}", in(reg) base, options(nostack, preserves_flags)) };
 }
 
 #[inline]
-pub fn gs_base() -> u64 {
+pub fn cpu_base() -> u64 {
     let base: u64;
     // SAFETY: Reading the GS base has no side effects.
     unsafe { asm!("rdgsbase {}", out(reg) base, options(nomem, nostack, preserves_flags)) };
@@ -226,8 +331,11 @@ pub fn disable_interrupts() {
 
 /// Enable interrupts for exactly one `hlt`, then disable them again.
 ///
+/// Why idle CPUs halt rather than wait in MWAIT, where `has_monitor` says they cannot.
+pub const WITHOUT_MONITOR: &str = "the CPU has no MWAIT";
+
 /// Whether the CPU has MONITOR and MWAIT: which GCE's C4 machines, and KVM with `-overcommit cpu-pm=on`, give guests to wait in without exiting; others may advertise them without (see `scheduler`).
-pub fn has_mwait() -> bool {
+pub fn has_monitor() -> bool {
     cpuid(1, 0).ecx & (1 << 3) != 0
 }
 

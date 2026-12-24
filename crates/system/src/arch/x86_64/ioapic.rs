@@ -41,7 +41,12 @@ pub struct Trigger {
 }
 
 /// Deliver `irq`, an ISA IRQ if below 16, and otherwise a global system interrupt, triggered as `default` unless an interrupt source override says otherwise, as `vector` to the CPU with x2APIC ID `apic_id`, which must be below 256 for an I/O APIC to address it.
-pub fn route_isa(irq: u16, default: Trigger, vector: u8, apic_id: u32) -> Result<(), &'static str> {
+pub fn route_isa(
+    irq: u16,
+    default: Trigger,
+    vector: u32,
+    apic_id: u32,
+) -> Result<(), &'static str> {
     let (gsi, trigger) = u8::try_from(irq)
         .ok()
         .filter(|&irq| irq < 16)
@@ -51,7 +56,7 @@ pub fn route_isa(irq: u16, default: Trigger, vector: u8, apic_id: u32) -> Result
 }
 
 /// Deliver global system interrupt `gsi` as `vector`, fixed and in physical destination mode, to the CPU with x2APIC ID `apic_id`.
-pub fn route(gsi: u32, trigger: Trigger, vector: u8, apic_id: u32) -> Result<(), &'static str> {
+pub fn route(gsi: u32, trigger: Trigger, vector: u32, apic_id: u32) -> Result<(), &'static str> {
     let destination = u8::try_from(apic_id).map_err(|_| "an I/O APIC cannot address the CPU")?;
     let (address, base) = acpi::io_apics()
         .into_iter()
@@ -61,7 +66,7 @@ pub fn route(gsi: u32, trigger: Trigger, vector: u8, apic_id: u32) -> Result<(),
         })
         .ok_or("no I/O APIC serves the interrupt")?;
     let register = REDIRECTION + 2 * (gsi - base);
-    let mut low = u32::from(vector);
+    let mut low = vector;
     if trigger.level {
         low |= LEVEL;
     }

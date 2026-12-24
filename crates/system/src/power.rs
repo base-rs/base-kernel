@@ -107,7 +107,7 @@ pub fn init() {
         kprintln!("base-kernel: power: no interrupt vector for the SCI");
         return;
     };
-    if let Err(message) = ioapic::route_isa(fadt.sci, SCI, registration.vector, boot.apic_id) {
+    if let Err(message) = ioapic::route_isa(fadt.sci, SCI, registration.vector, boot.hardware_id) {
         kprintln!("base-kernel: power: the SCI cannot be routed: {message}");
         return;
     }

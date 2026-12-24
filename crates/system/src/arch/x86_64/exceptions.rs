@@ -361,7 +361,7 @@ extern "C" fn exception_handler(frame: &Frame) -> ! {
     let vector = frame.vector as usize;
     let address = read_cr2();
     // The GS base addresses this CPU's data once `cpu::enter` has run.
-    let cpu = if super::gs_base() != 0 {
+    let cpu = if super::cpu_base() != 0 {
         crate::cpu::current_index() as isize
     } else {
         -1
@@ -472,7 +472,7 @@ pub fn init() {
             gate(apic_interrupt as *const () as u64, interrupt);
         for index in 0..crate::interrupt::DEVICE_VECTORS {
             let stub = device_interrupt_stubs as *const () as u64 + 16 * index as u64;
-            idt[usize::from(crate::interrupt::FIRST_DEVICE_VECTOR) + index] = gate(stub, interrupt);
+            idt[super::FIRST_DEVICE_VECTOR as usize + index] = gate(stub, interrupt);
         }
         // With the profiler, non-maskable interrupts may be its samples.
         #[cfg(feature = "profiler")]

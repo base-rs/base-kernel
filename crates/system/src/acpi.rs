@@ -4,6 +4,7 @@
 //! The ACPI tables the kernel reads: the MADT's CPUs, I/O APICs and interrupt source overrides, the MCFG's PCI configuration space, and the FADT's power management registers, with the soft-off sleep type from the DSDT.
 
 use crate::arch::ioapic::Trigger;
+use crate::drivers::pci::PciSegment;
 use alloc::vec::Vec;
 use core::ptr::read_unaligned;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -165,15 +166,6 @@ pub fn cpus() -> Result<Vec<u32>, &'static str> {
         return Err("the MADT lists no enabled CPUs");
     }
     Ok(cpus)
-}
-
-/// A range of PCI buses whose configuration space is memory-mapped (ECAM).
-#[derive(Clone, Copy, Debug)]
-pub struct PciSegment {
-    pub base: u64,
-    pub segment: u16,
-    pub first_bus: u8,
-    pub last_bus: u8,
 }
 
 /// The memory-mapped PCI configuration spaces from the MCFG; empty without one.

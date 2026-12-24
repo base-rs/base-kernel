@@ -3,11 +3,13 @@
 
 //! Physical memory: one identity map, built once on the boot CPU, and the heap.
 //!
-//! Every address below the end of RAM (and at least 4 GiB, which covers the devices below 4 GiB) maps to itself, so a pointer is also the address a device uses. The heap is all RAM above 1 MiB outside the image.
+//! Every address below the end of RAM (and at least 4 GiB, which covers the devices below 4 GiB) maps to itself, so a pointer is also the address a device uses: as write-back memory throughout on x86_64, whose MTRRs make devices' ranges uncached; and on aarch64, which has none, RAM as normal memory and the rest as device memory (`arch::paging::SEPARATES_DEVICE_MEMORY`). The heap is all RAM above 1 MiB outside the image.
+//!
+//! Both architectures' tables have four levels of 512 entries over 4 KiB pages, 48-bit addresses, so one walk builds either; `arch::paging` encodes their entries.
 //!
 //! The only mappings made after boot are in `STACK_REGION`, for thread stacks. They are added under one lock and never removed, so no CPU holds a stale translation and no TLB shootdown is needed.
 
-use crate::arch;
+use crate::arch::paging::{self, Memory};
 use crate::boot_info::{BootInfo, MemoryRegion};
 use core::alloc::Layout;
 use core::ptr::{self, NonNull};
@@ -17,12 +19,6 @@ use talc::{DefaultBinning, base::Talc, source::Manual};
 const PAGE_SIZE: u64 = 4096;
 const LARGE_PAGE: u64 = 2 << 20;
 const HUGE_PAGE: u64 = 1 << 30;
-const PRESENT: u64 = 1;
-const WRITABLE: u64 = 1 << 1;
-const PAGE_SIZE_BIT: u64 = 1 << 7;
-const WRITE_THROUGH: u64 = 1 << 3;
-const CACHE_DISABLE: u64 = 1 << 4;
-const NO_EXECUTE: u64 = 1 << 63;
 
 /// The end of the identity map built at boot.
 static IDENTITY_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -33,7 +29,6 @@ pub fn device_address(bytes: &[u8]) -> Option<u64> {
     let end = start.checked_add(bytes.len() as u64)?;
     (end <= IDENTITY_END.load(core::sync::atomic::Ordering::Relaxed)).then_some(start)
 }
-const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// Virtual addresses for thread stacks: the last 512 GiB level-4 entry of the lower half, so that everything below it is free for identity-mapped RAM and device memory (QEMU's firmware places 64-bit BARs at tens of TiB).
 pub const STACK_REGION: u64 = 0x7F80_0000_0000;
@@ -58,9 +53,39 @@ unsafe impl Send for Heap {}
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap(Talc::new(Manual)));
 
+/// A small arena in the image, for what is allocated before `init`: on aarch64, the device tree, which the console and the memory map are read from, is parsed into vectors first. In the image, so that `init` does not claim it again.
+#[cfg(target_arch = "aarch64")]
+#[repr(C, align(4096))]
+struct BootArena([u8; 256 << 10]);
+
+#[cfg(target_arch = "aarch64")]
+static BOOT_ARENA: crate::BootCell<BootArena> = crate::BootCell::new(BootArena([0; 256 << 10]));
+
+#[cfg(target_arch = "aarch64")]
+static BOOT_ARENA_CLAIMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Give the heap the boot arena, once, for allocations before `init`.
+#[cfg(target_arch = "aarch64")]
+pub fn claim_boot_arena() {
+    if !BOOT_ARENA_CLAIMED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: The arena is the image's, used by nothing else, and claimed once.
+        unsafe {
+            HEAP.lock()
+                .0
+                .claim(BOOT_ARENA.get().cast(), core::mem::size_of::<BootArena>())
+        };
+    }
+}
+
 unsafe extern "C" {
-    /// The image's first byte, the ELF header, which the linker places at the image base.
-    static __ehdr_start: u8;
+    /// The image's first byte: on x86_64, the ELF header, which the linker places at the image base; on aarch64, the Image's header, as its linker script places it (`arch/aarch64/link.ld`).
+    #[cfg(target_arch = "x86_64")]
+    #[link_name = "__ehdr_start"]
+    static IMAGE_START: u8;
+    #[cfg(target_arch = "aarch64")]
+    #[link_name = "__image_start"]
+    static IMAGE_START: u8;
     /// The end of the image, including its zero-initialized data and the boot stack.
     static _end: u8;
 }
@@ -68,7 +93,7 @@ unsafe extern "C" {
 /// The physical address range of the loaded image.
 pub fn image() -> (u64, u64) {
     (
-        (&raw const __ehdr_start) as u64,
+        (&raw const IMAGE_START) as u64,
         ((&raw const _end) as u64).next_multiple_of(PAGE_SIZE),
     )
 }
@@ -88,7 +113,7 @@ pub unsafe fn init(info: &BootInfo) -> Result<(), &'static str> {
         .unwrap_or(0)
         .max(4 << 30);
     // SAFETY: Upheld by the caller.
-    unsafe { map_identity(end)? };
+    unsafe { map_identity(end, info.memory_map)? };
     IDENTITY_END.store(
         end.next_multiple_of(HUGE_PAGE),
         core::sync::atomic::Ordering::Relaxed,
@@ -126,14 +151,31 @@ pub unsafe fn init(info: &BootInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Map every address below `end` to itself.
+/// Map every address below `end` to itself: as normal memory throughout, or, where the architecture must tell the two apart (`paging::SEPARATES_DEVICE_MEMORY`), RAM, as `memory_map` says, as normal memory and the rest as device memory, in 1 GiB blocks, or 2 MiB ones where a gigabyte holds both, each normal if any of it is RAM: RAM and devices' registers do not share 2 MiB on the machines the kernel runs on.
 ///
 /// # Safety
 /// As for `init`.
-unsafe fn map_identity(end: u64) -> Result<(), &'static str> {
+unsafe fn map_identity(end: u64, memory_map: &[MemoryRegion]) -> Result<(), &'static str> {
     // SAFETY: Only the boot CPU runs, and nothing else uses these tables yet.
     let tables = unsafe { &mut *TABLES.get() };
-    let gigabyte_pages = arch::has_gigabyte_pages();
+    let gigabyte_blocks = paging::has_gigabyte_blocks();
+    // What `start..start + size` holds: RAM wholly, partly, or not at all.
+    let ram = |start: u64, size: u64| -> (bool, bool) {
+        if !paging::SEPARATES_DEVICE_MEMORY {
+            return (true, true);
+        }
+        let end = start + size;
+        let mut covered = 0;
+        for region in memory_map.iter().filter(|region| {
+            region.kind == MemoryRegion::RAM || region.kind == MemoryRegion::RESERVED_RAM
+        }) {
+            covered += region
+                .end()
+                .min(end)
+                .saturating_sub(region.address.max(start));
+        }
+        (covered == size, covered > 0)
+    };
     let pml4 = &raw mut tables[0];
     let mut next = 1;
     let mut allocate = || -> Result<*mut Table, &'static str> {
@@ -147,26 +189,29 @@ unsafe fn map_identity(end: u64) -> Result<(), &'static str> {
     while address < end {
         let level3 = allocate()?;
         // SAFETY: The tables are distinct static pages.
-        unsafe { (*pml4).0[(address >> 39) as usize & 511] = level3 as u64 | PRESENT | WRITABLE };
+        unsafe { (*pml4).0[(address >> 39) as usize & 511] = paging::table(level3 as u64) };
         let chunk_end = (address + (512 * HUGE_PAGE)).min(end.next_multiple_of(HUGE_PAGE));
         while address < chunk_end {
             let index = (address >> 30) as usize & 511;
-            if gigabyte_pages {
+            let (all, any) = ram(address, HUGE_PAGE);
+            if gigabyte_blocks && (all || !any) {
+                let memory = if all { Memory::Normal } else { Memory::Device };
                 // SAFETY: As above.
-                unsafe { (*level3).0[index] = address | PRESENT | WRITABLE | PAGE_SIZE_BIT };
+                unsafe { (*level3).0[index] = paging::block(address, memory) };
             } else {
                 let level2 = allocate()?;
                 for entry in 0..512 {
+                    let start = address + entry as u64 * LARGE_PAGE;
+                    let memory = if ram(start, LARGE_PAGE).1 {
+                        Memory::Normal
+                    } else {
+                        Memory::Device
+                    };
                     // SAFETY: As above.
-                    unsafe {
-                        (*level2).0[entry] = (address + entry as u64 * LARGE_PAGE)
-                            | PRESENT
-                            | WRITABLE
-                            | PAGE_SIZE_BIT;
-                    }
+                    unsafe { (*level2).0[entry] = paging::block(start, memory) };
                 }
                 // SAFETY: As above.
-                unsafe { (*level3).0[index] = level2 as u64 | PRESENT | WRITABLE };
+                unsafe { (*level3).0[index] = paging::table(level2 as u64) };
             }
             address += HUGE_PAGE;
         }
@@ -174,9 +219,10 @@ unsafe fn map_identity(end: u64) -> Result<(), &'static str> {
     // The stack region's level-3 table, installed now so that every CPU shares the tables below it.
     let stacks = allocate()?;
     // SAFETY: As above.
-    unsafe { (*pml4).0[(STACK_REGION >> 39) as usize & 511] = stacks as u64 | PRESENT | WRITABLE };
+    unsafe { (*pml4).0[(STACK_REGION >> 39) as usize & 511] = paging::table(stacks as u64) };
+    paging::publish();
     // SAFETY: The new tables map everything the boot tables did, identically.
-    unsafe { arch::load_page_table(pml4 as u64) };
+    unsafe { paging::load(pml4 as u64) };
     Ok(())
 }
 
@@ -196,8 +242,8 @@ fn table_page() -> Option<*mut u64> {
     Some(page.cast())
 }
 
-/// Map the 4 KiB page at `virtual_address` to `physical` with `flags`, adding page tables as needed. A page already mapped is left as it is: mappings are only ever added, so no CPU needs its TLB flushed.
-fn map_page(virtual_address: u64, physical: u64, flags: u64) -> Result<(), &'static str> {
+/// Map the 4 KiB page at `virtual_address` to `physical`, as `memory`, adding page tables as needed. A page already mapped is left as it is: mappings are only ever added, so no CPU needs its TLB flushed.
+fn map_page(virtual_address: u64, physical: u64, memory: Memory) -> Result<(), &'static str> {
     let _guard = MAPPING.lock();
     let mut table = page_table() as *mut u64;
     for level in [39, 30, 21] {
@@ -205,23 +251,27 @@ fn map_page(virtual_address: u64, physical: u64, flags: u64) -> Result<(), &'sta
         // SAFETY: Page tables are identity-mapped pages; only this lock's holder adds entries, and it never changes present ones.
         unsafe {
             let entry = table.add(index);
-            if *entry & PRESENT == 0 {
+            if !paging::is_present(*entry) {
                 let next = table_page().ok_or("out of memory for page tables")?;
-                *entry = next as u64 | PRESENT | WRITABLE;
-            } else if *entry & PAGE_SIZE_BIT != 0 {
+                // The zeroed table seen before the entry that points at it.
+                paging::publish();
+                *entry = paging::table(next as u64);
+            } else if paging::is_block(*entry) {
                 // Inside a large page of the identity map, which already maps it.
                 return Ok(());
             }
-            table = (*entry & ADDRESS_MASK) as *mut u64;
+            table = paging::address(*entry) as *mut u64;
         }
     }
     // SAFETY: As above.
     unsafe {
         let entry = table.add((virtual_address >> 12) as usize & 511);
-        if *entry & PRESENT == 0 {
-            *entry = physical | flags | PRESENT;
+        if !paging::is_present(*entry) {
+            *entry = paging::page(physical, memory);
         }
     }
+    // Before the page is used, on this CPU or, once its address is handed over, another.
+    paging::publish();
     Ok(())
 }
 
@@ -230,7 +280,7 @@ pub fn map_stack_page(virtual_address: u64, physical: u64) -> Result<(), &'stati
     if !(STACK_REGION..STACK_REGION + STACK_REGION_SIZE).contains(&virtual_address) {
         return Err("not a stack address");
     }
-    map_page(virtual_address, physical, WRITABLE | NO_EXECUTE)
+    map_page(virtual_address, physical, Memory::Normal)
 }
 
 /// Make a device's registers at `physical..physical + size` addressable at their own address. Below the identity map's end they already are; above it they are mapped uncached and not executable.
@@ -242,11 +292,7 @@ pub fn map_device(physical: u64, size: u64) -> Result<(), &'static str> {
     let identity_end = IDENTITY_END.load(core::sync::atomic::Ordering::Relaxed);
     let start = (physical & !(PAGE_SIZE - 1)).max(identity_end);
     for page in (start..end).step_by(PAGE_SIZE as usize) {
-        map_page(
-            page,
-            page,
-            WRITABLE | WRITE_THROUGH | CACHE_DISABLE | NO_EXECUTE,
-        )?;
+        map_page(page, page, Memory::Device)?;
     }
     Ok(())
 }
