@@ -130,6 +130,8 @@ if [ -n "$aarch64" ]; then
 		accelerator=(-accel tcg -cpu max)
 		network=("${network[@]/vhost=on/vhost=off}")
 	fi
+	# No option ROM, which only firmware would run, and which a QEMU installed without its recommended packages lacks.
+	network=("${network[@]/virtio-net-pci,/virtio-net-pci,romfile=,}")
 	[ ${#network[@]} -gt 0 ] || network=(-nic none)
 	monitor=()
 	if [ -n "${BASE_KERNEL_MONITOR:-}" ]; then
