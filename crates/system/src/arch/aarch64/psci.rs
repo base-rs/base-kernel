@@ -22,14 +22,14 @@ pub fn use_secure_monitor(secure_monitor: bool) {
 fn call(function: u64, first: u64, second: u64, third: u64) -> i64 {
     let result: u64;
     if SECURE_MONITOR.load(Ordering::Relaxed) {
-        // SAFETY: A PSCI call, which preserves the registers the SMC calling convention says it does (x4 and up), and returns, but for the calls that stop the machine.
+        // SAFETY: A PSCI call, which may change x0 to x17, as SMCCC 1.0 lets it, and returns, but for the calls that stop the machine.
         unsafe {
-            asm!("smc #0", inout("x0") function => result, inout("x1") first => _, inout("x2") second => _, inout("x3") third => _, options(nostack))
+            asm!("smc #0", inout("x0") function => result, inout("x1") first => _, inout("x2") second => _, inout("x3") third => _, out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _, options(nostack))
         };
     } else {
         // SAFETY: As above, through the hypervisor.
         unsafe {
-            asm!("hvc #0", inout("x0") function => result, inout("x1") first => _, inout("x2") second => _, inout("x3") third => _, options(nostack))
+            asm!("hvc #0", inout("x0") function => result, inout("x1") first => _, inout("x2") second => _, inout("x3") third => _, out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("x16") _, out("x17") _, options(nostack))
         };
     }
     result as i64

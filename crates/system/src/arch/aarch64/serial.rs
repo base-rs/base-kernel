@@ -40,6 +40,8 @@ pub fn this_cpu() -> u64 {
 
 /// Find the console in the device tree the boot code received, and set it up: a PL011 enabled to transmit and receive 8-bit characters through its FIFOs; a 16550 for 8N1, its FIFOs on. The baud rate is left as the firmware or monitor set it, as the UART's clock is not known here.
 pub fn init() {
+    // The device tree is parsed into vectors, before the heap has RAM.
+    crate::memory::claim_boot_arena();
     let address = super::setup::BOOT_DEVICE_TREE.load(Ordering::Relaxed) as usize;
     // SAFETY: The boot code stored the device tree's address, which it maps as normal memory, as `memory::init` does.
     let Ok(tree) = (unsafe { DeviceTree::from_address(address) }) else {

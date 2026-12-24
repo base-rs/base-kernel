@@ -71,6 +71,7 @@ fn split(ram: &[Region], reserved: &[Region], map: &mut [MemoryRegion]) -> usize
 /// `handoff` must be what the boot code received, the device tree's address.
 pub unsafe fn boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
     BOOT_DEVICE_TREE.store(handoff as u64, Ordering::Relaxed);
+    crate::memory::claim_boot_arena();
     let tree = tree()?;
     let ram = tree.memory();
     if ram.is_empty() {

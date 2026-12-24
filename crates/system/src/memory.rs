@@ -53,6 +53,31 @@ unsafe impl Send for Heap {}
 
 static HEAP: Mutex<Heap> = Mutex::new(Heap(Talc::new(Manual)));
 
+/// A small arena in the image, for what is allocated before `init`: on aarch64, the device tree, which the console and the memory map are read from, is parsed into vectors first. In the image, so that `init` does not claim it again.
+#[cfg(target_arch = "aarch64")]
+#[repr(C, align(4096))]
+struct BootArena([u8; 256 << 10]);
+
+#[cfg(target_arch = "aarch64")]
+static BOOT_ARENA: crate::BootCell<BootArena> = crate::BootCell::new(BootArena([0; 256 << 10]));
+
+#[cfg(target_arch = "aarch64")]
+static BOOT_ARENA_CLAIMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Give the heap the boot arena, once, for allocations before `init`.
+#[cfg(target_arch = "aarch64")]
+pub fn claim_boot_arena() {
+    if !BOOT_ARENA_CLAIMED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: The arena is the image's, used by nothing else, and claimed once.
+        unsafe {
+            HEAP.lock()
+                .0
+                .claim(BOOT_ARENA.get().cast(), core::mem::size_of::<BootArena>())
+        };
+    }
+}
+
 unsafe extern "C" {
     /// The image's first byte: on x86_64, the ELF header, which the linker places at the image base; on aarch64, the Image's header, as its linker script places it (`arch/aarch64/link.ld`).
     #[cfg(target_arch = "x86_64")]
