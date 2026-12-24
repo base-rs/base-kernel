@@ -7,7 +7,7 @@
 
 use crate::interrupt::DEVICE_VECTORS;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// The first LPI: GICv3 numbers them from 8192.
 pub const FIRST_LPI: u32 = 8192;
@@ -19,10 +19,13 @@ pub const WAKE: u32 = 0;
 pub const FIRST_SPI: u32 = 32;
 pub const SPI_END: u32 = 1020;
 
-/// For each SPI, the boot CPU's slot it raises, plus one; 0 for none. Read by the IRQ path.
+/// For each SPI, the boot CPU's slot it raises, plus one; 0 for none. Read by the IRQ path. SPIs are routed to the boot CPU alone, which runs the kernel's handlers.
 #[unsafe(no_mangle)]
 pub static SPI_SLOTS: [AtomicU8; (SPI_END - FIRST_SPI) as usize] =
     [const { AtomicU8::new(0) }; (SPI_END - FIRST_SPI) as usize];
+
+/// For each of the boot CPU's slots, the SPI routed to it, or 0: what `end_late_interrupt` deactivates.
+static SLOT_SPIS: [AtomicU32; DEVICE_VECTORS] = [const { AtomicU32::new(0) }; DEVICE_VECTORS];
 
 /// The distributor's registers, and the redistributors' regions, up to four, as the device tree gives them: their addresses and sizes.
 static DISTRIBUTOR: AtomicU64 = AtomicU64::new(0);
@@ -49,6 +52,8 @@ const WAKER_SLEEP: u32 = 1 << 1;
 const WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
 const SGI_GROUP: usize = 0x0080;
 const SGI_ENABLE: usize = 0x0100;
+const SGI_DISABLE: usize = 0x0180;
+const SGI_DEACTIVATE: usize = 0x0380;
 const SGI_PRIORITY: usize = 0x0400;
 
 /// The one priority every interrupt has, which the priority mask lets through.
@@ -134,6 +139,12 @@ pub fn init_cpu() -> Result<(), &'static str> {
     }
     let private = frame + FRAME;
     let timer = super::timer::INTERRUPT.load(Ordering::Relaxed);
+    if timer >= 32 {
+        return Err("the virtual timer's interrupt is not a private one the kernel takes");
+    }
+    // Nothing the firmware, or a CPU's last run, left enabled or active.
+    write(private + SGI_DISABLE as u64, u32::MAX);
+    write(private + SGI_DEACTIVATE as u64, u32::MAX);
     write(private + SGI_GROUP as u64, u32::MAX);
     for interrupt in [WAKE, timer] {
         // SAFETY: A byte of the priority registers, which are byte-accessible.
@@ -168,7 +179,7 @@ pub fn init_cpu() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Deliver SPI `interrupt`, level-triggered if `level`, to the CPU of `hardware_id` as its slot `slot`, and enable it.
+/// Deliver SPI `interrupt`, level-triggered if `level`, to the boot CPU, of `hardware_id`, as its slot `slot`, and enable it.
 pub fn route_spi(
     interrupt: u32,
     level: bool,
@@ -178,6 +189,10 @@ pub fn route_spi(
     if !(FIRST_SPI..SPI_END).contains(&interrupt) {
         return Err("not a shared peripheral interrupt");
     }
+    if crate::cpu::all().first().map(|cpu| cpu.hardware_id) != Some(hardware_id) {
+        return Err("SPIs are routed to the boot CPU alone");
+    }
+    SLOT_SPIS[slot].store(interrupt, Ordering::Relaxed);
     let distributor = DISTRIBUTOR.load(Ordering::Relaxed);
     let (word, bit) = (u64::from(interrupt / 32) * 4, interrupt % 32);
     SPI_SLOTS[(interrupt - FIRST_SPI) as usize].store(slot as u8 + 1, Ordering::Release);
@@ -227,15 +242,12 @@ pub fn send_wake(hardware_id: u32) {
     unsafe { asm!("dsb ishst", "msr icc_sgi1r_el1, {}", "isb", in(reg) value, options(nostack)) };
 }
 
-/// Deactivate the interrupt of this CPU's slot `slot`, whose priority the IRQ path dropped, for a handler that has now run (`interrupt::dispatch`): the SPI that raises it, as handlers' interrupts are; an LPI has no active state.
+/// Deactivate the interrupt of the boot CPU's slot `slot`, whose priority the IRQ path dropped, for a handler that has now run (`interrupt::dispatch`): the SPI routed to it, as handlers' interrupts are; an LPI has no active state.
 pub fn end_late_interrupt(slot: usize) {
-    let Some(interrupt) = SPI_SLOTS
-        .iter()
-        .position(|entry| usize::from(entry.load(Ordering::Acquire)) == slot + 1)
-    else {
+    let interrupt = u64::from(SLOT_SPIS[slot].load(Ordering::Relaxed));
+    if interrupt == 0 {
         return;
-    };
-    let interrupt = FIRST_SPI as u64 + interrupt as u64;
+    }
     // SAFETY: Deactivating an interrupt this CPU took.
     unsafe { asm!("msr icc_dir_el1, {}", "isb", in(reg) interrupt, options(nostack)) };
 }
