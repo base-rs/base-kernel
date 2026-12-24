@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# cloud/zig-cc-aarch64-linux-gnu: a C compiler and linker for aarch64-unknown-linux-gnu, Zig's, against glibc 2.36, which Debian 13's 2.41 runs, the one cloud/gcp_bench.sh builds its Linux programs for Arm machines with when it is given none (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER). As cargo-zigbuild does, it drops what Zig's linker does not take: the Cortex-A53 erratum's workaround, which Neoverse cores, as Axion's, do not need, and the choice of Rust's own lld, as Zig links with its own.
+arguments=()
+for argument in "$@"; do
+	case "$argument" in
+	-Wl,--fix-cortex-a53-843419 | -fuse-ld=lld | -B*/gcc-ld) ;;
+	*) arguments+=("$argument") ;;
+	esac
+done
+exec zig cc -target aarch64-linux-gnu.2.36 "${arguments[@]}"
