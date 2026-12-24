@@ -3,9 +3,9 @@
 
 //! The admin queue, which configures the device (Linux's `gve_adminq.c`): a page of 64 commands of 64 bytes, each a big-endian opcode, a status the device writes, and up to 56 bytes of what the command takes. The driver writes a command at its count of those it made, rings the admin queue's doorbell with that count, and polls the device's count of those it finished, one command at a time.
 
+use crate::barrier;
 use crate::memory::Memory;
 use crate::{ADMIN_QUEUE_DOORBELL, ADMIN_QUEUE_EVENTS, Error, Hardware, PAGE, POLLS};
-use core::sync::atomic::{Ordering, fence};
 
 pub(crate) const DESCRIBE_DEVICE: u32 = 0x1;
 pub(crate) const CONFIGURE_DEVICE_RESOURCES: u32 = 0x2;
@@ -126,7 +126,7 @@ impl AdminQueue {
         slot.copy_from(8, &payload.0);
         self.made = self.made.wrapping_add(1);
         // The command, and what it points at, before the device is told of it.
-        fence(Ordering::Release);
+        barrier::order_writes();
         hardware.write32(ADMIN_QUEUE_DOORBELL, self.made.to_be());
         let mut polls = 0;
         while u32::from_be(hardware.read32(ADMIN_QUEUE_EVENTS)) != self.made {
@@ -137,7 +137,7 @@ impl AdminQueue {
             hardware.pause();
         }
         // What the device wrote, after it said it finished.
-        fence(Ordering::Acquire);
+        barrier::order_reads();
         match slot.read32(4) {
             PASSED => Ok(()),
             status => Err(Error::Failed {
