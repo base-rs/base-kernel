@@ -169,12 +169,45 @@ pub struct Gvnic<H> {
     pub pairs: Vec<QueuePair<H>>,
 }
 
-/// The device at `hardware`, of PCI revision `revision`, with an MSI-X table of `entries`: set up with up to `pairs` queue pairs, as far as it has them. A device that fails once its admin queue runs is reset, so that it reaches no memory after.
+/// The least time between a DQO queue pair's interrupts, of each queue, in microseconds, in the device's units of 2 µs, the odd one less: frames, or completions, that come within it of the last interrupt wait for the next, so that a busy queue's owner is woken for more of them at once. GQI's queues take none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Intervals {
+    pub receive: u32,
+    pub transmit: u32,
+}
+
+impl Intervals {
+    /// The most the device's field holds: 12 bits of 2 µs.
+    pub const MAXIMUM: u32 = 0xFFF * 2;
+}
+
+impl Default for Intervals {
+    /// As Linux's driver sets them (`GVE_RX_IRQ_RATELIMIT_US_DQO` and `GVE_TX_IRQ_RATELIMIT_US_DQO`). Rate limits, not delays, as far as measured: a lone connection's round trip on GCE's C4 was unchanged by either.
+    fn default() -> Self {
+        Self {
+            receive: 20,
+            transmit: 50,
+        }
+    }
+}
+
+/// The device at `hardware`, of PCI revision `revision`, with an MSI-X table of `entries`: set up with up to `pairs` queue pairs, as far as it has them, their interrupts as far apart as `Intervals::default`. A device that fails once its admin queue runs is reset, so that it reaches no memory after.
 pub fn start<H: Hardware + Clone>(
     hardware: H,
     revision: u8,
     entries: u16,
     pairs: usize,
+) -> Result<Gvnic<H>, Error> {
+    start_with(hardware, revision, entries, pairs, Intervals::default())
+}
+
+/// The device, set up as `start` sets it up, its DQO queues' interrupts at least `intervals` apart, each at most `Intervals::MAXIMUM`.
+pub fn start_with<H: Hardware + Clone>(
+    hardware: H,
+    revision: u8,
+    entries: u16,
+    pairs: usize,
+    intervals: Intervals,
 ) -> Result<Gvnic<H>, Error> {
     // Notification blocks, which each raise their own MSI-X entry: an even number of them, half for transmit queues, half for receive ones, the device's management entry after them (Linux's `gve_alloc_notify_blocks`).
     let blocks = entries.saturating_sub(1) & !1;
@@ -209,6 +242,7 @@ pub fn start<H: Hardware + Clone>(
         receive_queues,
         blocks,
         pairs,
+        intervals,
     };
     configure(&hardware, &mut admin, limits).inspect_err(|_| {
         reset(&hardware, revision);
@@ -222,6 +256,7 @@ struct Limits {
     receive_queues: u32,
     blocks: u16,
     pairs: usize,
+    intervals: Intervals,
 }
 
 /// Describe the device, give it its resources, and create its queue pairs.
@@ -307,6 +342,7 @@ fn configure<H: Hardware + Clone>(
                     &description,
                     placement(index),
                     &doorbells,
+                    limits.intervals,
                 )
                 .map(QueuePair::Dqo)
             })
@@ -356,18 +392,19 @@ pub fn reset_requested(status: u32) -> bool {
 
 /// Reset the device at `hardware`, so that it reaches none of the memory it was given, and set it up again, as `start` does, with new queues: as Linux's `gve_reset` does when the device asks. The old queue pairs are not to be used after; their memory, unless this fails with `Error::NotReset`, the device reaches no more, whether or not it then sets up.
 ///
-/// The device must be as it was, as the network was set up for it: of the format, MTU and MAC address in `previous`, with `pairs` queue pairs; one that comes back otherwise is reset again, and refused (`Error::Changed`).
+/// The device must be as it was, as the network was set up for it: of the format, MTU and MAC address in `previous`, with `pairs` queue pairs, their interrupts `intervals` apart as before; one that comes back otherwise is reset again, and refused (`Error::Changed`).
 pub fn restart<H: Hardware + Clone>(
     hardware: H,
     revision: u8,
     entries: u16,
     pairs: usize,
+    intervals: Intervals,
     previous: &Description,
 ) -> Result<Gvnic<H>, Error> {
     if !reset(&hardware, revision) {
         return Err(Error::NotReset);
     }
-    let started = start(hardware.clone(), revision, entries, pairs)?;
+    let started = start_with(hardware.clone(), revision, entries, pairs, intervals)?;
     let now = &started.description;
     if (now.format, now.mtu, now.mac) != (previous.format, previous.mtu, previous.mac)
         || started.pairs.len() != pairs

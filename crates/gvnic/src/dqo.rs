@@ -111,10 +111,8 @@ const BATCH: u32 = 32;
 const ENABLE: u32 = 1 << 0;
 const NO_UPDATE: u32 = 3 << 3;
 const INTERVAL_SHIFT: u32 = 5;
-/// The least time between the receive queue's interrupts, in microseconds, as Linux's driver sets it (`GVE_RX_IRQ_RATELIMIT_US_DQO`): frames that arrive within it of the last interrupt wait in the queue for the next, so that a burst is taken in larger batches, and acknowledged in fewer segments, rather than an interrupt, and a wake, a frame or two. A rate limit, not a delay, as far as measured: a lone connection's round trip on GCE's C4 was unchanged by it.
-const RECEIVE_INTERVAL: u32 = 20;
-/// The least time between the transmit queue's interrupts, in microseconds, as Linux's driver sets it (`GVE_TX_IRQ_RATELIMIT_US_DQO`): completions that come within it of the last interrupt wait for the next, so that a busy queue wakes its owner to reclaim them less often.
-const TRANSMIT_INTERVAL: u32 = 50;
+/// The interval field's 12 bits (Linux's `GVE_ITR_INTERVAL_DQO_MASK`).
+const INTERVAL_MASK: u32 = 0xFFF;
 
 /// A transmit buffer: free, in flight, or missed by the device, which is to re-inject it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +220,8 @@ pub struct QueuePair<H> {
     transmit: Transmit,
     receive: Receive,
     interrupts: [u32; 2],
+    /// The least time between each queue's interrupts, written to their doorbells as the queues are created.
+    intervals: crate::Intervals,
     /// Whether each interrupt, the transmit queue's and the receive queue's, is enabled, as far as the driver knows: until it takes a completion, which may have fired it.
     armed: [bool; 2],
 }
@@ -232,12 +232,13 @@ pub struct Transmitter<'a> {
 }
 
 impl<H: Hardware> QueuePair<H> {
-    /// Allocate the pair's memory, for the device as `description` describes it, at `placement`; its interrupt doorbells are among `doorbells`.
+    /// Allocate the pair's memory, for the device as `description` describes it, at `placement`; its interrupt doorbells are among `doorbells`, and its interrupts are to be at least `intervals` apart.
     pub(crate) fn allocate(
         hardware: H,
         description: &Description,
         placement: Placement,
         doorbells: &Memory,
+        intervals: crate::Intervals,
     ) -> Result<Self, Error> {
         let allocate = |size| allocate(&hardware, size);
         let transmit = u32::from(description.transmit_entries);
@@ -309,6 +310,7 @@ impl<H: Hardware> QueuePair<H> {
             transmit,
             receive,
             interrupts,
+            intervals,
             armed: [false; 2],
         })
     }
@@ -332,7 +334,7 @@ impl<H: Hardware> QueuePair<H> {
         transmit.doorbell = doorbell(&self.hardware, transmit.resources.read32(0))?;
         self.hardware.ring(
             self.interrupts[0],
-            (ENABLE | (TRANSMIT_INTERVAL / 2) << INTERVAL_SHIFT).to_le(),
+            (ENABLE | ((self.intervals.transmit / 2) & INTERVAL_MASK) << INTERVAL_SHIFT).to_le(),
         );
         Ok(())
     }
@@ -356,7 +358,7 @@ impl<H: Hardware> QueuePair<H> {
         receive.doorbell = doorbell(&self.hardware, receive.resources.read32(0))?;
         self.hardware.ring(
             self.interrupts[1],
-            (ENABLE | (RECEIVE_INTERVAL / 2) << INTERVAL_SHIFT).to_le(),
+            (ENABLE | ((self.intervals.receive / 2) & INTERVAL_MASK) << INTERVAL_SHIFT).to_le(),
         );
         self.post();
         Ok(())

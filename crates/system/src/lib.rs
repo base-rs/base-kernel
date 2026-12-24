@@ -125,13 +125,25 @@ const DHCP_WAIT: u64 = 10_000_000_000;
 /// Set up the network: loopback always, and the first network device the image has a driver for, if there is one (`drivers::net::probe`), configured for each family as the boot parameters say (`base_kernel_net::parameters`): by default, IPv4 by DHCP and IPv6 by SLAAC; with a queue pair, and so a shard of the network, for each CPU, as far as the device has them. With DHCP, boot waits up to `DHCP_WAIT` for a lease. Parameters that cannot be parsed leave the device unused.
 fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     use base_kernel_net::parameters::{Ipv4, Ipv6, Parameters};
+    // Parsed before the device is set up, which some of them configure; said once its address is known.
+    let words = parameters.filter_map(|word| core::str::from_utf8(word).ok());
+    let parsed = Parameters::parse(words);
+    if let Ok((
+        Parameters {
+            interrupt_intervals: Some((receive, transmit)),
+            ..
+        },
+        _,
+    )) = &parsed
+    {
+        drivers::net::set_interrupt_intervals(*receive, *transmit);
+    }
     let Some((mac, pairs)) = drivers::net::probe(&drivers::pci::functions(), cpu::count()) else {
         network::init(None);
         return;
     };
     let mac = base_kernel_net::ethernet::MacAddress(mac);
-    let words = parameters.filter_map(|word| core::str::from_utf8(word).ok());
-    let configuration = match Parameters::parse(words) {
+    let configuration = match parsed {
         Ok((configuration, warnings)) => {
             for warning in warnings {
                 kprintln!("base-kernel: network {mac}: {warning}");

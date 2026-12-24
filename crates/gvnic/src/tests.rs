@@ -521,7 +521,15 @@ fn does_not_start_again_when_the_device_is_not_reset() {
         let description = start(model.clone(), revision, 5, 1).unwrap().description;
         model.state().stuck = true;
         assert_eq!(
-            crate::restart(model.clone(), revision, 5, 1, &description).err(),
+            crate::restart(
+                model.clone(),
+                revision,
+                5,
+                1,
+                crate::Intervals::default(),
+                &description
+            )
+            .err(),
             Some(Error::NotReset)
         );
     }
@@ -803,7 +811,15 @@ fn starts_again_when_the_device_asks_to_be_reset() {
         let sent = model.state().sent.len();
         let description = gvnic.description.clone();
         drop(gvnic);
-        let mut gvnic = crate::restart(model.clone(), revision, 5, 2, &description).unwrap();
+        let mut gvnic = crate::restart(
+            model.clone(),
+            revision,
+            5,
+            2,
+            crate::Intervals::default(),
+            &description,
+        )
+        .unwrap();
         assert!(
             !crate::reset_requested(crate::status(&model)),
             "the reset answers the request"
@@ -829,14 +845,30 @@ fn refuses_a_device_that_comes_back_otherwise() {
         }
         .bytes();
         assert_eq!(
-            crate::restart(model.clone(), revision, 5, 2, &description).err(),
+            crate::restart(
+                model.clone(),
+                revision,
+                5,
+                2,
+                crate::Intervals::default(),
+                &description
+            )
+            .err(),
             Some(Error::Changed)
         );
         assert!(model.state().reset, "reset again, reaching nothing");
         // As it was, but with fewer queue pairs than the network has shards.
         model.state().descriptor = Descriptor::default().bytes();
         assert_eq!(
-            crate::restart(model.clone(), revision, 3, 2, &description).err(),
+            crate::restart(
+                model.clone(),
+                revision,
+                3,
+                2,
+                crate::Intervals::default(),
+                &description
+            )
+            .err(),
             Some(Error::Changed)
         );
         // Reset, but failing to set up after.
@@ -845,7 +877,14 @@ fn refuses_a_device_that_comes_back_otherwise() {
             .failures
             .insert(admin::DESCRIBE_DEVICE, 0xFFFF_FFFF);
         assert!(matches!(
-            crate::restart(model.clone(), revision, 5, 2, &description),
+            crate::restart(
+                model.clone(),
+                revision,
+                5,
+                2,
+                crate::Intervals::default(),
+                &description
+            ),
             Err(Error::Failed { .. })
         ));
     }

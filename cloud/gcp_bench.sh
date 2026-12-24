@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
+# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
 # With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; Linux's servers are not profiled. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile="" baseline=""
-usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
+dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile="" parameters="" baseline=""
+usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
 	--keep) keep=yes ;;
 	--sweep) sweep=yes ;;
-	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement | --profile | --baseline)
+	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement | --profile | --parameters | --baseline)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		case "$1" in
 		--machine-type) machine="$2" ;;
@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
 		--scheduler) scheduler="$2" ;;
 		--placement) placement="$2" ;;
 		--profile) profile="$2" ;;
+		--parameters) parameters="$2" ;;
 		--baseline) baseline="$2" ;;
 		--bucket) bucket="gs://${2#gs://}" bucket="${bucket%/}" ;;
 		esac
@@ -111,7 +112,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The servers, for our kernel, as a disk image, and for Linux, as a program; the echo client; and oha. With `--baseline PATH`, our kernel from that checkout too, as a second image, the `baseline` guest, which the same client measures, between rounds of this checkout's, so that the two are compared on one client and placement, which differ more from run to run than a small change does. PATH, as `--scheduler`'s, is from this checkout's root; its kernel is packaged with this checkout's loader, which a baseline from before a change to how the two meet would not boot with.
+# The servers, for our kernel, as a disk image, and for Linux, as a program; the echo client; and oha. With `--baseline PATH`, our kernel from that checkout too, as a second image, the `baseline` guest, which the same client measures, between rounds of this checkout's, so that the two are compared on one client and placement, which differ more from run to run than a small change does. PATH, as `--scheduler`'s, is from this checkout's root; its kernel is packaged with this checkout's loader, which a baseline from before a change to how the two meet would not boot with. With `--parameters WORDS`, this checkout's kernel boots with those kernel parameters, such as `interrupt-intervals=0,0`, and the baseline's without: so that the same code may be measured against itself, configured otherwise.
 # With the profiler, line tables too, which name the samples' functions, inlined ones included, and change no code; and frame pointers, which give the samples their callers, at a little cost, in a target directory of their own, as the flags differ: added to the target's flags in .cargo/config.toml, which cargo keeps.
 # Build the bench from the checkout at $1, in target directory $2, to the ELF $3.
 build_kernel() {
@@ -126,17 +127,17 @@ build_kernel() {
 	fi
 }
 cargo build -q --release -p base-kernel-boot --target x86_64-unknown-uefi
-# The image of the ELF $1, as the archive $2.
+# The image of the ELF $1, as the archive $2, with the kernel parameters $3 before the program's arguments.
 build_image() {
 	cargo run -q -p base-kernel-image -- \
 		--loader "$target/x86_64-unknown-uefi/release/base-kernel-boot.efi" \
 		--kernel "$1" \
-		--command-line "-- both 7" --size 1024 --output "$directory/disk.raw"
+		--command-line "${3:+$3 }-- both 7" --size 1024 --output "$directory/disk.raw"
 	tar --format=oldgnu -Sczf "$2" -C "$directory" disk.raw
 	rm "$directory/disk.raw"
 }
 build_kernel . "$target" "$directory/bench.elf"
-build_image "$directory/bench.elf" "$directory/image.tar.gz"
+build_image "$directory/bench.elf" "$directory/image.tar.gz" "$parameters"
 if [ -n "$baseline" ]; then
 	build_kernel "$baseline" "$target/baseline" "$directory/baseline.elf"
 	build_image "$directory/baseline.elf" "$directory/baseline.tar.gz"

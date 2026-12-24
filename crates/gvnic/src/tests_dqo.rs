@@ -45,6 +45,30 @@ fn frame(length: usize, seed: u8) -> Vec<u8> {
 }
 
 #[test]
+fn spaces_interrupts_as_asked() {
+    let model = device();
+    let intervals = crate::Intervals {
+        receive: 7,
+        transmit: crate::Intervals::MAXIMUM,
+    };
+    let gvnic = crate::start_with(model.clone(), 0, 5, 2, intervals).expect("started");
+    let doorbell = |block| model.state().doorbells[&(INTERRUPT_DOORBELLS + block)];
+    // The odd microsecond left out, in units of 2 µs; the most the field holds.
+    let most = ENABLE | (0xFFF << 5);
+    assert_eq!((doorbell(0), doorbell(1)), (most, most));
+    assert_eq!(
+        (doorbell(2), doorbell(3)),
+        (ENABLE | (3 << 5), ENABLE | (3 << 5))
+    );
+    // And as before, once the device is set up again.
+    let description = gvnic.description.clone();
+    drop(gvnic);
+    model.state().doorbells.clear();
+    crate::restart(model.clone(), 0, 5, 2, intervals, &description).expect("restarted");
+    assert_eq!((doorbell(0), doorbell(2)), (most, ENABLE | (3 << 5)));
+}
+
+#[test]
 fn sets_up_dqo_queues_without_page_lists() {
     let model = device();
     let gvnic = started(&model, 2);
