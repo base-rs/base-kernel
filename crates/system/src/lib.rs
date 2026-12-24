@@ -253,8 +253,19 @@ extern "C" fn kernel_main(start_info: usize) -> ! {
         fail("the MADT does not list the boot CPU");
     };
     apic_ids.swap(0, boot_position);
+    let thread_bits = arch::thread_bits();
+    // Every core's first thread before any second, the boot CPU first, so that threads placed on CPUs in turn, as shards' owners are, take a core each before any shares one, however the MADT lists them.
+    if let Some(bits) = thread_bits.filter(|&bits| bits > 0) {
+        let boot = apic_ids[0];
+        apic_ids.sort_by_key(|&id| (id & ((1 << bits) - 1), id >> bits));
+        let at = apic_ids
+            .iter()
+            .position(|&id| id == boot)
+            .expect("the boot CPU is listed");
+        apic_ids[..=at].rotate_right(1);
+    }
     // Which CPUs are a core's hyperthreads, so that a serial log says how its work was placed.
-    let cores = match arch::thread_bits() {
+    let cores = match thread_bits {
         Some(bits) => alloc::format!(
             "; {} a core, cores {:?}",
             match 1u32 << bits {
