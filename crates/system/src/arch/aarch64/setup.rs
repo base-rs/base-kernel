@@ -3,7 +3,7 @@
 
 //! The aarch64 steps of booting, which `kernel_main` takes in turn: the exception vectors; the device tree, for the memory map, the command line, PSCI, the timer, the wall clock, the GIC and the CPUs; and each CPU's GIC redistributor and interface.
 //!
-//! Booted through UEFI, by the loader (`crates/boot`), the kernel receives PVH's start information instead, which its magic number tells apart from a device tree's: the memory map and command line from it, and the rest from ACPI's tables (`acpi`), read once the identity map maps them as normal memory, as the GIC is set up (`start_interrupts`); the console, which the SPCR names, is set up then too, writing what was written before it. Without a device tree's PL031, there is no wall clock.
+//! Booted through UEFI, by the loader (`crates/boot`), the kernel receives PVH's start information instead, which its magic number tells apart from a device tree's: the memory map and command line from it, and the rest from ACPI's tables (`acpi`), read once the identity map maps them as normal memory, as the GIC is set up (`start_interrupts`); the console, which the SPCR names, is set up then too, writing what was written before it. Without a device tree's PL031, the wall clock is the firmware's, as the loader read it, with the counter's value then.
 
 use super::{exceptions, gic, psci, timer};
 use crate::boot_info::{BootInfo, MemoryRegion};
@@ -164,6 +164,10 @@ unsafe fn uefi_boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
     if info.rsdp == 0 {
         return Err("booted through UEFI, but the loader found no ACPI tables");
     }
+    // SAFETY: As above.
+    if let Some(clock) = unsafe { crate::boot_info::wall_clock(handoff) } {
+        timer::set_firmware_clock(clock);
+    }
     ACPI_ROOT.store(info.rsdp, Ordering::Relaxed);
     // SAFETY: Only the boot CPU runs, and nothing has read the map yet.
     let map = unsafe { &mut *MEMORY_MAP.get() };
@@ -213,6 +217,14 @@ fn read_acpi() -> Result<(), &'static str> {
         "base-kernel: booted through UEFI; ACPI's tables: {}",
         crate::acpi::signatures()
     );
+    match timer::firmware_clock() {
+        Some(seconds) => {
+            kprintln!("base-kernel: the firmware's clock said {seconds} s since the Unix epoch")
+        }
+        None => kprintln!(
+            "base-kernel: the loader passed no clock of the firmware's, so there is no wall clock"
+        ),
+    }
     match crate::acpi::psci_uses_hvc() {
         Some(hvc) => psci::use_secure_monitor(!hvc),
         None => kprintln!(

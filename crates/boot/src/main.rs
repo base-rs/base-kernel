@@ -49,6 +49,7 @@ mod uefi_main {
     mod arch {
         use super::{MemoryType, PAGE_SIZE, allocate};
         use base_kernel_boot::elf;
+        use base_kernel_boot::start_info::WallClock;
 
         /// The highest address of what the loader allocates: below 4 GiB, as the start information's 32-bit address, in `rdi`, requires.
         pub const HIGHEST: u64 = 0xFFFF_FFFF;
@@ -101,6 +102,11 @@ mod uefi_main {
             Ok(image.entry)
         }
 
+        /// The firmware's clock, which the kernel need not be told, as it reads the machine's own.
+        pub fn wall_clock() -> Option<WallClock> {
+            None
+        }
+
         /// Start the kernel at `entry`, with the start information at `start_info`.
         ///
         /// # Safety
@@ -123,6 +129,7 @@ mod uefi_main {
     mod arch {
         use super::{MemoryType, PAGE_SIZE, allocate};
         use base_kernel_boot::arm64_image::{self, ALIGNMENT};
+        use base_kernel_boot::start_info::{self, WallClock};
         use core::sync::atomic::{AtomicU64, Ordering};
 
         /// The highest address of what the loader allocates: below 512 GiB, which the kernel's boot tables map (`arch::aarch64::boot`).
@@ -154,6 +161,30 @@ mod uefi_main {
             IMAGE.store(address, Ordering::Relaxed);
             IMAGE_SIZE.store(image.size, Ordering::Relaxed);
             Ok(address)
+        }
+
+        /// The firmware's clock, as UEFI's runtime services read it, and the generic timer's virtual counter just after, by which the kernel keeps time: the kernel's wall clock, as ACPI describes no clock it reads.
+        pub fn wall_clock() -> Option<WallClock> {
+            let time = uefi::runtime::get_time().ok()?;
+            let counter: u64;
+            // SAFETY: Reading the counter has no side effects; the barrier keeps it from being read before the clock.
+            unsafe {
+                core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) counter, options(nomem, nostack, preserves_flags))
+            };
+            let seconds = start_info::unix_seconds(
+                time.year(),
+                time.month(),
+                time.day(),
+                time.hour(),
+                time.minute(),
+                time.second(),
+                time.time_zone().unwrap_or(2047),
+            )?;
+            Some(WallClock {
+                seconds,
+                nanoseconds: u64::from(time.nanosecond()),
+                counter,
+            })
         }
 
         /// Start the kernel at `entry`, with the start information at `start_info`, `start_info_size` bytes, as Linux's boot protocol starts an Image: interrupts masked, the image and the start information cleaned to the point of coherency, which the kernel reads with its MMU off, the instruction cache invalidated, and the MMU and caches turned off at the exception level the firmware runs at.
@@ -276,6 +307,20 @@ mod uefi_main {
             core::ptr::copy_nonoverlapping(command_line.as_ptr(), line, command_line.len());
             *line.add(command_line.len()) = 0;
         }
+        // The firmware's clock, where the kernel needs telling: read last before boot services exit, so that little passes between it and the kernel.
+        let wall_clock = arch::wall_clock();
+        if let Some(clock) = wall_clock {
+            // SAFETY: Within the block, where the layout puts the module's entry, its bytes and its name.
+            unsafe {
+                (layout.module as *mut start_info::Module).write(layout.wall_clock_module());
+                (layout.wall_clock as *mut start_info::WallClock).write(clock);
+                core::ptr::copy_nonoverlapping(
+                    start_info::WALL_CLOCK.as_ptr(),
+                    layout.module_name as *mut u8,
+                    start_info::WALL_CLOCK.len(),
+                );
+            }
+        }
         let rsdp = uefi::system::with_config_table(|tables| {
             let find = |guid| {
                 tables
@@ -318,7 +363,11 @@ mod uefi_main {
         );
         // SAFETY: The block's start, which the layout fits; then the kernel, loaded above, as boot services have exited.
         unsafe {
-            (layout.start_info as *mut start_info::StartInfo).write(layout.start_info(count, rsdp));
+            (layout.start_info as *mut start_info::StartInfo).write(layout.start_info(
+                count,
+                rsdp,
+                wall_clock.is_some(),
+            ));
             arch::enter(entry, layout.start_info, START_INFO_PAGES * PAGE_SIZE)
         }
     }

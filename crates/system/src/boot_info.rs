@@ -89,6 +89,34 @@ pub unsafe fn start_info_span(address: usize) -> u64 {
         - base
 }
 
+/// The wall clock the UEFI loader read, if it passed one, as its `wall-clock` module (`crates/boot`'s `start_info`): seconds and nanoseconds since the Unix epoch, and the counter's value then.
+///
+/// # Safety
+/// As for `read`.
+pub unsafe fn wall_clock(address: usize) -> Option<(u64, u64, u64)> {
+    // SAFETY: Upheld by the caller.
+    let info = unsafe { &*(address as *const StartInfo) };
+    if info.modules == 0 {
+        return None;
+    }
+    (0..u64::from(info.module_count)).find_map(|index| {
+        // SAFETY: The module list the start information names, each entry 32 bytes: its bytes' address and size, and its name's address.
+        let (bytes, size, name) = unsafe {
+            let entry = (info.modules + index * 32) as *const u64;
+            (entry.read(), entry.add(1).read(), entry.add(2).read())
+        };
+        // SAFETY: A module's name is a NUL-terminated string.
+        let named = name != 0
+            && unsafe { core::ffi::CStr::from_ptr(name as *const core::ffi::c_char) }.to_bytes()
+                == b"wall-clock";
+        // SAFETY: The module's bytes, at least the three words it holds.
+        (named && size >= 24).then(|| unsafe {
+            let words = bytes as *const u64;
+            (words.read(), words.add(1).read(), words.add(2).read())
+        })
+    })
+}
+
 /// Read the start information at the physical address the boot code received.
 ///
 /// # Safety
