@@ -137,7 +137,10 @@ impl ThreadLocals {
         // SAFETY: The allocation holds the block and the control block; the template is in the image.
         unsafe {
             let block = allocation.add(block_size.next_multiple_of(16) - block_size);
-            ptr::copy_nonoverlapping(template.address as *const u8, block, template.file_size);
+            // Not from a null address, even for none, which the copy does not allow.
+            if template.file_size > 0 {
+                ptr::copy_nonoverlapping(template.address as *const u8, block, template.file_size);
+            }
             ptr::write_bytes(
                 block.add(template.file_size),
                 0,
@@ -175,7 +178,10 @@ impl ThreadLocals {
         unsafe {
             ptr::write_bytes(allocation, 0, offset);
             let block = allocation.add(offset);
-            ptr::copy_nonoverlapping(template.address as *const u8, block, template.file_size);
+            // Not from a null address, even for none, which the copy does not allow.
+            if template.file_size > 0 {
+                ptr::copy_nonoverlapping(template.address as *const u8, block, template.file_size);
+            }
             ptr::write_bytes(
                 block.add(template.file_size),
                 0,

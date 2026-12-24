@@ -418,13 +418,20 @@ image_check() {
 }
 
 # aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, and every conformance case on 2 CPUs.
+# Skipped without them, but for `--aarch64`, which asks for these checks alone and fails without them.
 aarch64_check() {
+	local missing=""
 	if ! command -v qemu-system-aarch64 >/dev/null; then
-		echo "skip aarch64: no qemu-system-aarch64"
-		return
+		missing="no qemu-system-aarch64"
+	elif [ ! -d "$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-hermit" ]; then
+		missing="no standard library for aarch64-unknown-hermit (rust-std-hermit)"
 	fi
-	if [ ! -d "$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-hermit" ]; then
-		echo "skip aarch64: no standard library for aarch64-unknown-hermit (rust-std-hermit)"
+	if [ -n "$missing" ] && [ -n "$AARCH64_ONLY" ]; then
+		echo "FAIL aarch64: $missing"
+		failures=$((failures + 1))
+		return
+	elif [ -n "$missing" ]; then
+		echo "skip aarch64: $missing"
 		return
 	fi
 	local check status cpus example output actual
