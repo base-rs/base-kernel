@@ -603,7 +603,13 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
                     let stack = network.stack();
                     match stack.tcp_accept(id) {
                         Err(base_kernel_net::Error::WouldBlock) => {}
-                        accepted => return ControlFlow::Break(accepted),
+                        accepted => {
+                            // Its wait, if not yet woken, goes with it, under the lock already held.
+                            if let Some(registration) = previous {
+                                stack.tcp_forget_waiter(id, registration);
+                            }
+                            return ControlFlow::Break(accepted);
+                        }
                     }
                     match stack.tcp_wait_readable(id, context.waker(), previous) {
                         Ok(registration) => ControlFlow::Continue(registration),
@@ -612,6 +618,7 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
                 });
                 match accepted {
                     ControlFlow::Break(Ok((accepted, peer))) => {
+                        waiting.clear();
                         return Poll::Ready(Ok((
                             KernelSocket {
                                 kind: Kind::Tcp(Arc::new(Place::settled((shard, accepted)))),
