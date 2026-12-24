@@ -71,8 +71,14 @@ pub fn pci_segments() -> alloc::vec::Vec<crate::drivers::pci::PciSegment> {
     crate::acpi::pci_segments()
 }
 
-/// The MSI message, its address and data, that delivers `vector` to the CPU of x2APIC ID `hardware_id`: the local APIC's address range, in physical destination mode, which reaches IDs to 255 without interrupt remapping.
-pub fn msi_message(hardware_id: u32, vector: u32) -> Result<(u64, u32), &'static str> {
+/// The MSI message, its address and data, that delivers `vector` to the CPU of x2APIC ID `hardware_id`, from any function's any entry: the local APIC's address range, in physical destination mode, which reaches IDs to 255 without interrupt remapping.
+pub fn msi_message(
+    requester: crate::drivers::pci::Requester,
+    entry: u16,
+    hardware_id: u32,
+    vector: u32,
+) -> Result<(u64, u32), &'static str> {
+    let _ = (requester, entry);
     if hardware_id > 0xFF {
         return Err("MSI-X cannot address APIC IDs above 255 without interrupt remapping");
     }

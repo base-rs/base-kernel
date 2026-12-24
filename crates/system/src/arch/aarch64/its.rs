@@ -1,0 +1,270 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+//! GICv3's Interrupt Translation Service (Arm IHI 0069, chapter 5), through which a PCI device's MSI-X messages become LPIs: a device writes its event, its MSI-X entry's number, to the ITS's translation register, and the ITS, by the device's ID, its requester ID as the host's `msi-map` maps it, finds the LPI the event is mapped to and the collection, a CPU's redistributor, that takes it.
+//!
+//! The ITS is told what to map by commands, 32 bytes each, in a queue in memory (`Commands`). Its own tables, of devices and of collections, are memory it is given, flat; each device has an interrupt translation table of its events (`MAPD`); each CPU is a collection, its index (`MAPC`); and each routed MSI-X entry an event mapped to the LPI of a slot of the CPU's (`MAPTI`), discarded first if it was mapped before, as moving an entry to another CPU's slot changes its LPI. The LPIs' configuration, a byte each, priority and enable, is one table every redistributor reads, and each CPU has a table of its pending LPIs.
+//!
+//! The tables are in normal, inner shareable, write-back memory, which the ITS and redistributors are told to read so: they are I/O coherent, as QEMU's `virt` machine and GCE's Axion machines are.
+
+use crate::memory;
+use alloc::collections::BTreeMap;
+use core::alloc::Layout;
+use core::sync::atomic::{AtomicU64, Ordering};
+use spin::Mutex;
+
+const CONTROL: u64 = 0x0000;
+const TYPE: u64 = 0x0008;
+const COMMAND_BASE: u64 = 0x0080;
+const COMMAND_WRITE: u64 = 0x0088;
+const COMMAND_READ: u64 = 0x0090;
+const TABLES: u64 = 0x0100;
+/// The translation register, in the ITS's second 64 KiB frame, which devices write their events to.
+pub const TRANSLATER: u64 = 0x1_0040;
+
+const ENABLED: u32 = 1;
+/// The memory attributes a base register gives its table: inner write-back, read- and write-allocating, and inner shareable.
+const INNER_WRITE_BACK: u64 = 0b111 << 59;
+const INNER_SHAREABLE: u64 = 0b01 << 10;
+const VALID: u64 = 1 << 63;
+/// A table's type, in its base register: devices' and collections'.
+const DEVICES: u64 = 1;
+const COLLECTIONS: u64 = 4;
+
+/// The redistributor's registers for LPIs: its control's enable, and the configuration and pending tables' bases.
+const REDISTRIBUTOR_CONTROL: u64 = 0x0000;
+const ENABLE_LPIS: u32 = 1;
+const PROPERTIES_BASE: u64 = 0x0070;
+const PENDING_BASE: u64 = 0x0078;
+/// The pending table's contents are zero, so that the redistributor need not read them.
+const PENDING_ZEROED: u64 = 1 << 62;
+/// The redistributor's caches for its tables: inner write-back, read- and write-allocating (bits 7 to 9).
+const REDISTRIBUTOR_WRITE_BACK: u64 = 0b111 << 7;
+
+/// The LPIs' interrupt ID bits: 15, so 8192 to 32767, room for 384 CPUs' 64 each.
+const LPI_BITS: u32 = 15;
+const LPI_END: u32 = 1 << LPI_BITS;
+/// Each LPI's configuration: the one priority every interrupt has, bit 1, which is reserved as one, and enabled.
+const LPI_ENABLED: u8 = 0x80 | 0b10 | 1;
+
+/// The events a device's table has room for: MSI-X's most, 2048.
+const EVENT_BITS: u64 = 11;
+
+/// The command queue: 64 KiB, 2048 commands.
+const QUEUE_SIZE: usize = 64 << 10;
+const COMMAND: usize = 32;
+
+const MAP_DEVICE: u64 = 0x08;
+const MAP_COLLECTION: u64 = 0x09;
+const MAP_TRANSLATION: u64 = 0x0A;
+const DISCARD: u64 = 0x0F;
+const INVALIDATE: u64 = 0x0C;
+const SYNCHRONIZE: u64 = 0x05;
+
+/// The ITS's registers, 0 without one; the LPI configuration table, which every CPU's redistributor reads.
+static BASE: AtomicU64 = AtomicU64::new(0);
+static PROPERTIES: AtomicU64 = AtomicU64::new(0);
+
+/// The ITS's state that commands change: its queue, where the next command goes, and each device's translation table and the LPI each of its events is mapped to.
+struct Commands {
+    queue: u64,
+    next: usize,
+    /// Whether collections are named by their redistributors' physical addresses (`GITS_TYPER.PTA`), rather than their processor numbers.
+    by_address: bool,
+    devices: BTreeMap<u32, BTreeMap<u32, u32>>,
+}
+
+static COMMANDS: Mutex<Option<Commands>> = Mutex::new(None);
+
+fn read64(address: u64) -> u64 {
+    // SAFETY: The ITS's or a redistributor's registers, which the device tree names and the identity map maps as device memory.
+    unsafe {
+        u64::from(super::read32(address as usize))
+            | (u64::from(super::read32(address as usize + 4)) << 32)
+    }
+}
+
+fn write64(address: u64, value: u64) {
+    // SAFETY: As for `read64`.
+    unsafe {
+        super::write32(address as usize, value as u32);
+        super::write32(address as usize + 4, (value >> 32) as u32);
+    }
+}
+
+/// `size` zeroed bytes of the heap, aligned to `align`, kept for the machine's life, as the ITS may read them until it is reset.
+fn table(size: usize, align: usize) -> Result<u64, &'static str> {
+    let layout = Layout::from_size_align(size, align).map_err(|_| "a table's layout")?;
+    let memory = memory::allocate(layout);
+    if memory.is_null() {
+        return Err("out of memory for the ITS's tables");
+    }
+    // SAFETY: A fresh allocation of `size` bytes.
+    unsafe { core::ptr::write_bytes(memory, 0, size) };
+    Ok(memory as u64)
+}
+
+/// Set up the ITS at `base`, on the boot CPU, after the distributor and before any CPU's redistributor: its device and collection tables, its command queue, and the LPIs' configuration table; and enable it. Without one, MSI-X is not delivered.
+pub fn init(base: u64) -> Result<(), &'static str> {
+    let kind = read64(base + TYPE);
+    let device_bits = ((kind >> 13) & 0x1F) + 1;
+    for index in 0..8 {
+        let register = base + TABLES + 8 * index;
+        let current = read64(register);
+        let table_type = (current >> 56) & 0b111;
+        let entry = ((current >> 48) & 0x1F) + 1;
+        let entries = match table_type {
+            DEVICES => 1u64 << device_bits.min(16),
+            COLLECTIONS => crate::cpu::count().max(1) as u64,
+            _ => continue,
+        };
+        // Whole 4 KiB pages, at most 256 of them, flat.
+        let pages = (entries * entry).div_ceil(4096).clamp(1, 256);
+        let address = table(pages as usize * 4096, 4096)?;
+        write64(
+            register,
+            VALID | INNER_WRITE_BACK | (table_type << 56) | address | INNER_SHAREABLE | (pages - 1),
+        );
+        if read64(register) & (0b11 << 10) != INNER_SHAREABLE {
+            return Err("the ITS will not read its tables as shareable memory");
+        }
+    }
+    let queue = table(QUEUE_SIZE, 64 << 10)?;
+    write64(
+        base + COMMAND_BASE,
+        VALID | INNER_WRITE_BACK | queue | INNER_SHAREABLE | (QUEUE_SIZE / 4096 - 1) as u64,
+    );
+    write64(base + COMMAND_WRITE, 0);
+    let properties = table((LPI_END - super::gic::FIRST_LPI) as usize, 4096)?;
+    PROPERTIES.store(properties, Ordering::Relaxed);
+    *COMMANDS.lock() = Some(Commands {
+        queue,
+        next: 0,
+        by_address: kind & (1 << 19) != 0,
+        devices: BTreeMap::new(),
+    });
+    BASE.store(base, Ordering::Release);
+    // SAFETY: The ITS's control register.
+    unsafe { super::write32((base + CONTROL) as usize, ENABLED) };
+    Ok(())
+}
+
+/// Enable LPIs at this CPU's redistributor, at `frame`, of processor number `processor`, and make the CPU, entry `index`, the ITS's collection `index`.
+pub fn init_cpu(frame: u64, processor: u64, index: usize) -> Result<(), &'static str> {
+    let properties = PROPERTIES.load(Ordering::Relaxed);
+    if properties == 0 {
+        return Ok(());
+    }
+    write64(
+        frame + PROPERTIES_BASE,
+        properties | INNER_SHAREABLE | REDISTRIBUTOR_WRITE_BACK | u64::from(LPI_BITS - 1),
+    );
+    let pending = table((LPI_END / 8) as usize, 64 << 10)?;
+    write64(
+        frame + PENDING_BASE,
+        PENDING_ZEROED | pending | INNER_SHAREABLE | REDISTRIBUTOR_WRITE_BACK,
+    );
+    // SAFETY: The redistributor's control register.
+    unsafe {
+        let control = (frame + REDISTRIBUTOR_CONTROL) as usize;
+        super::write32(control, super::read32(control) | ENABLE_LPIS);
+    }
+    let mut commands = COMMANDS.lock();
+    let commands = commands.as_mut().ok_or("the ITS is not set up")?;
+    let target = if commands.by_address {
+        frame >> 16
+    } else {
+        processor
+    };
+    commands.send([MAP_COLLECTION, 0, VALID | (target << 16) | index as u64, 0])?;
+    commands.send([SYNCHRONIZE, 0, target << 16, 0])
+}
+
+impl Commands {
+    /// Queue `command` and wait until the ITS has read it, about 10 ms at most.
+    fn send(&mut self, command: [u64; 4]) -> Result<(), &'static str> {
+        let base = BASE.load(Ordering::Acquire);
+        let slot = self.queue + self.next as u64;
+        // SAFETY: The queue's next slot, which the ITS has read past.
+        unsafe { core::ptr::copy_nonoverlapping(command.as_ptr(), slot as *mut u64, 4) };
+        self.next = (self.next + COMMAND) % QUEUE_SIZE;
+        // The command written before the ITS is told of it.
+        // SAFETY: A barrier.
+        unsafe { core::arch::asm!("dsb ishst", options(nostack, preserves_flags)) };
+        write64(base + COMMAND_WRITE, self.next as u64);
+        for _ in 0..1_000_000 {
+            if read64(base + COMMAND_READ) & 0xF_FFE0 == self.next as u64 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err("the ITS did not read its command")
+    }
+}
+
+/// Map event `event` of the device of ID `device` to LPI `interrupt`, taken by the CPU, collection `cpu`, its redistributor at `frame` or processor `processor`: the device's translation table made on its first event, an earlier mapping of the event discarded, the LPI enabled, and the ITS's caches of it made to agree.
+pub fn map(
+    device: u32,
+    event: u32,
+    interrupt: u32,
+    cpu: usize,
+    frame: u64,
+    processor: u64,
+) -> Result<(), &'static str> {
+    if !(super::gic::FIRST_LPI..LPI_END).contains(&interrupt) {
+        return Err("no LPI for the vector");
+    }
+    let mut commands = COMMANDS.lock();
+    let commands = commands
+        .as_mut()
+        .ok_or("MSI-X on aarch64 needs a GICv3 ITS, which the machine has none of")?;
+    let target = if commands.by_address {
+        frame >> 16
+    } else {
+        processor
+    };
+    let device_id = u64::from(device) << 32;
+    if !commands.devices.contains_key(&device) {
+        let entry = ((read64(BASE.load(Ordering::Acquire) + TYPE) >> 4) & 0xF) + 1;
+        let translations = table(((1 << EVENT_BITS) * entry) as usize, 256)?;
+        commands.send([
+            MAP_DEVICE | device_id,
+            EVENT_BITS - 1,
+            VALID | translations,
+            0,
+        ])?;
+        commands.devices.insert(device, BTreeMap::new());
+    }
+    let mapped = commands
+        .devices
+        .get(&device)
+        .and_then(|events| events.get(&event))
+        .copied();
+    if mapped.is_some() {
+        commands.send([DISCARD | device_id, u64::from(event), 0, 0])?;
+    }
+    // SAFETY: The LPI's byte of the configuration table, which `init` made.
+    unsafe {
+        ((PROPERTIES.load(Ordering::Relaxed) + u64::from(interrupt - super::gic::FIRST_LPI))
+            as *mut u8)
+            .write_volatile(LPI_ENABLED)
+    };
+    commands.send([
+        MAP_TRANSLATION | device_id,
+        u64::from(event) | (u64::from(interrupt) << 32),
+        cpu as u64,
+        0,
+    ])?;
+    commands.send([INVALIDATE | device_id, u64::from(event), 0, 0])?;
+    commands.send([SYNCHRONIZE, 0, target << 16, 0])?;
+    if let Some(events) = commands.devices.get_mut(&device) {
+        events.insert(event, interrupt);
+    }
+    Ok(())
+}
+
+/// The address devices write their events to.
+pub fn translater() -> Option<u64> {
+    let base = BASE.load(Ordering::Acquire);
+    (base != 0).then_some(base + TRANSLATER)
+}
