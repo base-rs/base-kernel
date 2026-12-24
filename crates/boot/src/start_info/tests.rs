@@ -73,6 +73,11 @@ fn converts_uefi_times_to_unix_seconds() {
         unix_seconds(2026, 12, 24, 16, 0, 0, 480),
         unix_seconds(2026, 12, 25, 0, 0, 0, 0)
     );
+    // A leap second, as the next minute's first.
+    assert_eq!(
+        unix_seconds(2016, 12, 31, 23, 59, 60, UTC),
+        unix_seconds(2017, 1, 1, 0, 0, 0, UTC)
+    );
     // Before the epoch, or out of range.
     assert_eq!(unix_seconds(1970, 1, 1, 0, 0, 0, -60), None);
     assert_eq!(unix_seconds(1969, 12, 31, 0, 0, 0, UTC), None);
@@ -83,7 +88,7 @@ fn converts_uefi_times_to_unix_seconds() {
         (1, 32, 0, 0, 0, UTC),
         (1, 1, 24, 0, 0, UTC),
         (1, 1, 0, 60, 0, UTC),
-        (1, 1, 0, 0, 60, UTC),
+        (1, 1, 0, 0, 61, UTC),
         (1, 1, 0, 0, 0, 1441),
         (1, 1, 0, 0, 0, -1441),
     ] {

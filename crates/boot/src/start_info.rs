@@ -101,7 +101,7 @@ impl Layout {
     }
 }
 
-/// The seconds since the Unix epoch of a time as UEFI's clock gives it (UEFI 2.10, section 8.3.1): a date and time, local to `time_zone`, its offset in minutes, such that UTC is the local time plus it, or 2047, unspecified, taken as UTC; `None` for a time before the epoch, or a field out of its range.
+/// The seconds since the Unix epoch of a time as UEFI's clock gives it (UEFI 2.10, section 8.3.1): a date and time, local to `time_zone`, its offset in minutes, such that UTC is the local time plus it, or 2047, unspecified, taken as UTC; `None` for a time before the epoch, or a field out of its range. A leap second, 60, is the next minute's first, as Unix time has none.
 pub fn unix_seconds(
     year: u16,
     month: u8,
@@ -117,7 +117,8 @@ pub fn unix_seconds(
         && (1..=31).contains(&day)
         && hour < 24
         && minute < 60
-        && second < 60
+        // A leap second's 60, as the next minute's first.
+        && second <= 60
         && (time_zone == UNSPECIFIED || (-1440..=1440).contains(&time_zone));
     if !valid {
         return None;

@@ -3,7 +3,7 @@
 
 //! The aarch64 steps of booting, which `kernel_main` takes in turn: the exception vectors; the device tree, for the memory map, the command line, PSCI, the timer, the wall clock, the GIC and the CPUs; and each CPU's GIC redistributor and interface.
 //!
-//! Booted through UEFI, by the loader (`crates/boot`), the kernel receives PVH's start information instead, which its magic number tells apart from a device tree's: the memory map and command line from it, and the rest from ACPI's tables (`acpi`), read once the identity map maps them as normal memory, as the GIC is set up (`start_interrupts`); the console, which the SPCR names, is set up then too, writing what was written before it. Without a device tree's PL031, the wall clock is the firmware's, as the loader read it, with the counter's value then.
+//! Booted through UEFI, by the loader (`crates/boot`), the kernel receives PVH's start information instead, which its magic number tells apart from a device tree's: the memory map and command line from it, and the rest from ACPI's tables (`acpi`), read once the identity map maps them as normal memory, as the GIC is set up (`start_interrupts`); the console, which the SPCR names, is set up then too, writing what was written before it. A machine whose SPCR names no UART the kernel drives, or that has none, as Arm's Base Boot Requirements do not allow, has no console, and says nothing, even of a fault. Without a device tree's PL031, the wall clock is the firmware's, as the loader read it, with the counter's value then.
 
 use super::{exceptions, gic, psci, timer};
 use crate::boot_info::{BootInfo, MemoryRegion};
@@ -149,7 +149,7 @@ pub unsafe fn boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
     })
 }
 
-/// What the UEFI loader's start information at `handoff` says: the command line, ACPI's root pointer, kept for `read_acpi`, and the memory map, its RAM as RAM, and as normal memory never allocated, `RESERVED_RAM`, ACPI's tables and the start information itself; the rest, as runtime services' and devices', is device memory.
+/// What the UEFI loader's start information at `handoff` says: the command line, ACPI's root pointer, kept for `read_acpi`, the firmware's clock, and the memory map, its RAM as RAM, and as normal memory never allocated, `RESERVED_RAM`, ACPI's tables, the RAM the firmware keeps and the start information itself; the rest, devices', is device memory.
 ///
 /// # Safety
 /// `handoff` must be the start information the loader wrote.
@@ -177,8 +177,8 @@ unsafe fn uefi_boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
         .iter()
         .filter_map(|region| match region.kind {
             MemoryRegion::RAM => Some(*region),
-            // ACPI's reclaimable tables and its non-volatile storage, E820's kinds 3 and 4.
-            3 | 4 => Some(MemoryRegion::new(
+            // ACPI's reclaimable tables and its non-volatile storage, E820's kinds 3 and 4, and the RAM the firmware keeps, as the loader names it, runtime services' and reserved write-back memory.
+            3 | 4 | MemoryRegion::RESERVED_RAM => Some(MemoryRegion::new(
                 region.address,
                 region.size,
                 MemoryRegion::RESERVED_RAM,

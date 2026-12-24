@@ -83,6 +83,10 @@ mod uefi_main {
             for pages in image.pages(PAGE_SIZE as u64) {
                 let count = ((pages.end - pages.start) / PAGE_SIZE as u64) as usize;
                 if allocate(Some(pages.start), count, MemoryType::LOADER_CODE).is_none() {
+                    uefi::println!(
+                        "base-kernel-boot: the memory at {:#x}, {count} pages, for the kernel is not free",
+                        pages.start
+                    );
                     return Err("the memory the kernel's segments are linked at is not free");
                 }
             }
@@ -289,10 +293,11 @@ mod uefi_main {
             Ok(entry) => entry,
             Err(message) => return fail(message),
         };
-        let Some(block) = allocate(None, START_INFO_PAGES, START_INFO_TYPE) else {
+        // At a multiple of its size, the extra pages taken to align it, so that it lies within one 2 MiB block, and one gigabyte, which the aarch64 kernel's boot tables map as normal memory by its first byte.
+        let Some(block) = allocate(None, 2 * START_INFO_PAGES - 1, START_INFO_TYPE) else {
             return fail("cannot allocate memory for the start information");
         };
-        let base = block.as_ptr() as u64;
+        let base = (block.as_ptr() as u64).next_multiple_of((START_INFO_PAGES * PAGE_SIZE) as u64);
         let Some(layout) = start_info::Layout::new(
             base,
             START_INFO_PAGES * PAGE_SIZE,
@@ -357,6 +362,7 @@ mod uefi_main {
                     descriptor.phys_start,
                     descriptor.page_count,
                     descriptor.ty.0,
+                    descriptor.att.bits(),
                 )
             }),
             regions,
