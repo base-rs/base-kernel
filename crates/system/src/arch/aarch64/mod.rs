@@ -340,8 +340,9 @@ pub fn pci_segments() -> alloc::vec::Vec<crate::drivers::pci::PciSegment> {
     };
     tree.pci_hosts()
         .iter()
+        // A device tree's ECAM starts at the host's first bus; a segment's base is bus 0's, as MCFG gives it.
         .map(|host| crate::drivers::pci::PciSegment {
-            base: host.ecam.address,
+            base: host.ecam.address - (u64::from(host.first_bus) << 20),
             segment: host.domain as u16,
             first_bus: host.first_bus,
             last_bus: host.last_bus,
