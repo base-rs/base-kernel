@@ -36,16 +36,16 @@ pub fn configure<'a>(mut parameters: impl Iterator<Item = &'a [u8]>) {
     let halt = parameters.any(|word| word == b"idle=halt");
     let mwait = arch::has_monitor() && !halt;
     MWAIT.store(mwait, Ordering::Relaxed);
-    crate::kprintln!(
-        "base-kernel: idle CPUs {}",
-        if mwait {
-            "wait in MWAIT"
-        } else if halt {
-            "poll, then halt, as `idle=halt` asks"
-        } else {
-            "poll, then halt, as the CPU has no MWAIT"
-        }
-    );
+    if mwait {
+        crate::kprintln!("base-kernel: idle CPUs wait in MWAIT");
+    } else if halt {
+        crate::kprintln!("base-kernel: idle CPUs poll, then halt, as `idle=halt` asks");
+    } else {
+        crate::kprintln!(
+            "base-kernel: idle CPUs poll, then halt, as {}",
+            arch::WITHOUT_MONITOR
+        );
+    }
 }
 
 /// Running, or ready to run.

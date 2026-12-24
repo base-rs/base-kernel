@@ -5,11 +5,11 @@
 //!
 //! The firmware has already assigned every BAR, so the kernel reads addresses rather than allocating them. Enumeration walks bridges from bus 0 instead of probing every bus, since each configuration access is a VM exit.
 
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 use crate::arch::{inb, inl, inw, outl, outw};
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 use spin::Mutex;
 
 /// A range of PCI buses whose configuration space is memory-mapped (ECAM).
@@ -22,22 +22,22 @@ pub struct PciSegment {
 }
 
 /// The legacy mechanism's address and data ports, and the address's enable bit.
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 const CONFIG_ADDRESS: u16 = 0xCF8;
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 const CONFIG_DATA: u16 = 0xCFC;
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 const CONFIG_ENABLE: u32 = 1 << 31;
 /// A host bridge's base class and subclass.
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 const CLASS_BRIDGE: u8 = 0x06;
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 const SUBCLASS_HOST: u8 = 0x00;
 /// How much of a function's configuration space the legacy ports reach.
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 const PORTS_REACH: u16 = 256;
 /// Held across a legacy access, which writes the address and then reads or writes the data.
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 static PORTS: Mutex<()> = Mutex::new(());
 
 const COMMAND: u16 = 0x04;
@@ -64,11 +64,11 @@ pub struct Function {
 #[derive(Clone, Copy, Debug)]
 enum Config {
     Memory(u64),
-    #[cfg(feature = "pci-ports")]
+    #[cfg(pci_ports)]
     Ports(u32),
 }
 
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 impl Config {
     fn ports(bus: u8, device: u8, function: u8) -> Self {
         Config::Ports(
@@ -95,9 +95,9 @@ impl Function {
                 read_volatile((base + u64::from(offset & 0xFFF)) as *const u8)
             },
             // Beyond the legacy ports' reach: as if absent.
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(_) if offset >= PORTS_REACH => u8::MAX,
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset);
                 inb(port)
@@ -111,9 +111,9 @@ impl Function {
             Config::Memory(base) => unsafe {
                 read_volatile((base + u64::from(offset & 0xFFE)) as *const u16)
             },
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(_) if offset >= PORTS_REACH => u16::MAX,
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset & !1);
                 inw(port)
@@ -127,9 +127,9 @@ impl Function {
             Config::Memory(base) => unsafe {
                 read_volatile((base + u64::from(offset & 0xFFC)) as *const u32)
             },
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(_) if offset >= PORTS_REACH => u32::MAX,
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset & !3);
                 inl(port)
@@ -143,9 +143,9 @@ impl Function {
             Config::Memory(base) => unsafe {
                 write_volatile((base + u64::from(offset & 0xFFE)) as *mut u16, value)
             },
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(_) if offset >= PORTS_REACH => {}
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset & !1);
                 outw(port, value);
@@ -159,9 +159,9 @@ impl Function {
             Config::Memory(base) => unsafe {
                 write_volatile((base + u64::from(offset & 0xFFC)) as *mut u32, value)
             },
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(_) if offset >= PORTS_REACH => {}
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Config::Ports(address) => {
                 let (_guard, port) = Config::select(address, offset & !3);
                 outl(port, value);
@@ -317,7 +317,7 @@ impl Msix {
 #[derive(Clone, Copy)]
 enum Space<'a> {
     Segment(&'a PciSegment),
-    #[cfg(feature = "pci-ports")]
+    #[cfg(pci_ports)]
     Ports,
 }
 
@@ -330,7 +330,7 @@ impl Space<'_> {
                     + (u64::from(device) << 15)
                     + (u64::from(function) << 12),
             ),
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Space::Ports => Config::ports(bus, device, function),
         }
     }
@@ -338,7 +338,7 @@ impl Space<'_> {
     fn covers(&self, bus: u8) -> bool {
         match self {
             Space::Segment(segment) => (segment.first_bus..=segment.last_bus).contains(&bus),
-            #[cfg(feature = "pci-ports")]
+            #[cfg(pci_ports)]
             Space::Ports => true,
         }
     }
@@ -384,7 +384,7 @@ fn scan_bus(space: Space, bus: u8, functions: &mut Vec<Function>, depth: u32) {
 }
 
 /// Whether the legacy configuration ports are there: the address port reads back what was written, as Linux checks (`pci_check_type1`), and, since a monitor without them may echo what was written to any port, 00:00.0 is a host bridge, as Linux's `pci_sanity_check` asks of a bus.
-#[cfg(feature = "pci-ports")]
+#[cfg(pci_ports)]
 fn ports_present() -> bool {
     let echoed = {
         let _guard = PORTS.lock();
@@ -433,11 +433,11 @@ pub fn functions() -> Vec<Function> {
     } else {
         "this image being built without `pci-ecam`"
     };
-    #[cfg(not(feature = "pci-ports"))]
+    #[cfg(not(pci_ports))]
     crate::kprintln!(
         "base-kernel: no PCI devices: {reason}, and without `pci-ports`, there is no way to reach them"
     );
-    #[cfg(feature = "pci-ports")]
+    #[cfg(pci_ports)]
     if ports_present() {
         crate::kprintln!("base-kernel: PCI through the legacy configuration ports, {reason}");
         scan_bus(Space::Ports, 0, &mut functions, 0);

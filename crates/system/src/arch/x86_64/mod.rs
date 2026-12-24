@@ -330,6 +330,9 @@ pub fn disable_interrupts() {
 
 /// Enable interrupts for exactly one `hlt`, then disable them again.
 ///
+/// Why idle CPUs halt rather than wait in MWAIT, where `has_monitor` says they cannot.
+pub const WITHOUT_MONITOR: &str = "the CPU has no MWAIT";
+
 /// Whether the CPU has MONITOR and MWAIT: which GCE's C4 machines, and KVM with `-overcommit cpu-pm=on`, give guests to wait in without exiting; others may advertise them without (see `scheduler`).
 pub fn has_monitor() -> bool {
     cpuid(1, 0).ecx & (1 << 3) != 0

@@ -103,6 +103,9 @@ pub fn disable_interrupts() {
     unsafe { asm!("msr daifset, #2", options(nostack)) };
 }
 
+/// Why idle CPUs halt rather than wait for a write (`has_monitor`).
+pub const WITHOUT_MONITOR: &str = "WFE would only yield to the hypervisor";
+
 /// Whether the idle loop should wait for a write to a line (`monitor`, `wait_for_write_or_interrupt`) rather than for an interrupt: not on aarch64, though every CPU can, through its exclusive monitor and `WFE`, as KVM traps `WFE` when the vCPU shares its CPU, and QEMU's emulation does always, each making it a yield that returns at once; so that an idle CPU would never halt. It waits in `WFI`, woken by the wake SGI.
 pub fn has_monitor() -> bool {
     false

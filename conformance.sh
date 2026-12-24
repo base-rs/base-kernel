@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the conformance suites in `tests/conformance.rs` in QEMU, one boot per case, because the target aborts on panic: conformance.sh [--release] [FILTER]
-# Requires rustup's `cargo` on the PATH.
+# Requires rustup's `cargo` on the PATH. BASE_KERNEL_TARGET is the target to build for, by default x86_64-unknown-hermit; aarch64-unknown-hermit's boots in QEMU's `virt` machine.
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -11,14 +11,15 @@ if [ "${1:-}" = "--release" ]; then
 fi
 FILTER="${1:-}"
 TIMEOUT="${CONFORMANCE_TIMEOUT:-60}"
+TARGET="${BASE_KERNEL_TARGET:-x86_64-unknown-hermit}"
 
 # `cargo test` boots the test binary through `crates/system/run.sh`, passing libtest's arguments as the program's.
 test_case() {
 	BASE_KERNEL_CPUS="${BASE_KERNEL_CPUS:-2}" timeout "$TIMEOUT" \
-		cargo test -q $PROFILE --target x86_64-unknown-hermit --test conformance -- "$@" 2>&1
+		cargo test -q $PROFILE --target "$TARGET" --test conformance -- "$@" 2>&1
 }
 
-cargo test -q $PROFILE --target x86_64-unknown-hermit --test conformance --no-run 2>/dev/null || {
+cargo test -q $PROFILE --target "$TARGET" --test conformance --no-run 2>/dev/null || {
 	echo "FAIL the conformance tests do not build"
 	exit 1
 }

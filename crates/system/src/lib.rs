@@ -9,32 +9,17 @@
 #![cfg(target_os = "hermit")]
 #![no_std]
 
-// An x86_64 platform's image needs a way to time and to reach PCI: at least one of each; and virtio-net, if it has it, one of virtio's transports (see `Cargo.toml`). An image with no network driver has loopback alone. aarch64's timer is the generic timer, and its PCI the ECAM alone.
+// An x86_64 platform's image needs a way to time and to reach PCI: at least one of each; and virtio-net, if it has it, one of virtio's transports (see `Cargo.toml`). An image with no network driver has loopback alone. aarch64's timer is the generic timer, and its PCI the ECAM alone, so that the x86_64 capabilities do nothing there (`build.rs`).
 #[cfg(all(
     target_arch = "x86_64",
     not(any(feature = "timer-tsc-deadline", feature = "timer-apic-oneshot"))
 ))]
 compile_error!("enable `timer-tsc-deadline` or `timer-apic-oneshot`, or a `platform-…` feature");
-#[cfg(all(
-    target_arch = "x86_64",
-    not(any(feature = "pci-ecam", feature = "pci-ports"))
-))]
+#[cfg(all(target_arch = "x86_64", not(any(feature = "pci-ecam", pci_ports))))]
 compile_error!("enable `pci-ecam` or `pci-ports`, or a `platform-…` feature");
 #[cfg(all(
-    not(target_arch = "x86_64"),
-    any(
-        feature = "timer-tsc-deadline",
-        feature = "timer-apic-oneshot",
-        feature = "pci-ports",
-        feature = "virtio-legacy"
-    )
-))]
-compile_error!(
-    "`timer-tsc-deadline`, `timer-apic-oneshot`, `pci-ports` and `virtio-legacy` are x86_64's alone"
-);
-#[cfg(all(
     feature = "virtio-net",
-    not(any(feature = "virtio-modern", feature = "virtio-legacy"))
+    not(any(feature = "virtio-modern", virtio_legacy))
 ))]
 compile_error!("`virtio-net` needs `virtio-modern` or `virtio-legacy`, or a `platform-…` feature");
 #[cfg(all(
