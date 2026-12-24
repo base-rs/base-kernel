@@ -947,8 +947,8 @@ impl Stack {
         self.tcp.wait_writable(id, waker)
     }
 
-    pub fn tcp_forget_waiter(&mut self, id: tcp::SocketId, waker: &Waker) {
-        self.tcp.forget_waiter(id, waker);
+    pub fn tcp_forget_waiter(&mut self, id: tcp::SocketId, task: crate::WakerIdentity) {
+        self.tcp.forget_waiter(id, task);
     }
 
     pub fn tcp_waiters(&self, id: tcp::SocketId) -> Result<usize, Error> {

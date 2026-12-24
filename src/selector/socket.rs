@@ -6,7 +6,7 @@
 //! UDP sockets live in shard `network::UDP`. A TCP socket opens in the running CPU's shard, and moves, while unbound, to shard `p % n` when bound to port `p` of `n` shards, so that every binding of a port is in one shard; binding, listening or connecting settles it where it is. A listener listens in every shard, as the same address, since the device chooses which shard a connection's first segment reaches; `accept` takes from the running CPU's shard first. Handles look up where their socket is at each operation.
 
 use super::{Core, KernelSelector, NameResolver};
-use base_kernel_net::{SocketId, tcp};
+use base_kernel_net::{SocketId, WakerIdentity, tcp};
 use base_kernel_system::network;
 use base_scheduler::{
     BufferPoolOptions, BufferPooling, Cancellation, HeapBufferPool, OperationResult, SocketAccept,
@@ -284,17 +284,17 @@ pub(crate) fn unspecified(ipv6: bool) -> SocketAddr {
     SocketAddr::new(ip, 0)
 }
 
-/// The waker a pending TCP operation registered with a socket, forgotten if the operation is dropped before it completes, so that abandoned and cancelled operations leave nothing behind.
+/// The task whose waker a pending TCP operation registered with a socket, forgotten if the operation is dropped before it completes, so that abandoned and cancelled operations leave nothing behind: its identity, not a clone of its waker, as the task outlives the operation, which saves counting a reference to it on each wait.
 pub(crate) struct Waiting {
     located: Located,
-    waker: Option<Waker>,
+    task: Option<WakerIdentity>,
 }
 
 impl Waiting {
     pub(crate) fn new(located: Located) -> Self {
         Self {
             located,
-            waker: None,
+            task: None,
         }
     }
 
@@ -304,19 +304,17 @@ impl Waiting {
             self.forget();
             self.located = located;
         }
-        self.waker = Some(waker.clone());
+        self.task = Some(WakerIdentity::of(waker));
     }
 
     pub(crate) fn clear(&mut self) {
-        self.waker = None;
+        self.task = None;
     }
 
     fn forget(&mut self) {
-        if let Some(waker) = self.waker.take() {
+        if let Some(task) = self.task.take() {
             let (shard, id) = self.located;
-            network::with(shard, |network| {
-                network.stack().tcp_forget_waiter(id, &waker)
-            });
+            network::with(shard, |network| network.stack().tcp_forget_waiter(id, task));
         }
     }
 }
@@ -363,7 +361,9 @@ pub(crate) async fn wait_for<T>(
             }
             // `close` marks the selector closed before waking waiters under the lock: look again while holding it, so that a close since the check above is not missed.
             if let Err(error) = selector.check_open() {
-                network.stack().tcp_forget_waiter(id, context.waker());
+                network
+                    .stack()
+                    .tcp_forget_waiter(id, WakerIdentity::of(context.waker()));
                 return Some(Attempt::Done(Err(error.into())));
             }
             None

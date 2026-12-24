@@ -862,11 +862,11 @@ impl TcpSockets {
         Ok(())
     }
 
-    /// Forget a waker registered for an operation that has been abandoned.
-    pub fn forget_waiter(&mut self, id: SocketId, waker: &Waker) {
+    /// Forget the waker of `task` registered for an operation that has been abandoned.
+    pub fn forget_waiter(&mut self, id: SocketId, task: crate::WakerIdentity) {
         if let Ok(socket) = find_mut(&mut self.slots, id) {
-            socket.readers.retain(|waiting| !waiting.will_wake(waker));
-            socket.writers.retain(|waiting| !waiting.will_wake(waker));
+            socket.readers.retain(|waiting| !task.matches(waiting));
+            socket.writers.retain(|waiting| !task.matches(waiting));
         }
     }
 

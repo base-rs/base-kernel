@@ -532,8 +532,11 @@ fn wakes_every_waiter_when_asked_and_forgets_abandoned_ones() {
     let (_, waiting) = waker();
     stack.tcp_wait_readable(server, &waiting).unwrap();
     stack.tcp_wait_writable(client, &waiting).unwrap();
-    stack.tcp_forget_waiter(client, &waiting);
-    stack.tcp_forget_waiter(TcpId::default_for_tests(), &waiting);
+    stack.tcp_forget_waiter(client, crate::WakerIdentity::of(&waiting));
+    stack.tcp_forget_waiter(
+        TcpId::default_for_tests(),
+        crate::WakerIdentity::of(&waiting),
+    );
     assert_eq!(stack.tcp_waiters(client), Ok(0));
     assert_eq!(stack.take_all_waiters().len(), 1);
     assert_eq!(
@@ -990,7 +993,7 @@ fn reads_shut_down_and_readiness_of_connections() {
     // A waiter registered and forgotten leaves nothing behind.
     let (_, waiting) = waker();
     stack.tcp_wait_readable(client, &waiting).unwrap();
-    stack.tcp_forget_waiter(client, &waiting);
+    stack.tcp_forget_waiter(client, crate::WakerIdentity::of(&waiting));
     assert_eq!(stack.tcp_waiters(client), Ok(0));
     // A connection blocked on a full device stays blocked while another one finishes.
     let blocked = stack.tcp_open();
