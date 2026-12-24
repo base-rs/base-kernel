@@ -117,6 +117,16 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> Cpuid {
     }
 }
 
+/// How many low bits of an x2APIC ID number the hyperthreads of one core (CPUID leaf 0xB's first level, of SMT), if the processor says.
+pub fn thread_bits() -> Option<u32> {
+    if cpuid(0, 0).eax < 0x0B {
+        return None;
+    }
+    let level = cpuid(0x0B, 0);
+    // The level's type, 1 for SMT, and the shift to the next level's ID.
+    ((level.ecx >> 8) & 0xFF == 1).then_some(level.eax & 0x1F)
+}
+
 /// Whether the processor supports 1 GiB pages.
 pub fn has_gigabyte_pages() -> bool {
     cpuid(0x8000_0001, 0).edx & (1 << 26) != 0

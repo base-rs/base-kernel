@@ -988,8 +988,9 @@ impl Shard {
         {
             self.interrupted = true;
             kprintln!(
-                "base-kernel: network: shard {}'s first interrupt",
-                self.index
+                "base-kernel: network: shard {}'s first interrupt, on CPU {}",
+                self.index,
+                crate::cpu::current_index()
             );
         }
         if let Some(device) = &mut self.device {
