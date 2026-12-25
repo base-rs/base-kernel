@@ -105,7 +105,7 @@ mismatch_check() {
 	fi
 }
 
-# dhcp_check [NAME LINES VARIABLE=VALUE...]: boot the `network` example, built for CHECK_TARGET (x86_64-unknown-hermit by default), on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port; with NAME, on the machine the variables make for `run.sh`, its log having each of LINES, patterns separated by `|`, so that the check shows the machine is as asked.
+# dhcp_check [NAME LINES VARIABLE=VALUE...]: boot the `network` example, built for CHECK_TARGET (x86_64-unknown-hermit by default), on QEMU's user-mode network without an address, which it must lease from QEMU's DHCP server before the program starts, with its router and DNS server, and echo a megabyte over TCP through a forwarded port, shard 0's queue pair having interrupted; with NAME, on the machine the variables make for `run.sh`, its log having each of LINES, patterns separated by `|`, so that the check shows the machine is as asked.
 dhcp_check() {
 	local name="${1:+ ($1)}" lines="${2:-}"
 	shift $(($# > 1 ? 2 : $#))
@@ -139,6 +139,8 @@ sys.exit(echoed != data)
 	wait "$vm"
 	local status=$?
 	[ "$status" -eq 0 ] || problems+=("status $status")
+	# The echo's frames came by the device's interrupts, as the example's report says at its end, and not by polling alone.
+	grep -q "shards whose queue pairs have interrupted: 0" "$log" || problems+=("shard 0's queue pair never interrupted")
 	local line
 	while IFS= read -r line; do
 		[ -z "$line" ] || grep -q "$line" "$log" || problems+=("no \"$line\"")
@@ -449,11 +451,11 @@ aarch64_check() {
 		fi
 	done
 	# The network, from the PCI device whose BARs the kernel placed, its MSI-X through the ITS.
-	CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64" "BARs placed in the host bridge's windows|shards whose queue pairs have interrupted: 0"
+	CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64" "BARs placed in the host bridge's windows"
 	# Through UEFI and the loader, the firmware's BARs, ACPI's CPUs started through PSCI, and MSI-X through the ITS by the IORT's device IDs; the loader and the disk's writer built first, so that their building is not the boot's wait.
 	if [ -r /usr/share/edk2/aarch64/QEMU_EFI.fd ] || [ -r /usr/share/AAVMF/AAVMF_CODE.fd ] || [ -n "${BASE_KERNEL_AAVMF_CODE:-}" ]; then
 		cargo build -q -p base-kernel-boot --target aarch64-unknown-uefi && cargo build -q -p base-kernel-image
-		CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64, through UEFI" "booted through UEFI; ACPI's tables|shards whose queue pairs have interrupted: 0" BASE_KERNEL_BOOT=uefi
+		CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64, through UEFI" "booted through UEFI; ACPI's tables" BASE_KERNEL_BOOT=uefi
 	elif [ -n "$AARCH64_ONLY" ]; then
 		echo "FAIL aarch64: no AAVMF, aarch64's UEFI firmware (qemu-efi-aarch64, edk2-aarch64), for booting through UEFI"
 		failures=$((failures + 1))

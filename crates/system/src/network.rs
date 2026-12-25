@@ -799,7 +799,7 @@ impl Shard {
             .and_then(crate::drivers::net::QueuePair::statistics)
     }
 
-    /// Whether the queue pair has interrupted since its interrupts were routed: which a device whose interrupts never arrive has not, its owner woken by its timers alone. Read when asked, rather than said on the console as it happens, as a shard that wrote to the console before it answered would make its first frame wait for every character's trip to the host.
+    /// Whether the queue pair has interrupted since the shard's owner registered for its interrupts, a device reset keeping the registration and so this: which a device whose interrupts never arrive has not, its owner woken by its timers alone. Read when asked, rather than said on the console as it happens, as a shard that wrote to the console before it answered would make its first frame wait for every character's trip to the host.
     pub fn has_interrupted(&self) -> bool {
         self.registration
             .as_ref()
