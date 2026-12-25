@@ -238,8 +238,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 drop(thread);
             }
             None if !polled => {
-                // Poll until work arrives, a device interrupts, a timer is due, or the polling time is over; then look again, halting if there is still nothing to do. Interrupts are enabled meanwhile, so that a device's is taken at once.
-                let enqueued = cpu.wake.enqueued.load(Ordering::Acquire);
+                // Poll until work arrives, a device interrupts, a timer is due, or the polling time is over; then look again, halting if there is still nothing to do. Interrupts are enabled meanwhile, so that a device's is taken at once. Work is told by the count as the queue was found empty, under its lock, so that a thread made ready since ends the poll at once, as it ends a wait in MWAIT.
                 let end = (now + POLL_NANOSECONDS).min(deadline.unwrap_or(u64::MAX));
                 let quiet = || {
                     cpu.wake.enqueued.load(Ordering::Acquire) == enqueued

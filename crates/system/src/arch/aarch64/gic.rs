@@ -145,6 +145,7 @@ pub fn init_distributor() -> Result<(), &'static str> {
             core::hint::spin_loop();
         }
     };
+    // `GICD_TYPER2` reads as 0 on a GIC without GICv4.1, as a reserved register; Linux reads it so too, but on Cavium's ThunderX, whose GIC faults on it (erratum 38539), a machine none of the clouds this kernel runs on offers.
     let without_active_state =
         read(distributor + DISTRIBUTOR_TYPE_2 as u64) & TYPE_2_SGIS_WITHOUT_ACTIVE_STATE != 0;
     control(0);
