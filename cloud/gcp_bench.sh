@@ -83,8 +83,6 @@ if [ "$arch" = aarch64 ] || [ "$client_arch" = aarch64 ]; then
 	rustup target list --installed --toolchain "$toolchain" 2>/dev/null | grep -x aarch64-unknown-linux-gnu >/dev/null ||
 		{ echo "cloud/gcp_bench.sh: an Arm machine's Linux programs need aarch64's standard library: rustup toolchain install $toolchain --target aarch64-unknown-linux-gnu" >&2; exit 2; }
 fi
-# The profiler samples by x86_64's performance counters' non-maskable interrupts, which aarch64 does not have yet.
-[ -z "$profile" ] || [ "$arch" = x86_64 ] || { echo "cloud/gcp_bench.sh: --profile is for x86_64 machine types alone so far" >&2; exit 2; }
 # Each command that makes, uses or deletes something in the project: printed, and run unless dry.
 cloud() {
 	echo "+ $*" >&2
@@ -154,10 +152,10 @@ trap cleanup EXIT
 # Build the bench from the checkout at $1, in target directory $2, to the ELF $3.
 build_kernel() {
 	if [ -n "$profile" ]; then
-		(cd "$1" && CARGO_TARGET_DIR="$2/frame-pointers" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-			CARGO_TARGET_X86_64_UNKNOWN_HERMIT_RUSTFLAGS="-C force-frame-pointers=yes" \
-			cargo build -q --release --target x86_64-unknown-hermit --no-default-features --features platform-gce,profiler --example bench)
-		cp "$2/frame-pointers/x86_64-unknown-hermit/release/examples/bench" "$3"
+		(cd "$1" && env CARGO_TARGET_DIR="$2/frame-pointers" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+			"CARGO_TARGET_$(tr a-z A-Z <<<"$arch")_UNKNOWN_HERMIT_RUSTFLAGS=-C force-frame-pointers=yes" \
+			cargo build -q --release --target "$arch-unknown-hermit" --no-default-features --features platform-gce,profiler --example bench)
+		cp "$2/frame-pointers/$arch-unknown-hermit/release/examples/bench" "$3"
 	else
 		(cd "$1" && CARGO_TARGET_DIR="$2" cargo build -q --release --target "$arch-unknown-hermit" --no-default-features --features platform-gce --example bench)
 		cp "$2/$arch-unknown-hermit/release/examples/bench" "$3"

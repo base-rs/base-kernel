@@ -108,6 +108,12 @@ pub unsafe fn boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
     if let Some(interrupt) = tree.timer().and_then(|timer| timer.virtual_timer) {
         timer::INTERRUPT.store(interrupt.id(), Ordering::Relaxed);
     }
+    // The profiler's, which a kernel built without it leaves alone.
+    if cfg!(feature = "profiler")
+        && let Some(interrupt) = tree.performance_monitor()
+    {
+        gic::PERFORMANCE_MONITOR.store(interrupt.id(), Ordering::Relaxed);
+    }
     if let Some(clock) = tree.rtc() {
         timer::REAL_TIME_CLOCK.store(clock.address, Ordering::Relaxed);
     }
@@ -233,6 +239,11 @@ fn read_acpi() -> Result<(), &'static str> {
     }
     if let Some(interrupt) = crate::acpi::virtual_timer() {
         timer::INTERRUPT.store(interrupt, Ordering::Relaxed);
+    }
+    if cfg!(feature = "profiler")
+        && let Some(interrupt) = crate::acpi::performance_monitor()
+    {
+        gic::PERFORMANCE_MONITOR.store(interrupt, Ordering::Relaxed);
     }
     let gic = crate::acpi::gic()?;
     // Version 0 leaves it to the GIC's own registers to say.

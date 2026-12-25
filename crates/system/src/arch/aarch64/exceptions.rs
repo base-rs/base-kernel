@@ -3,7 +3,7 @@
 
 //! Exceptions, at EL1: the vector table (`VBAR_EL1`), whose first group, for exceptions taken from code on `SP_EL0`, as every thread and idle loop runs, is the one the kernel uses; the second, from code on `SP_EL1`, the exception stack, would be a fault while handling one.
 //!
-//! Faults save every register on the CPU's exception stack, where a thread's stack overflow can still be reported, and report them, as x86_64's do, before the machine stops. IRQs, taken only while the CPU is idle, are taken and ended in assembly: an LPI, one of a slot's (`gic::LPIS_PER_SLOT`), or an SPI a slot was routed (`gic::route_spi`), sets its slot's bit in the CPU's pending interrupts (`cpu::Cpu::interrupts`), which the idle loop dispatches; the virtual timer's is quieted by turning the timer off, which the idle loop arms again; the wake SGI only wakes.
+//! Faults save every register on the CPU's exception stack, where a thread's stack overflow can still be reported, and report them, as x86_64's do, before the machine stops. IRQs, taken only while the CPU is idle, are taken and ended in assembly, but for the profiler's, taken in threads too, built with it (`gic`), which `profile` takes, its handler's registers saved here: an LPI, one of a slot's (`gic::LPIS_PER_SLOT`), or an SPI a slot was routed (`gic::route_spi`), sets its slot's bit in the CPU's pending interrupts (`cpu::Cpu::interrupts`), which the idle loop dispatches; the virtual timer's is quieted by turning the timer off, which the idle loop arms again; the wake SGI only wakes.
 
 use crate::cpu::Cpu;
 use core::arch::asm;
@@ -95,6 +95,13 @@ interrupt_entry:
     cmp     x1, #4
     b.lo    5f
     msr     icc_eoir1_el1, x0
+    .if {profiling}
+    // The performance monitors' overflow: the profiler's, taken in a thread too.
+    adrp    x1, {sampled}
+    ldr     w1, [x1, :lo12:{sampled}]
+    cmp     x0, x1
+    b.eq    10f
+    .endif
     // An LPI: this CPU's slot of its block.
     mov     x1, #{first_lpi}
     cmp     x0, x1
@@ -157,6 +164,83 @@ interrupt_entry:
     ldp     x2, x3, [sp, #16]
     ldp     x0, x1, [sp], #32
     eret
+    .if {profiling}
+10:
+    // The registers the profiler's handler may change, beyond the four saved: x4 to x18, the frame pointer and the link register, the SIMD registers and their controls and status; and the interrupt, in x0.
+    sub     sp, sp, #672
+    stp     x4, x5, [sp]
+    stp     x6, x7, [sp, #16]
+    stp     x8, x9, [sp, #32]
+    stp     x10, x11, [sp, #48]
+    stp     x12, x13, [sp, #64]
+    stp     x14, x15, [sp, #80]
+    stp     x16, x17, [sp, #96]
+    stp     x18, x0, [sp, #112]
+    stp     x29, x30, [sp, #128]
+    stp     q0, q1, [sp, #160]
+    stp     q2, q3, [sp, #192]
+    stp     q4, q5, [sp, #224]
+    stp     q6, q7, [sp, #256]
+    stp     q8, q9, [sp, #288]
+    stp     q10, q11, [sp, #320]
+    stp     q12, q13, [sp, #352]
+    stp     q14, q15, [sp, #384]
+    stp     q16, q17, [sp, #416]
+    stp     q18, q19, [sp, #448]
+    stp     q20, q21, [sp, #480]
+    stp     q22, q23, [sp, #512]
+    stp     q24, q25, [sp, #544]
+    stp     q26, q27, [sp, #576]
+    stp     q28, q29, [sp, #608]
+    stp     q30, q31, [sp, #640]
+    mrs     x1, fpcr
+    mrs     x2, fpsr
+    stp     x1, x2, [sp, #144]
+    // The interrupted instruction, frame pointer and stack pointer, a thread's or an idle loop's.
+    mrs     x0, elr_el1
+    mov     x1, x29
+    mrs     x2, sp_el0
+    bl      profile_interrupt
+    ldp     x1, x2, [sp, #144]
+    msr     fpcr, x1
+    msr     fpsr, x2
+    ldp     q0, q1, [sp, #160]
+    ldp     q2, q3, [sp, #192]
+    ldp     q4, q5, [sp, #224]
+    ldp     q6, q7, [sp, #256]
+    ldp     q8, q9, [sp, #288]
+    ldp     q10, q11, [sp, #320]
+    ldp     q12, q13, [sp, #352]
+    ldp     q14, q15, [sp, #384]
+    ldp     q16, q17, [sp, #416]
+    ldp     q18, q19, [sp, #448]
+    ldp     q20, q21, [sp, #480]
+    ldp     q22, q23, [sp, #512]
+    ldp     q24, q25, [sp, #544]
+    ldp     q26, q27, [sp, #576]
+    ldp     q28, q29, [sp, #608]
+    ldp     q30, q31, [sp, #640]
+    ldp     x29, x30, [sp, #128]
+    ldp     x18, x1, [sp, #112]
+    // Deactivated once the handler has cleared the overflow, as the interrupt is a level's, which would otherwise come again at once.
+    msr     icc_dir_el1, x1
+    ldp     x16, x17, [sp, #96]
+    ldp     x14, x15, [sp, #80]
+    ldp     x12, x13, [sp, #64]
+    ldp     x10, x11, [sp, #48]
+    ldp     x8, x9, [sp, #32]
+    ldp     x6, x7, [sp, #16]
+    ldp     x4, x5, [sp]
+    add     sp, sp, #672
+    cbnz    w0, 5b
+    // Not the profiler's to take: reported as any IRQ out of place is, the machine stopped.
+    ldp     x2, x3, [sp, #16]
+    ldp     x0, x1, [sp], #32
+    sub     sp, sp, #(36 * 8)
+    stp     x0, x1, [sp]
+    mov     x0, #1
+    b       save_and_report
+    .endif
     .popsection
     "#,
     first_lpi = const super::gic::FIRST_LPI,
@@ -167,6 +251,8 @@ interrupt_entry:
     pending = const offset_of!(Cpu, interrupts),
     late = const offset_of!(Cpu, late_eoi),
     timer = sym super::timer::INTERRUPT,
+    profiling = const cfg!(feature = "profiler") as u32,
+    sampled = sym super::gic::PERFORMANCE_MONITOR,
 );
 
 unsafe extern "C" {

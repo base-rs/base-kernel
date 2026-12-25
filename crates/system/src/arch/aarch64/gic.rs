@@ -4,6 +4,8 @@
 //! The GICv3 interrupt controller (Arm IHI 0069): its distributor, for shared peripheral interrupts (SPIs) such as a UART's; a redistributor for each CPU, for its software-generated interrupts (SGIs), the kernel's wakes, and its private ones (PPIs), the virtual timer's; and each CPU's interface, its system registers, through which the IRQ path (`exceptions`) takes and ends them.
 //!
 //! Every interrupt is in group 1, at one priority, so that none preempts another, and ends in two steps (EOImode 1): its priority dropped as it is taken, and it is deactivated then too, but for a kernel handler's, which `end_late_interrupts` deactivates once the handler has run, so that a level-triggered source is quiet before it can interrupt again. Device vectors are LPIs, which MSI-X delivers through an ITS, from `FIRST_LPI`, a block of `interrupt::DEVICE_VECTORS` for each CPU, as an LPI is delivered to one.
+//!
+//! Built with the profiler, the performance monitors' overflow interrupt (`PERFORMANCE_MONITOR`) has a priority above the rest, and above the priority mask threads then run behind (`PRIORITY_MASKED`), with IRQs unmasked, so that it alone reaches them, as x86_64's non-maskable interrupt does, as Linux's pseudo-NMIs do.
 
 use crate::interrupt::DEVICE_VECTORS;
 use core::arch::asm;
@@ -74,8 +76,17 @@ const SGI_DISABLE: usize = 0x0180;
 const SGI_DEACTIVATE: usize = 0x0380;
 const SGI_PRIORITY: usize = 0x0400;
 
-/// The one priority every interrupt has, which the priority mask lets through.
+/// The one priority every interrupt has, but the profiler's.
 const PRIORITY: u8 = 0x80;
+
+/// The performance monitors' overflow interrupt, each CPU's PPI, as the firmware names it, which the profiler samples by, at `SAMPLING_PRIORITY`, and the IRQ path hands to it; `NO_INTERRUPT` without one, or built without the profiler.
+pub static PERFORMANCE_MONITOR: AtomicU32 = AtomicU32::new(NO_INTERRUPT);
+pub const NO_INTERRUPT: u32 = u32::MAX;
+
+/// The profiler's interrupt's priority, above every other's; and the priority masks: `PRIORITY_MASKED`, between the two, which threads run behind, built with the profiler, and `PRIORITY_UNMASKED`, which lets every priority through. A GIC keeps at least the top four bits of each, and, with two security states, gives non-secure software the top half of its priorities, each value shifted right one and its top bit set, which keeps their order.
+const SAMPLING_PRIORITY: u8 = 0x40;
+pub const PRIORITY_MASKED: u64 = 0x60;
+pub const PRIORITY_UNMASKED: u64 = 0xFF;
 
 /// Record where the distributor's, redistributors' and ITS's registers are, as the device tree says, before `init_distributor`.
 pub fn locate(distributor: u64, redistributors: &[(u64, u64)], its: Option<u64>) {
@@ -203,7 +214,7 @@ fn redistributor() -> Option<u64> {
     None
 }
 
-/// Set up this CPU's redistributor and interface, the CPU being entry `index`: awake; its wake SGI and the virtual timer's PPI in group 1, at `PRIORITY`, enabled; its LPIs, where the ITS is set up; and its interface taking group 1 at any priority, in two steps.
+/// Set up this CPU's redistributor and interface, the CPU being entry `index`: awake; its wake SGI and the virtual timer's PPI in group 1, at `PRIORITY`, enabled, and, built with the profiler, the performance monitors' PPI, at `SAMPLING_PRIORITY`; its LPIs, where the ITS is set up; and its interface taking group 1 in two steps, at any priority, or, built with the profiler, behind `PRIORITY_MASKED`, with IRQs unmasked, as threads then run.
 pub fn init_cpu(index: usize) -> Result<(), &'static str> {
     let frame = redistributor().ok_or("no GICv3 redistributor is this CPU's")?;
     let processor = (read64(frame + REDISTRIBUTOR_TYPE as u64) >> 8) & 0xFFFF;
@@ -232,7 +243,29 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
             )
         };
     }
-    write(private + SGI_ENABLE as u64, (1 << WAKE) | (1 << timer));
+    let mut enabled = (1 << WAKE) | (1 << timer);
+    let sampled = PERFORMANCE_MONITOR.load(Ordering::Relaxed);
+    if (16..32).contains(&sampled) && sampled != timer {
+        let priorities = (private + SGI_PRIORITY as u64) as usize;
+        // SAFETY: Bytes of the priority registers, which are byte-accessible.
+        let (sampling, other) = unsafe {
+            super::write8(priorities + sampled as usize, SAMPLING_PRIORITY);
+            (
+                super::read8(priorities + sampled as usize),
+                super::read8(priorities + timer as usize),
+            )
+        };
+        // A GIC that kept too few of the priorities' bits to tell them apart has no interrupt for the profiler.
+        if sampling < other {
+            enabled |= 1 << sampled;
+        } else {
+            PERFORMANCE_MONITOR.store(NO_INTERRUPT, Ordering::Relaxed);
+            crate::kprintln!(
+                "base-kernel: GICv3: the performance monitors' interrupt cannot be given a priority above the others', {sampling:#x} against {other:#x}, so there is no profiler"
+            );
+        }
+    }
+    write(private + SGI_ENABLE as u64, enabled);
     let physical_lpis = read64(frame + REDISTRIBUTOR_TYPE as u64) & 1 != 0;
     if index == MAXIMUM_CPUS {
         crate::kprintln!(
@@ -251,7 +284,13 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
             ),
         }
     }
-    // SAFETY: This CPU's interface's registers: system register access (`ICC_SRE_EL1.SRE`), every priority let through, no subpriorities, ending in two steps (`ICC_CTLR_EL1.EOImode`), and group 1 enabled.
+    // Built with the profiler, the priority mask is the one threads run behind, IRQs unmasked below.
+    let mask = if cfg!(feature = "profiler") {
+        PRIORITY_MASKED
+    } else {
+        PRIORITY_UNMASKED
+    };
+    // SAFETY: This CPU's interface's registers: system register access (`ICC_SRE_EL1.SRE`), the priority mask, no subpriorities, ending in two steps (`ICC_CTLR_EL1.EOImode`), and group 1 enabled.
     unsafe {
         asm!(
             "mrs {value}, icc_sre_el1",
@@ -267,9 +306,14 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
             "msr icc_igrpen1_el1, {value}",
             "isb",
             value = out(reg) _,
-            mask = in(reg) 0xFFu64,
+            mask = in(reg) mask,
             options(nostack),
         )
+    };
+    #[cfg(feature = "profiler")]
+    // SAFETY: Behind the priority mask, only the profiler's interrupt is taken, whose handler preserves every register and returns.
+    unsafe {
+        asm!("msr daifclr, #2", options(nostack))
     };
     Ok(())
 }

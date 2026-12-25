@@ -79,8 +79,8 @@ def main():
         sys.exit("profile.py: the profile has no samples")
     seconds = header.get("nanoseconds", 0) / 1e9
     rate = header.get("rate", 0)
-    # The rate is of the TSC's ticks, not the cores' cycles, which a core clocked faster counts more of: a busy CPU takes more samples a second than the rate, and so the samples tell shares of the cycles, not how many CPUs were busy.
-    print(f"{total} samples over {seconds:.1f} s, each of about 1/{rate} s of the TSC's ticks of a CPU's cycles")
+    # The rate is of a second's cycles as the kernel took them: on x86_64, the TSC's ticks, which a core clocked faster exceeds, taking more samples a second than the rate; on aarch64, the cycles counted against the generic timer. The samples tell shares of the cycles, not how many CPUs were busy.
+    print(f"{total} samples over {seconds:.1f} s, each of about 1/{rate} s of a CPU's cycles")
     for index, samples, dropped, stray in cpus:
         print(f"  cpu {index}: {samples} samples, {dropped} dropped, {stray} stray")
     if others:

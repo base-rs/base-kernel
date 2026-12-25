@@ -189,6 +189,11 @@ impl<'a> DeviceTree<'a> {
             frequency: node.property("clock-frequency").and_then(Property::as_u32),
         })
     }
+
+    /// The performance monitors' overflow interrupt (`arm,armv8-pmuv3`), each CPU's PPI: the first enabled node's first interrupt; none without one, or if it cannot be decoded.
+    pub fn performance_monitor(&self) -> Option<Interrupt> {
+        self.enabled_compatible(&["arm,armv8-pmuv3"])?.interrupt(0)
+    }
 }
 
 /// The enabled children of `node` compatible with `compatible`.
