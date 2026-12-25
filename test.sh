@@ -139,7 +139,7 @@ sys.exit(echoed != data)
 	wait "$vm"
 	local status=$?
 	[ "$status" -eq 0 ] || problems+=("status $status")
-	# The echo's frames came by the device's interrupts, as the example's report says at its end, and not by polling alone.
+	# Shard 0's queue pair interrupted at least once, as the example's report says at its end, which a device whose interrupts never arrive, served by polling alone, does not.
 	grep -q "shards whose queue pairs have interrupted: 0" "$log" || problems+=("shard 0's queue pair never interrupted")
 	local line
 	while IFS= read -r line; do
