@@ -123,25 +123,20 @@ fn sets_up_dqo_queues_without_page_lists() {
 }
 
 #[test]
-fn says_its_first_completions() {
+fn says_nothing_of_its_first_completions() {
     let model = device();
     let mut gvnic = started(&model, 1);
+    let said = model.state().notes.len();
     let pair = &mut gvnic.pairs[0];
     pair.transmitter().send(|_| Some(60));
     pair.flush();
-    pair.reclaim();
+    assert_eq!(pair.reclaim(), 1);
     model
         .state()
         .deliver_dqo(0, &frame(64, 0), true, false, None);
-    pair.receive(64, |_, _, _| {});
-    let notes = model.state().notes.clone();
-    assert_eq!(
-        notes[1..],
-        [
-            "queue pair 0's first transmit completion of kind 2: 0x0",
-            "queue pair 0's first receive completion: length 64, error false, end true, buffer 0, status 0x02, verified false",
-        ]
-    );
+    assert_eq!(pair.receive(64, |_, _, _| {}), 1);
+    // A first completion is not said, as saying it on the console would hold up the frame's answer.
+    assert_eq!(model.state().notes.len(), said);
 }
 
 #[test]

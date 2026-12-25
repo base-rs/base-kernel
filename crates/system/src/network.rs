@@ -187,8 +187,6 @@ pub struct Shard {
     /// The thread that polls the queue pair, to wake when the stack's timers need it sooner than `waited`, the deadline it last took into its wait.
     owner: Option<Arc<Thread>>,
     waited: Option<u64>,
-    /// Whether the queue pair's first interrupt has been said.
-    interrupted: bool,
     /// Senders waiting for room in the transmit queue.
     transmit_waiters: Vec<Waker>,
     /// Tasks made ready, to wake once the lock is released.
@@ -241,7 +239,6 @@ fn shard(
         registration: None,
         owner: None,
         waited: None,
-        interrupted: false,
         transmit_waiters: Vec::new(),
         woken: Vec::new(),
         received: 0,
@@ -802,6 +799,13 @@ impl Shard {
             .and_then(crate::drivers::net::QueuePair::statistics)
     }
 
+    /// Whether the queue pair has interrupted since the shard's owner registered for its interrupts, or, before it has one, since boot routed them to the recorder; which a device reset keeps: which a device whose interrupts never arrive has not, its owner woken by its timers alone. Read when asked, rather than said on the console as it happens, as a shard that wrote to the console before it answered would make its first frame wait for every character's trip to the host.
+    pub fn has_interrupted(&self) -> bool {
+        self.registration
+            .as_ref()
+            .is_some_and(Registration::has_interrupted)
+    }
+
     pub fn has_device(&self) -> bool {
         self.device.is_some()
     }
@@ -978,21 +982,8 @@ impl Shard {
         })
     }
 
-    /// For the owner, after it wakes: stop interrupts while it polls; and say the queue pair's first interrupt, once, which a device whose interrupts never arrive never has, its owner woken by its timers alone.
+    /// For the owner, after it wakes: stop interrupts while it polls.
     pub fn finish_wait(&mut self) {
-        if !self.interrupted
-            && self
-                .registration
-                .as_ref()
-                .is_some_and(Registration::has_interrupted)
-        {
-            self.interrupted = true;
-            kprintln!(
-                "base-kernel: network: shard {}'s first interrupt, on CPU {}",
-                self.index,
-                crate::cpu::current_index()
-            );
-        }
         if let Some(device) = &mut self.device {
             device.disable_receive_interrupts();
             if self.transmit_waiters.is_empty() {

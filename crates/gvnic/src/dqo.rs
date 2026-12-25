@@ -175,8 +175,6 @@ struct Transmit {
     doorbell: u32,
     pending: bool,
     resources: Memory,
-    /// The kinds of completion seen, a bit each, to say the first of each.
-    seen: u8,
     /// Whether the pool or the ring has run out of room, and whether that has been said.
     ran_out: bool,
     said_ran_out: bool,
@@ -205,8 +203,7 @@ struct Receive {
     /// Whether the frame being received spans buffers, and so is dropped to its last.
     dropping: bool,
     resources: Memory,
-    /// Whether a completion has been seen, to say the first; and the reasons frames were dropped for, a bit each, to say the first of each.
-    seen: bool,
+    /// The reasons frames were dropped for, a bit each, to say the first of each.
     dropped: u8,
     /// Frames received, and dropped.
     frames: u64,
@@ -267,7 +264,6 @@ impl<H: Hardware> QueuePair<H> {
             doorbell: 0,
             pending: false,
             resources: allocate(crate::queue::RESOURCES)?,
-            seen: 0,
             ran_out: false,
             said_ran_out: false,
             misses: 0,
@@ -292,7 +288,6 @@ impl<H: Hardware> QueuePair<H> {
             doorbell: 0,
             dropping: false,
             resources: allocate(crate::queue::RESOURCES)?,
-            seen: false,
             dropped: 0,
             frames: 0,
             discarded: 0,
@@ -438,12 +433,6 @@ impl<H: Hardware> QueuePair<H> {
             let length = usize::from(entry.read16_le(4) & 0x3FFF);
             let end = entry.read8(8) & (1 << 1) != 0;
             let buffer = entry.read16_le(12);
-            if !core::mem::replace(&mut receive.seen, true) {
-                self.hardware.note(format_args!(
-                    "queue pair {}'s first receive completion: length {length}, error {error}, end {end}, buffer {buffer}, status {status:#04x}, verified {verified}",
-                    self.placement.index
-                ));
-            }
             receive.completions.advance();
             receive.head = (receive.head + 1) & (receive.size - 1);
             taken += 1;
@@ -562,13 +551,6 @@ impl<H: Hardware> QueuePair<H> {
             let kind = (entry.read16_le(0) >> 11) & 0x7;
             let value = entry.read16_le(2);
             transmit.completions.advance();
-            if transmit.seen & (1 << kind) == 0 {
-                transmit.seen |= 1 << kind;
-                self.hardware.note(format_args!(
-                    "queue pair {}'s first transmit completion of kind {kind}: {value:#x}",
-                    self.placement.index
-                ));
-            }
             match kind {
                 DESCRIPTOR_COMPLETION => {
                     let head = u32::from(value) & (transmit.size - 1);

@@ -110,7 +110,7 @@ pub trait Hardware {
     fn described(&self, description: &Description) {
         let _ = description;
     }
-    /// Told something worth saying of the device's first moments, such as the first completion of each kind, so that a first run on a machine's gVNIC can be read.
+    /// Told something worth saying of the device: how it took the driver's capabilities, and faults, such as the first frame dropped for each reason, so that a first run on a machine's gVNIC can be read.
     fn note(&self, note: core::fmt::Arguments<'_>);
 }
 

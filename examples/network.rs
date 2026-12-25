@@ -165,6 +165,19 @@ fn main() -> std::io::Result<()> {
                     .tcp_resets())
                 .sum::<u64>(),
         );
+        // The shards whose queue pairs have interrupted, so that a device whose interrupts never arrive shows.
+        let interrupted: Vec<String> = (0..base_kernel_system::network::count())
+            .filter(|&shard| base_kernel_system::network::lock(shard).has_interrupted())
+            .map(|shard| shard.to_string())
+            .collect();
+        println!(
+            "network: {when}shards whose queue pairs have interrupted: {}.",
+            if interrupted.is_empty() {
+                "none".to_string()
+            } else {
+                interrupted.join(", ")
+            }
+        );
         // Each shard's queue pair, as its driver counts it, so that one that stalls shows.
         for shard in 0..base_kernel_system::network::count() {
             let statistics = base_kernel_system::network::lock(shard).statistics();
