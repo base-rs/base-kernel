@@ -106,6 +106,10 @@ jobs:
       - run: cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked -- -D warnings
       - name: Check an image without a network driver
         run: cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features ipv4 -- -D warnings
+      - name: Lint the profiler, which masks threads' interrupts by priority, and GCE's image of it
+        run: |
+          cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features profiler -- -D warnings
+          cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features platform-gce,profiler -- -D warnings
       - name: Boot the examples and conformance suites built for aarch64, emulated
         run: ./test.sh --release --aarch64
 
