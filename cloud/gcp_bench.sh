@@ -39,6 +39,8 @@ if [ -n "$sweep" ]; then
 fi
 [ "$seconds" -gt 0 ] 2>/dev/null || { echo "$usage" >&2; exit 2; }
 [ -z "$profile" ] || [ "$profile" -gt 0 ] 2>/dev/null || { echo "$usage" >&2; exit 2; }
+# Words that GRUB's configuration, a shell script, takes as they are between double quotes.
+[[ "$linux_parameters" =~ ^[A-Za-z0-9_.,:=/+\ -]*$ ]] || { echo "cloud/gcp_bench.sh: --linux-parameters takes letters, digits, spaces and _ . , : = / + - alone" >&2; exit 2; }
 [ -n "$order" ] || { echo "$usage" >&2; exit 2; }
 case "$placement" in
 compact | none) ;;
@@ -293,10 +295,12 @@ while true; do
 	done
 	echo "bench: round \$round, measuring \$guest at \$address"
 	ping -c 200 -i 0.01 "\$address" >/tmp/ping.txt 2>&1
-	result "\$round" "\$guest" ping 200 "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 100, times; pings = [(float(t) * 1000, int(n)) for n, t in re.findall(r'icmp_seq=([0-9]+) .*time=([0-9.]+) ms', open('/tmp/ping.txt').read())]; print(json.dumps({'p50_us': times[len(times) // 2], 'p99_us': times[len(times) * 99 // 100], 'slowest': [[n, round(t)] for t, n in sorted(pings, reverse=True)[:3]]}))"
+	result "\$round" "\$guest" ping 200 "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 100, times; pings = [(float(t) * 1000, int(n)) for n, t in re.findall(r'icmp_seq=([0-9]+) .*time=([0-9.]+) ms', open('/tmp/ping.txt').read())]; print(json.dumps({'p50_us': round(times[len(times) // 2]), 'p99_us': round(times[len(times) * 99 // 100]), 'slowest': [[n, round(t)] for t, n in sorted(pings, reverse=True)[:3]]}))"
 	# And 100 more, 50 ms apart, the flow set up by then: so that a reply held until something else wakes its CPU shows, as a delay that grows with the time between pings, its slowest the p99.
 	ping -c 100 -i 0.05 "\$address" >/tmp/ping.txt 2>&1
-	result "\$round" "\$guest" ping 100x50ms "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 50, times; pings = [(float(t) * 1000, int(n)) for n, t in re.findall(r'icmp_seq=([0-9]+) .*time=([0-9.]+) ms', open('/tmp/ping.txt').read())]; print(json.dumps({'p50_us': times[len(times) // 2], 'p99_us': times[len(times) * 99 // 100], 'slowest': [[n, round(t)] for t, n in sorted(pings, reverse=True)[:3]]}))"
+	result "\$round" "\$guest" ping 100x50ms "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 50, times; pings = [(float(t) * 1000, int(n)) for n, t in re.findall(r'icmp_seq=([0-9]+) .*time=([0-9.]+) ms', open('/tmp/ping.txt').read())]; print(json.dumps({'p50_us': round(times[len(times) // 2]), 'p99_us': round(times[len(times) * 99 // 100]), 'slowest': [[n, round(t)] for t, n in sorted(pings, reverse=True)[:3]]}))"
+	# And 100 new connections to the echo port, one at a time, 10 ms apart, each timed until it is established: each is a new flow to the network, as each first ping is, so that what a flow's first packet costs shows.
+	result "\$round" "\$guest" connect 100 "$(printf '%b' "import json, socket, sys, time\ntimes = []\nfor _ in range(100):\n    connection = socket.socket(); connection.settimeout(5); start = time.perf_counter(); connection.connect((sys.argv[1], 7)); times.append((time.perf_counter() - start) * 1e6); connection.close(); time.sleep(0.01)\norder = sorted(times)\nprint(json.dumps({'p50_us': round(order[50]), 'p99_us': round(order[99]), 'slowest': [[n + 1, round(t)] for t, n in sorted(((t, n) for n, t in enumerate(times)), reverse=True)[:3]]}))")" "\$address"
 	for case in "1 64" "64 64" "1 65536" "8 65536"; do
 		set -- \$case
 		# Warmed up first, and then measured alone, so that the warming up is outside the CPUs' sample, as for HTTP; the measuring client's own starting and connecting are in it, a little of it, for either kernel.
@@ -331,7 +335,9 @@ if [ -n "\$words" ] && [ ! -e /var/lib/bench-linux-parameters ]; then
 	touch /var/lib/bench-linux-parameters
 	printf 'GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT %s"\n' "\$words" >/etc/default/grub.d/99-bench.cfg
 	update-grub >/dev/null 2>&1 && exec systemctl reboot
-	echo "bench-linux: GRUB could not be updated for \$words"
+	# Without them, nothing serves, so that the round fails rather than measure Linux without its parameters.
+	echo "bench-linux: GRUB could not be updated for \$words, so nothing serves"
+	exit 1
 fi
 echo "bench-linux: kernel command line \$(cat /proc/cmdline)"
 gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/local/bin/bench
@@ -424,7 +430,8 @@ for line in open(sys.argv[1]):
         row = {"round": int(round_), "guest": guest, "test": test, "case": case,
                "requests_per_second": result.get("requests_per_second"),
                "p50_us": float(result["p50_us"]), "p99_us": float(result["p99_us"]),
-               "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us")}
+               "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us"),
+               "slowest": result.get("slowest")}
         if test == "echo":
             row["megabytes_per_second"] = row["requests_per_second"] * int(case.split("x")[1]) / 1e6
     except (ValueError, KeyError, TypeError, IndexError):
