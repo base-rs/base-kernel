@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
+# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--linux-parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; Linux's servers are not profiled. On an Arm machine type (Axion's c4a and n4a, Ampere's t2a), for the server, the client or both, what runs there is built for aarch64: our kernel as the arm64 Image its loader starts, and the Linux programs, which Debian's arm64 image runs, linked by the linker the environment names (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER), or else by Zig, through cloud/zig-cc-aarch64-linux-gnu, against glibc 2.36, with rustup's aarch64-unknown-linux-gnu target installed for this checkout's toolchain; oha is its arm64 release; and --profile is for x86_64 alone so far. As machines of different architectures may not be placed together (an x86 client and an Arm server could not be), measure an Arm server from an Arm client (`--client-type c4a-standard-8`, say), or else with `--placement none`, whose round trips, about 780 µs between them, cap both kernels' requests alike. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
+# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart, and 100 more 50 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; Linux's servers are not profiled. On an Arm machine type (Axion's c4a and n4a, Ampere's t2a), for the server, the client or both, what runs there is built for aarch64: our kernel as the arm64 Image its loader starts, and the Linux programs, which Debian's arm64 image runs, linked by the linker the environment names (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER), or else by Zig, through cloud/zig-cc-aarch64-linux-gnu, against glibc 2.36, with rustup's aarch64-unknown-linux-gnu target installed for this checkout's toolchain; oha is its arm64 release; and --profile is for x86_64 alone so far. As machines of different architectures may not be placed together (an x86 client and an Arm server could not be), measure an Arm server from an Arm client (`--client-type c4a-standard-8`, say), or else with `--placement none`, whose round trips, about 780 µs between them, cap both kernels' requests alike. With `--linux-parameters WORDS`, Linux's servers boot with those kernel parameters too, added to GRUB's command line by their startup script, which reboots them into it once, and says the command line it then has: `nohlt` on aarch64, or `idle=poll` on x86_64, for Linux's idle CPUs to poll rather than halt, say. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile="" parameters="" baseline=""
-usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
+dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile="" parameters="" linux_parameters="" baseline=""
+usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--linux-parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
 	--keep) keep=yes ;;
 	--sweep) sweep=yes ;;
-	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement | --profile | --parameters | --baseline)
+	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement | --profile | --parameters | --linux-parameters | --baseline)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		case "$1" in
 		--machine-type) machine="$2" ;;
@@ -24,6 +24,7 @@ while [ $# -gt 0 ]; do
 		--placement) placement="$2" ;;
 		--profile) profile="$2" ;;
 		--parameters) parameters="$2" ;;
+		--linux-parameters) linux_parameters="$2" ;;
 		--baseline) baseline="$2" ;;
 		--bucket) bucket="gs://${2#gs://}" bucket="${bucket%/}" ;;
 		esac
@@ -38,6 +39,8 @@ if [ -n "$sweep" ]; then
 fi
 [ "$seconds" -gt 0 ] 2>/dev/null || { echo "$usage" >&2; exit 2; }
 [ -z "$profile" ] || [ "$profile" -gt 0 ] 2>/dev/null || { echo "$usage" >&2; exit 2; }
+# Words that GRUB's configuration, a shell script, takes as they are between double quotes.
+[[ "$linux_parameters" =~ ^[A-Za-z0-9_.,:=/+\ -]*$ ]] || { echo "cloud/gcp_bench.sh: --linux-parameters takes letters, digits, spaces and _ . , : = / + - alone" >&2; exit 2; }
 [ -n "$order" ] || { echo "$usage" >&2; exit 2; }
 case "$placement" in
 compact | none) ;;
@@ -292,7 +295,12 @@ while true; do
 	done
 	echo "bench: round \$round, measuring \$guest at \$address"
 	ping -c 200 -i 0.01 "\$address" >/tmp/ping.txt 2>&1
-	result "\$round" "\$guest" ping 200 "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 100, times; print(json.dumps({'p50_us': times[len(times) // 2], 'p99_us': times[len(times) * 99 // 100]}))"
+	result "\$round" "\$guest" ping 200 "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 100, times; pings = [(float(t) * 1000, int(n)) for n, t in re.findall(r'icmp_seq=([0-9]+) .*time=([0-9.]+) ms', open('/tmp/ping.txt').read())]; print(json.dumps({'p50_us': round(times[len(times) // 2]), 'p99_us': round(times[len(times) * 99 // 100]), 'slowest': [[n, round(t)] for t, n in sorted(pings, reverse=True)[:3]]}))"
+	# And 100 more, 50 ms apart, the flow set up by then: so that a reply held until something else wakes its CPU shows, as a delay that grows with the time between pings, its slowest the p99.
+	ping -c 100 -i 0.05 "\$address" >/tmp/ping.txt 2>&1
+	result "\$round" "\$guest" ping 100x50ms "import json, re; times = sorted(float(t) * 1000 for t in re.findall(r'time=([0-9.]+) ms', open('/tmp/ping.txt').read())); assert len(times) > 50, times; pings = [(float(t) * 1000, int(n)) for n, t in re.findall(r'icmp_seq=([0-9]+) .*time=([0-9.]+) ms', open('/tmp/ping.txt').read())]; print(json.dumps({'p50_us': round(times[len(times) // 2]), 'p99_us': round(times[len(times) * 99 // 100]), 'slowest': [[n, round(t)] for t, n in sorted(pings, reverse=True)[:3]]}))"
+	# And 100 new connections to the echo port, one at a time, 10 ms apart, each timed until it is established: each is a new flow to the network, as each first ping is, so that what a flow's first packet costs shows.
+	result "\$round" "\$guest" connect 100 "$(printf '%b' "import json, socket, sys, time\ntimes = []\nfor _ in range(100):\n    connection = socket.socket(); connection.settimeout(5); start = time.perf_counter(); connection.connect((sys.argv[1], 7)); times.append((time.perf_counter() - start) * 1e6); connection.close(); time.sleep(0.01)\norder = sorted(times)\nprint(json.dumps({'p50_us': round(order[50]), 'p99_us': round(order[99]), 'slowest': [[n + 1, round(t)] for t, n in sorted(((t, n) for n, t in enumerate(times)), reverse=True)[:3]]}))")" "\$address"
 	for case in "1 64" "64 64" "1 65536" "8 65536"; do
 		set -- \$case
 		# Warmed up first, and then measured alone, so that the warming up is outside the CPUs' sample, as for HTTP; the measuring client's own starting and connecting are in it, a little of it, for either kernel.
@@ -318,8 +326,20 @@ while true; do
 done
 EOF
 # Linux's server: the same program, over io_uring, as root, so that it may open as many connections as it is given.
+linux_words=$(printf %q "$linux_parameters")
 cat >"$directory/linux.sh" <<EOF
 #!/bin/bash
+# Linux's own kernel parameters, from --linux-parameters: added to GRUB's command line, and the instance rebooted into them, once; and the command line said, so that it shows whether they were taken.
+words=$linux_words
+if [ -n "\$words" ] && [ ! -e /var/lib/bench-linux-parameters ]; then
+	touch /var/lib/bench-linux-parameters
+	printf 'GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT %s"\n' "\$words" >/etc/default/grub.d/99-bench.cfg
+	update-grub >/dev/null 2>&1 && exec systemctl reboot
+	# Without them, nothing serves, so that the round fails rather than measure Linux without its parameters.
+	echo "bench-linux: GRUB could not be updated for \$words, so nothing serves"
+	exit 1
+fi
+echo "bench-linux: kernel command line \$(cat /proc/cmdline)"
 gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/local/bin/bench
 ulimit -n 65536
 # How Linux idles, which its idle time counts: whether it polls before halting. Said to the script's output, which GCE's runner puts on the serial port, as it does not what is written to the port itself.
@@ -410,7 +430,8 @@ for line in open(sys.argv[1]):
         row = {"round": int(round_), "guest": guest, "test": test, "case": case,
                "requests_per_second": result.get("requests_per_second"),
                "p50_us": float(result["p50_us"]), "p99_us": float(result["p99_us"]),
-               "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us")}
+               "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us"),
+               "slowest": result.get("slowest")}
         if test == "echo":
             row["megabytes_per_second"] = row["requests_per_second"] * int(case.split("x")[1]) / 1e6
     except (ValueError, KeyError, TypeError, IndexError):
