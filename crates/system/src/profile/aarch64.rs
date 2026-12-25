@@ -21,8 +21,26 @@ const CONTROL_RESET_EVENTS: u64 = 1 << 1;
 const CONTROL_RESET_CYCLES: u64 = 1 << 2;
 const CONTROL_LONG_CYCLES: u64 = 1 << 6;
 
-/// Every counter's bit, the cycle counter's and the event counters', in the counters' enable, interrupt enable and overflow registers.
+/// Every counter's bit, the cycle counter's and the event counters', in the counters' enable, interrupt enable and overflow registers; and the instruction counter's, where the CPU has one (`FEAT_PMUv3_ICNTR`, `ID_AA64DFR1_EL1.PMICNTR`), whose bit is otherwise reserved.
 const ALL: u64 = 0xFFFF_FFFF;
+const INSTRUCTIONS: u64 = 1 << 32;
+
+/// Every counter the CPU has, by its bit (`ALL`).
+fn counters() -> u64 {
+    let features: u64;
+    // SAFETY: An ID register, always readable at EL1, and zero where reserved.
+    unsafe {
+        asm!("mrs {}, id_aa64dfr1_el1", out(reg) features, options(nomem, nostack, preserves_flags))
+    };
+    if (features >> 36) & 0xF != 0 {
+        ALL | INSTRUCTIONS
+    } else {
+        ALL
+    }
+}
+
+/// The cycles a second a calibration may find: below or above, the counter was disturbed while it was timed, or does not count the core's cycles.
+const PLAUSIBLE_CYCLES_PER_SECOND: core::ops::RangeInclusive<u64> = 10_000_000..=20_000_000_000;
 
 /// The interrupt is the monitors' own, by its ID, which the GIC gives it alone: one not a sample is quieted, never fatal.
 pub const IDENTIFIED: bool = true;
@@ -51,8 +69,25 @@ pub fn reset() {
             "msr pmovsclr_el0, {all}",
             "msr pmcr_el0, {control}",
             "isb",
-            all = in(reg) ALL,
+            all = in(reg) counters(),
             control = in(reg) CONTROL_RESET_EVENTS | CONTROL_RESET_CYCLES | CONTROL_LONG_CYCLES,
+            options(nostack)
+        )
+    };
+}
+
+/// After the monitors' interrupt with no profiler to take it, which `reset` should have made impossible: every counter's interrupt disabled and overflow cleared, so that it does not come again, and every counter but the cycle counter stopped, which, and the monitors' control, are left as they were, for a calibration (`Counter::detect`) that may be timing it meanwhile.
+pub fn quiet() {
+    let all = counters();
+    // SAFETY: The monitors' registers, which the CPU has (`gic::PERFORMANCE_MONITOR` is set for one alone).
+    unsafe {
+        asm!(
+            "msr pmcntenclr_el0, {others}",
+            "msr pmintenclr_el1, {all}",
+            "msr pmovsclr_el0, {all}",
+            "isb",
+            others = in(reg) all & !CYCLES,
+            all = in(reg) all,
             options(nostack)
         )
     };
@@ -85,14 +120,19 @@ impl Counter {
         }
         let (ended, last) = (crate::time::monotonic_nanoseconds(), cycles());
         counter.disarm();
-        let counted = last.wrapping_sub(first);
-        if counted == 0 {
+        if last <= first {
             return Err("the CPU's cycle counter does not count");
         }
-        Ok(Self {
-            cycles_per_second: (u128::from(counted) * 1_000_000_000 / u128::from(ended - began))
-                as u64,
-        })
+        let cycles_per_second =
+            u128::from(last - first) * 1_000_000_000 / u128::from(ended - began);
+        match u64::try_from(cycles_per_second) {
+            Ok(cycles_per_second) if PLAUSIBLE_CYCLES_PER_SECOND.contains(&cycles_per_second) => {
+                Ok(Self { cycles_per_second })
+            }
+            _ => Err(
+                "the CPU's cycle counter, timed against the generic timer, counted a rate no core runs at",
+            ),
+        }
     }
 
     /// The cycles counted in a second, as timed.
@@ -166,7 +206,7 @@ impl Counter {
     /// After an interrupt not taken as a sample, as when the counter overflowed while it was being armed: every counter's overflow cleared, so that the interrupt, a level's, does not come again at once, the counter left counting.
     pub fn acknowledge(&self) {
         // SAFETY: As for `count`; the event counters, which `reset` stopped, are not the profiler's.
-        unsafe { asm!("msr pmovsclr_el0, {}", "isb", in(reg) ALL, options(nostack)) };
+        unsafe { asm!("msr pmovsclr_el0, {}", "isb", in(reg) counters(), options(nostack)) };
     }
 
     /// After an overflow's interrupt: count `period` more, the overflow cleared.

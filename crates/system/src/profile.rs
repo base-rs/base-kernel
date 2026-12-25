@@ -15,6 +15,8 @@ mod aarch64;
 mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
+use aarch64::quiet as quiet_monitors;
+#[cfg(target_arch = "aarch64")]
 use aarch64::{Counter, IDENTIFIED, LONGEST_PERIOD};
 #[cfg(target_arch = "aarch64")]
 pub(crate) use aarch64::{has_monitors, reset as reset_monitors};
@@ -235,14 +237,14 @@ pub(crate) fn attend(index: usize) {
 #[unsafe(no_mangle)]
 extern "C" fn profile_interrupt(address: u64, frame: u64, stack: u64) -> bool {
     let Some(Ok(profiler)) = PROFILER.get() else {
-        // On aarch64, the monitors', before any profiler, or on a CPU without one: quieted, as before it took them.
+        // On aarch64, the monitors', before any profiler, or on a CPU without one: quieted, the cycle counter left counting for a calibration meanwhile.
         #[cfg(target_arch = "aarch64")]
-        reset_monitors();
+        quiet_monitors();
         return IDENTIFIED;
     };
     let Some(buffer) = profiler.buffers.get(cpu::current_index()) else {
         #[cfg(target_arch = "aarch64")]
-        reset_monitors();
+        quiet_monitors();
         return IDENTIFIED;
     };
     let counter = &profiler.counter;
