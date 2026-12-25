@@ -1,13 +1,13 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! A sampling profiler: each CPU's performance counter counts the cycles it runs, not halted, and interrupts it every `period` of them with an interrupt that threads take too, whose handler records the instruction it interrupted. Threads run with interrupts disabled, which a timer's interrupt would sample only in the idle loop, while the counter's samples them wherever they are: on x86_64, a non-maskable interrupt (`x86_64`); on aarch64, which has none, an interrupt whose priority is above the mask threads run behind, built with the profiler, IRQs unmasked (`aarch64`, `arch::gic`). A CPU halted counts no cycles, so the samples are of the CPU used, the idle loop's polling included, and none of the time it waited halted.
+//! A sampling profiler: each CPU's performance counter counts the cycles it runs, not halted, and interrupts it every `period` of them with an interrupt that threads take too, whose handler records the instruction it interrupted. Threads run with interrupts disabled, which a timer's interrupt would sample only in the idle loop, while the counter's samples them wherever they are: on x86_64, a non-maskable interrupt (`x86_64`); on aarch64, which has none, an interrupt whose priority is above the mask threads run behind, built with the profiler, IRQs unmasked (`aarch64`, `arch::gic`). A CPU halted counts no cycles, as x86_64's and Neoverse cores do (QEMU's emulated aarch64 counts on, the samples just after its `WFI` then the time it waited), so the samples are of the CPU used, the idle loop's polling included, and none of the time it waited halted.
 //!
 //! Each sample is the interrupted instruction and, where the interrupted code keeps frame pointers (built with `-C force-frame-pointers=yes`, as `cloud/gcp_bench.sh --profile` builds it), the return addresses of its callers, up to `DEPTH` in all, read from the frames' chain within the interrupted thread's stack, whose memory from the stack pointer up is mapped; code without them, as the prebuilt standard library's, may end the chain early, or give a frame that is not one, but within the stack, so that no read faults. A CPU interrupted on another stack, its idle loop's or the boot thread's, gives the instruction alone.
 //!
 //! `start` programs the counter of the CPU it runs on at once, and every other CPU's as its idle loop next passes (`attend`), so that a CPU running one thread that never yields is not sampled until it does; `stop` ends the sampling, each CPU's counter stopping at its next overflow or pass, and merges what each CPU recorded by address, for a host to name with the program's ELF (`bench/profile.py`). A CPU without a counter the profiler can use, as a hypervisor may not offer one, has no profiler.
 //!
-//! The interrupt is the counter's sample if the counter overflowed, as it says, and is armed. One whose counter overflowed while being armed or disarmed, as a CPU's idle loop or `stop` does while it may take the interrupt, is the counter's but no sample, and ignored. One whose counter did not overflow stops the machine as any other exception does, as a hypervisor's diagnostic non-maskable interrupt should; but while a profile is taken, and for a second after, it is counted as stray, and ignored, since a counter's may come late, after the counter was cleared or stopped; the idle loop says when a CPU's stray count grows.
+//! The interrupt is the counter's sample if the counter overflowed, as it says, and is armed. One whose counter overflowed while being armed or disarmed, as a CPU's idle loop or `stop` does while it may take the interrupt, is the counter's but no sample, and ignored. One whose counter did not overflow is counted as stray, and ignored, on aarch64 always, as its ID says it is the monitors' (`aarch64::IDENTIFIED`), and on x86_64 while a profile is taken, and for a second after, since a counter's may come late, after the counter was cleared or stopped; otherwise it stops the machine as any other exception does, as a hypervisor's diagnostic non-maskable interrupt should. The idle loop says when a CPU's stray count grows.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -15,9 +15,11 @@ mod aarch64;
 mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
-use aarch64::{Counter, LONGEST_PERIOD};
+use aarch64::{Counter, IDENTIFIED, LONGEST_PERIOD};
+#[cfg(target_arch = "aarch64")]
+pub(crate) use aarch64::{has_monitors, reset as reset_monitors};
 #[cfg(target_arch = "x86_64")]
-use x86_64::{Counter, LONGEST_PERIOD};
+use x86_64::{Counter, IDENTIFIED, LONGEST_PERIOD};
 
 use crate::cpu;
 use alloc::boxed::Box;
@@ -229,20 +231,26 @@ pub(crate) fn attend(index: usize) {
     }
 }
 
-/// The counter's interrupt's handler, from x86_64's `nmi_entry`, on the CPU's own stack for non-maskable interrupts, or aarch64's `interrupt_entry`, on its exception stack, with the interrupted instruction's address, frame pointer and stack pointer: record it, if the CPU's counter overflowed, and count the next period. Returns whether the interrupt was the profiler's to take: false for one not the counter's, but while a profile is taken or just after, which then stops the machine as other exceptions do. It takes no lock, allocates nothing, and indexes nothing unchecked.
+/// The counter's interrupt's handler, from x86_64's `nmi_entry`, on the CPU's own stack for non-maskable interrupts, or aarch64's `interrupt_entry`, on its exception stack, with the interrupted instruction's address, frame pointer and stack pointer: record it, if the CPU's counter overflowed, and count the next period. Returns whether the interrupt was the profiler's to take: false for one that may not be the counter's (on x86_64, but while a profile is taken or just after), which then stops the machine as other exceptions do. It takes no lock, allocates nothing, and indexes nothing unchecked.
 #[unsafe(no_mangle)]
 extern "C" fn profile_interrupt(address: u64, frame: u64, stack: u64) -> bool {
     let Some(Ok(profiler)) = PROFILER.get() else {
-        return false;
+        // On aarch64, the monitors', before any profiler, or on a CPU without one: quieted, as before it took them.
+        #[cfg(target_arch = "aarch64")]
+        reset_monitors();
+        return IDENTIFIED;
     };
     let Some(buffer) = profiler.buffers.get(cpu::current_index()) else {
-        return false;
+        #[cfg(target_arch = "aarch64")]
+        reset_monitors();
+        return IDENTIFIED;
     };
     let counter = &profiler.counter;
     let overflowed = counter.overflowed();
     if !buffer.armed.load(Ordering::Relaxed) || !overflowed {
         counter.acknowledge();
-        let lenient = ACTIVE.load(Ordering::Acquire)
+        let lenient = IDENTIFIED
+            || ACTIVE.load(Ordering::Acquire)
             || crate::time::monotonic_nanoseconds().saturating_sub(STOPPED.load(Ordering::Relaxed))
                 < GRACE_NANOSECONDS;
         // The counter's, overflowed while it was being armed or disarmed, is no sample, but not stray either.

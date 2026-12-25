@@ -108,9 +108,10 @@ pub unsafe fn boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
     if let Some(interrupt) = tree.timer().and_then(|timer| timer.virtual_timer) {
         timer::INTERRUPT.store(interrupt.id(), Ordering::Relaxed);
     }
-    // The profiler's, which a kernel built without it leaves alone.
-    if cfg!(feature = "profiler")
-        && let Some(interrupt) = tree.performance_monitor()
+    // The profiler's, which a kernel built without it leaves alone, as it does a CPU's without the monitors.
+    #[cfg(feature = "profiler")]
+    if let Some(interrupt) = tree.performance_monitor()
+        && crate::profile::has_monitors().is_ok()
     {
         gic::PERFORMANCE_MONITOR.store(interrupt.id(), Ordering::Relaxed);
     }
@@ -240,8 +241,9 @@ fn read_acpi() -> Result<(), &'static str> {
     if let Some(interrupt) = crate::acpi::virtual_timer() {
         timer::INTERRUPT.store(interrupt, Ordering::Relaxed);
     }
-    if cfg!(feature = "profiler")
-        && let Some(interrupt) = crate::acpi::performance_monitor()
+    #[cfg(feature = "profiler")]
+    if let Some(interrupt) = crate::acpi::performance_monitor()
+        && crate::profile::has_monitors().is_ok()
     {
         gic::PERFORMANCE_MONITOR.store(interrupt, Ordering::Relaxed);
     }

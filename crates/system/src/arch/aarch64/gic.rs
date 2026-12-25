@@ -9,7 +9,7 @@
 
 use crate::interrupt::DEVICE_VECTORS;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// The first LPI: GICv3 numbers them from 8192.
 pub const FIRST_LPI: u32 = 8192;
@@ -83,10 +83,22 @@ const PRIORITY: u8 = 0x80;
 pub static PERFORMANCE_MONITOR: AtomicU32 = AtomicU32::new(NO_INTERRUPT);
 pub const NO_INTERRUPT: u32 = u32::MAX;
 
-/// The profiler's interrupt's priority, above every other's; and the priority masks: `PRIORITY_MASKED`, between the two, which threads run behind, built with the profiler, and `PRIORITY_UNMASKED`, which lets every priority through. A GIC keeps at least the top four bits of each, and, with two security states, gives non-secure software the top half of its priorities, each value shifted right one and its top bit set, which keeps their order.
+/// The profiler's interrupt's priority, above every other's; and the priority masks: `PRIORITY_MASKED`, between the two, which threads run behind, built with the profiler, and `PRIORITY_UNMASKED`, which lets every priority through. A GIC keeps at least the top four bits of each, and, with two security states, gives non-secure software the top half of its priorities, each value shifted right one and its top bit set, which keeps their order: the priority mask's too, where the firmware keeps group 0's interrupts to itself (`SCR_EL3.FIQ`), as hypervisors give a guest a single security state, and otherwise not, which `init_cpu` finds, and gives no profiler (`priorities_shifted`).
 const SAMPLING_PRIORITY: u8 = 0x40;
 pub const PRIORITY_MASKED: u64 = 0x60;
 pub const PRIORITY_UNMASKED: u64 = 0xFF;
+
+/// Whether the redistributors filter interrupts by the priority mask they last saw (`ICC_CTLR_EL1.PMHE`), so that a write lifting it is made visible to them (`arch::enable_interrupts`), as Linux's `pmr_sync`; never under KVM, whose virtual interface has no such hint.
+pub static MASK_HINTS: AtomicBool = AtomicBool::new(false);
+
+/// `GICD_CTLR.DS`: a single security state, whose priorities no view shifts.
+#[cfg(feature = "profiler")]
+const CONTROL_SINGLE_SECURITY_STATE: u32 = 1 << 6;
+/// `ICC_CTLR_EL1`: the priority mask hint, and the priorities' bits, less one.
+#[cfg(feature = "profiler")]
+const INTERFACE_MASK_HINTS: u64 = 1 << 6;
+#[cfg(feature = "profiler")]
+const INTERFACE_PRIORITY_BITS_SHIFT: u64 = 8;
 
 /// Record where the distributor's, redistributors' and ITS's registers are, as the device tree says, before `init_distributor`.
 pub fn locate(distributor: u64, redistributors: &[(u64, u64)], its: Option<u64>) {
@@ -244,8 +256,18 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
         };
     }
     let mut enabled = (1 << WAKE) | (1 << timer);
-    let sampled = PERFORMANCE_MONITOR.load(Ordering::Relaxed);
-    if (16..32).contains(&sampled) && sampled != timer {
+    let mut sampled = PERFORMANCE_MONITOR.load(Ordering::Relaxed);
+    if sampled != NO_INTERRUPT && (!(16..32).contains(&sampled) || sampled == timer) {
+        PERFORMANCE_MONITOR.store(NO_INTERRUPT, Ordering::Relaxed);
+        crate::kprintln!(
+            "base-kernel: GICv3: the performance monitors' interrupt, {sampled}, is not a private one of their own, so there is no profiler"
+        );
+        sampled = NO_INTERRUPT;
+    }
+    if sampled != NO_INTERRUPT {
+        // The monitors quiet before their interrupt is enabled, whatever the firmware left them doing.
+        #[cfg(feature = "profiler")]
+        crate::profile::reset_monitors();
         let priorities = (private + SGI_PRIORITY as u64) as usize;
         // SAFETY: Bytes of the priority registers, which are byte-accessible.
         let (sampling, other) = unsafe {
@@ -311,11 +333,49 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
         )
     };
     #[cfg(feature = "profiler")]
-    // SAFETY: Behind the priority mask, only the profiler's interrupt is taken, whose handler preserves every register and returns.
-    unsafe {
-        asm!("msr daifclr, #2", options(nostack))
-    };
+    {
+        let control: u64;
+        // SAFETY: This CPU's interface's control register, readable once system register access is enabled, as it now is.
+        unsafe {
+            asm!("mrs {}, icc_ctlr_el1", out(reg) control, options(nomem, nostack, preserves_flags))
+        };
+        MASK_HINTS.store(control & INTERFACE_MASK_HINTS != 0, Ordering::Relaxed);
+        let sampled = PERFORMANCE_MONITOR.load(Ordering::Relaxed);
+        if sampled != NO_INTERRUPT && priorities_shifted(control) {
+            write(private + SGI_DISABLE as u64, 1 << sampled);
+            PERFORMANCE_MONITOR.store(NO_INTERRUPT, Ordering::Relaxed);
+            crate::kprintln!(
+                "base-kernel: GICv3: the priority mask is not shifted as the interrupts' priorities are, with two security states and group 0's interrupts not the firmware's own, so there is no profiler"
+            );
+        }
+        // SAFETY: Behind the priority mask, only the profiler's interrupt is taken, whose handler preserves every register and returns.
+        unsafe { asm!("msr daifclr, #2", options(nostack)) };
+    }
     Ok(())
+}
+
+/// Whether the interrupts' priorities, as non-secure software sets them, are shifted into the top half (two security states, `GICD_CTLR.DS` clear) and the priority mask is not (group 0's interrupts the kernel's to take, `SCR_EL3.FIQ` clear), so that the mask threads run behind would hold back the profiler's interrupt too; found as Linux's `gic_has_group0` does, by the lowest priority bit the GIC keeps, which a shifted mask's loses. With IRQs masked, the mask put back after.
+#[cfg(feature = "profiler")]
+fn priorities_shifted(control: u64) -> bool {
+    let distributor = DISTRIBUTOR.load(Ordering::Relaxed);
+    if read(distributor + DISTRIBUTOR_CONTROL as u64) & CONTROL_SINGLE_SECURITY_STATE != 0 {
+        return false;
+    }
+    let bits = ((control >> INTERFACE_PRIORITY_BITS_SHIFT) & 0b111) + 1;
+    let kept: u64;
+    // SAFETY: This CPU's priority mask, written and read back with IRQs masked, then put back as `init_cpu` set it.
+    unsafe {
+        asm!(
+            "msr icc_pmr_el1, {probe}",
+            "mrs {kept}, icc_pmr_el1",
+            "msr icc_pmr_el1, {mask}",
+            probe = in(reg) 1u64 << (8 - bits),
+            mask = in(reg) PRIORITY_MASKED,
+            kept = out(reg) kept,
+            options(nostack)
+        )
+    };
+    kept != 0
 }
 
 /// Deliver SPI `interrupt`, level-triggered if `level`, to the boot CPU, of `hardware_id`, as its slot `slot`, and enable it.

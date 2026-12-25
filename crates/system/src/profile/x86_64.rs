@@ -33,6 +33,9 @@ struct Global {
     clear: u32,
 }
 
+/// A non-maskable interrupt may be any of the machine's, not the counter's alone: one not a sample may be fatal.
+pub const IDENTIFIED: bool = false;
+
 /// The longest period: Intel's counter, written through its legacy register, takes 32 bits, sign-extended, so that a period must fit in 31.
 pub const LONGEST_PERIOD: u64 = (1 << 31) - 1;
 

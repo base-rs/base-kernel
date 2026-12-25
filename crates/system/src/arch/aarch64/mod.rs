@@ -100,10 +100,15 @@ pub fn enable_interrupts() {
         asm!("msr daifclr, #2", options(nostack))
     };
     #[cfg(feature = "profiler")]
-    // SAFETY: As above.
-    unsafe {
-        asm!("msr icc_pmr_el1, {}", in(reg) gic::PRIORITY_UNMASKED, options(nostack))
-    };
+    {
+        // SAFETY: As above.
+        unsafe { asm!("msr icc_pmr_el1, {}", in(reg) gic::PRIORITY_UNMASKED, options(nostack)) };
+        // Where the redistributors filter by the mask they last saw, so that one it held back comes now.
+        if gic::MASK_HINTS.load(core::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: A barrier.
+            unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+        }
+    }
 }
 
 #[inline]
@@ -157,6 +162,8 @@ pub fn wait_for_write_or_interrupt() {
     unsafe {
         asm!(
             "msr icc_pmr_el1, {unmasked}",
+            // The mask lifted made visible to the redistributors, where they filter by it (`gic::MASK_HINTS`), before the wait.
+            "dsb sy",
             "wfe",
             "msr icc_pmr_el1, {masked}",
             unmasked = in(reg) gic::PRIORITY_UNMASKED,
@@ -201,7 +208,7 @@ pub fn wait_for_interrupt() {
     };
 }
 
-/// Wait for an interrupt with IRQs masked, for a CPU that has stopped.
+/// Wait for an interrupt with IRQs masked, for a CPU that has stopped: built with the profiler, but for its interrupt, which is taken, and returns.
 #[inline]
 pub fn halt() {
     // SAFETY: `WFI` only waits.

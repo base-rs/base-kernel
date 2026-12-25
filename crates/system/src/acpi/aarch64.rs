@@ -121,9 +121,11 @@ pub fn virtual_timer() -> Option<u32> {
 pub fn performance_monitor() -> Option<u32> {
     let madt = find(b"APIC")?;
     entries(madt, 8)
-        // SAFETY: Each entry lies within the MADT, a CPU interface's long enough for its flags and interrupt.
+        // SAFETY: Each entry lies within the MADT, its length in its second byte, which says a CPU interface's is long enough for its flags and interrupt.
         .find(|&(kind, entry)| {
-            kind == GICC && unsafe { field::<u32>(entry, 12) } & GICC_ENABLED != 0
+            kind == GICC
+                && unsafe { field::<u8>(entry, 1) } >= 24
+                && unsafe { field::<u32>(entry, 12) } & GICC_ENABLED != 0
         })
         // SAFETY: As above.
         .map(|(_, entry)| unsafe { field::<u32>(entry, 20) })
