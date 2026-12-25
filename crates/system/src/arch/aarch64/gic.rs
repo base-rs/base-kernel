@@ -47,13 +47,17 @@ const DISTRIBUTOR_CONTROL: usize = 0x0000;
 const DISTRIBUTOR_TYPE: usize = 0x0004;
 /// `GICD_TYPER`: LPIs supported.
 const TYPE_LPIS: u32 = 1 << 17;
+/// `GICD_TYPER2`, GICv4.1's: SGIs may be without an active state (`nASSGIcap`).
+const DISTRIBUTOR_TYPE_2: usize = 0x000C;
+const TYPE_2_SGIS_WITHOUT_ACTIVE_STATE: u32 = 1 << 8;
 const DISTRIBUTOR_GROUP: usize = 0x0080;
 const DISTRIBUTOR_ENABLE: usize = 0x0100;
 const DISTRIBUTOR_PRIORITY: usize = 0x0400;
 const DISTRIBUTOR_CONFIGURATION: usize = 0x0C00;
 const DISTRIBUTOR_ROUTE: usize = 0x6100;
-/// `GICD_CTLR`: affinity routing, groups 1 (non-secure, and, with a single security state, the only) enabled; and the write pending.
+/// `GICD_CTLR`: affinity routing, groups 1 (non-secure, and, with a single security state, the only) enabled; SGIs without an active state (`nASSGIreq`); and the write pending.
 const CONTROL_ENABLE: u32 = (1 << 4) | (1 << 1) | 1;
+const CONTROL_SGIS_WITHOUT_ACTIVE_STATE: u32 = 1 << 8;
 const REGISTER_WRITE_PENDING: u32 = 1 << 31;
 
 /// A redistributor's frames: its controls, then its SGIs' and PPIs', 64 KiB each; and, where it has virtual LPIs, two more.
@@ -127,15 +131,30 @@ pub const fn device_vector(cpu: usize, slot: usize) -> u32 {
     FIRST_LPI + (cpu * DEVICE_VECTORS + slot) as u32 * LPIS_PER_SLOT
 }
 
-/// Set up the distributor, on the boot CPU, before any CPU's interface: affinity routing, and group 1, enabled; and the ITS, if the machine has one and the distributor takes LPIs, as many as `its` uses.
+/// Set up the distributor, on the boot CPU, before any CPU's interface: affinity routing, and group 1, enabled, with SGIs without an active state where the GIC has them; and the ITS, if the machine has one and the distributor takes LPIs, as many as `its` uses.
+///
+/// SGIs without an active state are GICv4.1's, which a hypervisor may give its guests' SGIs directly, as Linux asks for where it can (`Enabling SGIs without active state`): KVM then lets a virtual CPU alone on its CPU wait in `WFI` without leaving the guest, which GCE's Axion machines' pings, 6 µs slower than Linux's on a halted CPU, and no slower on a polling one, suggest theirs does too. They change nothing here, the wake SGI only waking, and ending as before: its `ICC_DIR_EL1` write, which deactivates nothing then, is one Linux makes too, splitting its ends. The distributor is disabled first, as the bit may only change while its groups are, and the firmware may have left them enabled.
 pub fn init_distributor() -> Result<(), &'static str> {
     let distributor = DISTRIBUTOR.load(Ordering::Relaxed);
     if distributor == 0 {
         return Err("the device tree names no GICv3");
     }
-    write(distributor + DISTRIBUTOR_CONTROL as u64, CONTROL_ENABLE);
-    while read(distributor + DISTRIBUTOR_CONTROL as u64) & REGISTER_WRITE_PENDING != 0 {
-        core::hint::spin_loop();
+    let control = |value| {
+        write(distributor + DISTRIBUTOR_CONTROL as u64, value);
+        while read(distributor + DISTRIBUTOR_CONTROL as u64) & REGISTER_WRITE_PENDING != 0 {
+            core::hint::spin_loop();
+        }
+    };
+    let without_active_state =
+        read(distributor + DISTRIBUTOR_TYPE_2 as u64) & TYPE_2_SGIS_WITHOUT_ACTIVE_STATE != 0;
+    control(0);
+    control(if without_active_state {
+        CONTROL_ENABLE | CONTROL_SGIS_WITHOUT_ACTIVE_STATE
+    } else {
+        CONTROL_ENABLE
+    });
+    if without_active_state {
+        crate::kprintln!("base-kernel: GICv3: SGIs without an active state");
     }
     let its = ITS.load(Ordering::Relaxed);
     let kind = read(distributor + DISTRIBUTOR_TYPE as u64);
