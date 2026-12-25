@@ -419,7 +419,7 @@ image_check() {
 	rm -rf "$directory"
 }
 
-# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, the network leased by DHCP and echoing TCP (`dhcp_check`), booted directly and, where AAVMF, aarch64's UEFI firmware, is found, through UEFI, as GCP's Axion machines boot, the machine then described by ACPI's tables, and every conformance case on 2 CPUs.
+# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, the network leased by DHCP and echoing TCP (`dhcp_check`), and the profiler sampling (`profile_check`), booted directly and, where AAVMF, aarch64's UEFI firmware, is found, through UEFI, as GCP's Axion machines boot, the machine then described by ACPI's tables, and every conformance case on 2 CPUs.
 # Skipped without them, but for `--aarch64`, which asks for these checks alone and fails without them.
 aarch64_check() {
 	local missing=""
@@ -452,10 +452,14 @@ aarch64_check() {
 	done
 	# The network, from the PCI device whose BARs the kernel placed, its MSI-X through the ITS.
 	CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64" "BARs placed in the host bridge's windows"
+	# The profiler, its interrupt as the device tree names it, threads behind the priority mask.
+	profile_check aarch64
 	# Through UEFI and the loader, the firmware's BARs, ACPI's CPUs started through PSCI, and MSI-X through the ITS by the IORT's device IDs; the loader and the disk's writer built first, so that their building is not the boot's wait.
 	if [ -r /usr/share/edk2/aarch64/QEMU_EFI.fd ] || [ -r /usr/share/AAVMF/AAVMF_CODE.fd ] || [ -n "${BASE_KERNEL_AAVMF_CODE:-}" ]; then
 		cargo build -q -p base-kernel-boot --target aarch64-unknown-uefi && cargo build -q -p base-kernel-image
 		CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64, through UEFI" "booted through UEFI; ACPI's tables" BASE_KERNEL_BOOT=uefi
+		# The profiler's interrupt, as the MADT names it.
+		profile_check aarch64 BASE_KERNEL_BOOT=uefi
 	elif [ -n "$AARCH64_ONLY" ]; then
 		echo "FAIL aarch64: no AAVMF, aarch64's UEFI firmware (qemu-efi-aarch64, edk2-aarch64), for booting through UEFI"
 		failures=$((failures + 1))
@@ -470,14 +474,26 @@ aarch64_check() {
 	fi
 }
 
-# profile_check: profile the bench example under load, on QEMU's user-mode network, through its HTTP port, built with frame pointers, in a target directory of its own, as its flags differ: each CPU's performance counter must sample, by non-maskable interrupts, none of them stray, some samples with their callers, and the samples be named with the program's ELF, where llvm-symbolizer is found; skipped where the CPU, as KVM gives it, has no counter the profiler uses.
+# profile_check [ARCHITECTURE [VARIABLE=VALUE...]]: profile the bench example, built for ARCHITECTURE (x86_64 by default) and booted as the variables say, under load, on QEMU's user-mode network, through its HTTP port, built with frame pointers, in a target directory of its own, as its flags differ, and before it boots, so that the wait is the boot's: each CPU's performance counter must sample, by its interrupts that threads take too, x86_64's non-maskable ones, aarch64's above the priority mask, none of them stray, some samples with their callers, and the samples be named with the program's ELF, where llvm-symbolizer is found; skipped where the CPU, as KVM gives it, has no counter the profiler uses.
 profile_check() {
-	local log profile target="${CARGO_TARGET_DIR:-target}/frame-pointers"
+	local architecture="${1:-x86_64}"
+	shift $(($# > 0 ? 1 : 0))
+	local log profile target="${CARGO_TARGET_DIR:-target}/frame-pointers" name="profile${1:+ ($architecture, $*)}"
+	[ "$architecture" = x86_64 ] || [ $# -gt 0 ] || name="profile ($architecture)"
 	log=$(mktemp)
 	profile=$(mktemp)
-	CARGO_TARGET_DIR="$target" CARGO_TARGET_X86_64_UNKNOWN_HERMIT_RUSTFLAGS="$FRAME_POINTERS" \
+	local flags="CARGO_TARGET_$(tr a-z A-Z <<<"$architecture")_UNKNOWN_HERMIT_RUSTFLAGS=$FRAME_POINTERS"
+	local arguments=(--target "$architecture-unknown-hermit" -p base-kernel ${PROFILE:-} --features profiler --example bench)
+	if ! env CARGO_TARGET_DIR="$target" "$flags" cargo build -q "${arguments[@]}" >"$log" 2>&1; then
+		echo "FAIL $name: the bench example did not build"
+		tail -20 "$log" | sed 's/^/     /'
+		failures=$((failures + 1))
+		rm -f "$log" "$profile"
+		return
+	fi
+	env "$@" CARGO_TARGET_DIR="$target" "$flags" \
 		BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:45177-:7,hostfwd=tcp:127.0.0.1:45178-:8" \
-		timeout 600 cargo boot -q ${PROFILE:-} --features profiler --example bench -- both 7 >"$log" 2>&1 </dev/null &
+		timeout 600 cargo run -q "${arguments[@]}" -- both 7 >"$log" 2>&1 </dev/null &
 	local vm=$!
 	for _ in $(seq 1 3000); do
 		grep -q "serving Http" "$log" && break
@@ -489,9 +505,9 @@ profile_check() {
 		kill "$vm" 2>/dev/null
 		wait "$vm" 2>/dev/null
 		if grep -q "serving Http" "$log"; then
-			echo "skip profile: ${started:-no answer}"
+			echo "skip $name: ${started:-no answer}"
 		else
-			echo "FAIL profile: the bench example did not start"
+			echo "FAIL $name: the bench example did not start"
 			tail -20 "$log" | sed 's/^/     /'
 			failures=$((failures + 1))
 		fi
@@ -520,19 +536,19 @@ LOAD
 	samples=$(awk '$1 == "cpu" { total += $3 } END { print total + 0 }' "$profile")
 	stray=$(awk '$1 == "cpu" { total += $5 } END { print total + 0 }' "$profile")
 	[ "$samples" -gt 0 ] || problems+=("no samples")
-	[ "$stray" -eq 0 ] || problems+=("$stray stray non-maskable interrupts")
+	[ "$stray" -eq 0 ] || problems+=("$stray stray interrupts")
 	grep -q "^0x[0-9a-f]*,0x" "$profile" || problems+=("no sample with its callers")
 	local named="" build=debug
 	[ -n "${PROFILE:-}" ] && build=release
-	local elf="$target/x86_64-unknown-hermit/$build/examples/bench"
+	local elf="$target/$architecture-unknown-hermit/$build/examples/bench"
 	if command -v "${LLVM_SYMBOLIZER:-llvm-symbolizer}" >/dev/null; then
 		named=$(python3 -I bench/profile.py "$elf" "$profile" --top 10 2>&1) || problems+=("naming failed: $(tail -1 <<<"$named")")
 		grep -q "base_kernel" <<<"$named" || problems+=("no function of the kernel's named")
 	fi
 	if [ ${#problems[@]} -eq 0 ]; then
-		echo "ok   profile on 2 CPUs: $samples samples, $(grep -c '^cpu' "$profile") CPUs, none stray, $(grep -c '^0x[0-9a-f]*,0x' "$profile") stacks with callers${named:+; named}"
+		echo "ok   $name on 2 CPUs: $samples samples, $(grep -c '^cpu' "$profile") CPUs, none stray, $(grep -c '^0x[0-9a-f]*,0x' "$profile") stacks with callers${named:+; named}"
 	else
-		echo "FAIL profile: ${problems[*]}"
+		echo "FAIL $name: ${problems[*]}"
 		head -8 "$profile" | sed 's/^/     /'
 		tail -10 "$log" | sed 's/^/     /'
 		failures=$((failures + 1))

@@ -91,17 +91,39 @@ pub unsafe fn set_thread_pointer(base: u64) {
     unsafe { asm!("msr tpidr_el0, {}", in(reg) base, options(nomem, nostack, preserves_flags)) };
 }
 
-/// Take IRQs, which run on the CPU's exception stack. Only the idle loop takes them.
+/// Take IRQs, which run on the CPU's exception stack. Only the idle loop takes them; built with the profiler, threads take the profiler's alone, its priority above the mask they run behind (`gic::PRIORITY_MASKED`), which this lifts, and `disable_interrupts` puts back, IRQs staying unmasked.
 #[inline]
 pub fn enable_interrupts() {
+    #[cfg(not(feature = "profiler"))]
     // SAFETY: The handlers preserve every register and return here. Not `nomem`: handlers change memory.
-    unsafe { asm!("msr daifclr, #2", options(nostack)) };
+    unsafe {
+        asm!("msr daifclr, #2", options(nostack))
+    };
+    #[cfg(feature = "profiler")]
+    {
+        // SAFETY: As above.
+        unsafe { asm!("msr icc_pmr_el1, {}", in(reg) gic::PRIORITY_UNMASKED, options(nostack)) };
+        // Where the redistributors filter by the mask they last saw, so that one it held back comes now.
+        if gic::MASK_HINTS.load(core::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: A barrier.
+            unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+        }
+    }
 }
 
 #[inline]
 pub fn disable_interrupts() {
+    #[cfg(not(feature = "profiler"))]
     // SAFETY: Masking IRQs only defers them. Not `nomem`: a compiler barrier, like `enable_interrupts`.
-    unsafe { asm!("msr daifset, #2", options(nostack)) };
+    unsafe {
+        asm!("msr daifset, #2", options(nostack))
+    };
+    // A write to the priority mask synchronizes itself: no interrupt it masks is taken after it.
+    #[cfg(feature = "profiler")]
+    // SAFETY: As above.
+    unsafe {
+        asm!("msr icc_pmr_el1, {}", in(reg) gic::PRIORITY_MASKED, options(nostack))
+    };
 }
 
 /// Why idle CPUs halt rather than wait for a write (`has_monitor`).
@@ -124,6 +146,7 @@ pub fn monitor(address: *const u8) {
 /// Wait in `WFE` until another CPU writes the line `monitor` armed, an IRQ is taken, or an event; with IRQs taken meanwhile. An exception's return sets the event register, so that an IRQ taken before `WFE` still ends it.
 #[inline(never)]
 pub fn wait_for_write_or_interrupt() {
+    #[cfg(not(feature = "profiler"))]
     // SAFETY: The handlers preserve every register and return here. Not `nomem`: other CPUs change memory meanwhile.
     unsafe {
         asm!(
@@ -133,11 +156,27 @@ pub fn wait_for_write_or_interrupt() {
             options(nostack)
         )
     };
+    // Built with the profiler, behind the priority mask, which is lifted instead.
+    #[cfg(feature = "profiler")]
+    // SAFETY: As above.
+    unsafe {
+        asm!(
+            "msr icc_pmr_el1, {unmasked}",
+            // The mask lifted made visible to the redistributors, where they filter by it (`gic::MASK_HINTS`), before the wait.
+            "dsb sy",
+            "wfe",
+            "msr icc_pmr_el1, {masked}",
+            unmasked = in(reg) gic::PRIORITY_UNMASKED,
+            masked = in(reg) gic::PRIORITY_MASKED,
+            options(nostack)
+        )
+    };
 }
 
-/// Threads always run with IRQs masked: a CPU takes them only here, while idle. `WFI` ends when an IRQ is pending, masked or not, so one pending before the call still ends it; it is then taken in the moment IRQs are unmasked after, which the `isb` makes certain, before they are masked again.
+/// Threads always run with IRQs masked: a CPU takes them only here, while idle. `WFI` ends when an IRQ is pending, masked or not, so one pending before the call still ends it; it is then taken in the moment IRQs are unmasked after, which the `isb` makes certain, before they are masked again. Built with the profiler, threads run behind the priority mask instead, IRQs unmasked, and an IRQ the mask holds back is not one `WFI` ends for: so that the wait masks IRQs, and lifts the priority mask, as it begins, and puts both back after.
 #[inline(never)]
 pub fn wait_for_interrupt() {
+    #[cfg(not(feature = "profiler"))]
     // SAFETY: As for `wait_for_write_or_interrupt`.
     unsafe {
         asm!(
@@ -149,9 +188,27 @@ pub fn wait_for_interrupt() {
             options(nostack)
         )
     };
+    #[cfg(feature = "profiler")]
+    // SAFETY: As above.
+    unsafe {
+        asm!(
+            "msr daifset, #2",
+            "msr icc_pmr_el1, {unmasked}",
+            "dsb sy",
+            "wfi",
+            "msr daifclr, #2",
+            "isb",
+            "msr daifset, #2",
+            "msr icc_pmr_el1, {masked}",
+            "msr daifclr, #2",
+            unmasked = in(reg) gic::PRIORITY_UNMASKED,
+            masked = in(reg) gic::PRIORITY_MASKED,
+            options(nostack)
+        )
+    };
 }
 
-/// Wait for an interrupt with IRQs masked, for a CPU that has stopped.
+/// Wait for an interrupt with IRQs masked, for a CPU that has stopped: built with the profiler, but for its interrupt, which is taken, and returns.
 #[inline]
 pub fn halt() {
     // SAFETY: `WFI` only waits.

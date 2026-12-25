@@ -377,6 +377,11 @@ fn reads_qemus_virt_machine() {
     );
     assert_eq!(timer.virtual_timer.map(Interrupt::id), Some(27));
     assert_eq!(
+        parsed.performance_monitor(),
+        Some(level(InterruptKind::Ppi, 7))
+    );
+    assert_eq!(parsed.performance_monitor().map(Interrupt::id), Some(23));
+    assert_eq!(
         parsed.pci_hosts(),
         [PciHost {
             ecam: Region {
@@ -463,6 +468,8 @@ fn reads_qemus_virt_machine() {
 fn reads_firecrackers_machine() {
     let bytes = firecracker();
     let parsed = parse(&bytes);
+    // Firecracker's tree, as this one is, may have no performance monitors.
+    assert_eq!(parsed.performance_monitor(), None);
     assert_eq!(
         parsed.memory(),
         [Region {

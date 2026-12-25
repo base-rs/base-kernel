@@ -117,6 +117,21 @@ pub fn virtual_timer() -> Option<u32> {
     (length(gtdt) >= 72).then(|| unsafe { field::<u32>(gtdt, 64) })
 }
 
+/// The performance monitors' overflow interrupt, a PPI's ID, as the first enabled CPU's GIC interface gives it (its Performance Interrupt GSIV, after its flags and parking protocol's version); none if it gives none, as firmware does for a CPU without them.
+pub fn performance_monitor() -> Option<u32> {
+    let madt = find(b"APIC")?;
+    entries(madt, 8)
+        // SAFETY: Each entry lies within the MADT, its length in its second byte, which says a CPU interface's is long enough for its flags and interrupt.
+        .find(|&(kind, entry)| {
+            kind == GICC
+                && unsafe { field::<u8>(entry, 1) } >= 24
+                && unsafe { field::<u32>(entry, 12) } & GICC_ENABLED != 0
+        })
+        // SAFETY: As above.
+        .map(|(_, entry)| unsafe { field::<u32>(entry, 20) })
+        .filter(|&interrupt| interrupt != 0)
+}
+
 /// The console UART the SPCR names, and its registers' address, if it names one in memory of a kind the kernel drives.
 pub fn console() -> Option<(Uart, u64)> {
     let spcr = find(b"SPCR")?;

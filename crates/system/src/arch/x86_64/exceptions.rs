@@ -213,7 +213,7 @@ exception_stubs:
 core::arch::global_asm!(
     r#"
     .pushsection .text.exceptions, "ax"
-    # A non-maskable interrupt, on its own stack: the profiler's, if `profile_nmi` takes it, which interrupts any code, so that every register it may change is kept, the SSE state too (the kernel enables no other); otherwise, as the exception it is.
+    # A non-maskable interrupt, on its own stack: the profiler's, if `profile_interrupt` takes it, which interrupts any code, so that every register it may change is kept, the SSE state too (the kernel enables no other); otherwise, as the exception it is.
     .global nmi_entry
 nmi_entry:
     push rax
@@ -236,7 +236,7 @@ nmi_entry:
     fxsave [rsp]
     # The direction the calling convention has, which the interrupted code, as a backward copy, may have reversed; `iretq` restores its flags.
     cld
-    call profile_nmi
+    call profile_interrupt
     fxrstor [rsp]
     mov rsp, rbp
     pop rbp

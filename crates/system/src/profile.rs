@@ -1,15 +1,28 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! A sampling profiler: each CPU's performance counter counts the cycles it runs, not halted, and interrupts it every `period` of them with a non-maskable interrupt, whose handler records the instruction it interrupted. Threads run with interrupts disabled, which a timer's interrupt would sample only in the idle loop, while a non-maskable one samples them wherever they are; and a CPU halted counts no cycles, so the samples are of the CPU used, the idle loop's polling included, and none of the time it waited halted.
+//! A sampling profiler: each CPU's performance counter counts the cycles it runs, not halted, and interrupts it every `period` of them with an interrupt that threads take too, whose handler records the instruction it interrupted. Threads run with interrupts disabled, which a timer's interrupt would sample only in the idle loop, while the counter's samples them wherever they are: on x86_64, a non-maskable interrupt (`x86_64`); on aarch64, which has none, an interrupt whose priority is above the mask threads run behind, built with the profiler, IRQs unmasked (`aarch64`, `arch::gic`). A CPU halted counts no cycles, as x86_64's and Neoverse cores do (QEMU's emulated aarch64 counts on, the samples just after its `WFI` then the time it waited), so the samples are of the CPU used, the idle loop's polling included, and none of the time it waited halted.
 //!
 //! Each sample is the interrupted instruction and, where the interrupted code keeps frame pointers (built with `-C force-frame-pointers=yes`, as `cloud/gcp_bench.sh --profile` builds it), the return addresses of its callers, up to `DEPTH` in all, read from the frames' chain within the interrupted thread's stack, whose memory from the stack pointer up is mapped; code without them, as the prebuilt standard library's, may end the chain early, or give a frame that is not one, but within the stack, so that no read faults. A CPU interrupted on another stack, its idle loop's or the boot thread's, gives the instruction alone.
 //!
-//! `start` programs the counter of the CPU it runs on at once, and every other CPU's as its idle loop next passes (`attend`), so that a CPU running one thread that never yields is not sampled until it does; `stop` ends the sampling, each CPU's counter stopping at its next overflow or pass, and merges what each CPU recorded by address, for a host to name with the program's ELF (`bench/profile.py`). The counters are Intel's architectural performance monitoring's first general counter, counting unhalted core cycles, and AMD's first core counter (with `PerfCtrExtCore`), counting cycles not in halt; a CPU with neither, as a hypervisor may not offer them (GCE offers them on C4 machines and others, with `--performance-monitoring-unit`, and not on C3 ones), has no profiler.
+//! `start` programs the counter of the CPU it runs on at once, and every other CPU's as its idle loop next passes (`attend`), so that a CPU running one thread that never yields is not sampled until it does; `stop` ends the sampling, each CPU's counter stopping at its next overflow or pass, and merges what each CPU recorded by address, for a host to name with the program's ELF (`bench/profile.py`). A CPU without a counter the profiler can use, as a hypervisor may not offer one, has no profiler.
 //!
-//! A non-maskable interrupt is the counter's if the counter overflowed: as its overflow status says, where the CPU has one (Intel's from version 2, AMD's with PerfMonV2), and otherwise as its value, past its top bit, does. One that is not stops the machine as any other exception does, as a hypervisor's diagnostic interrupt should; but while a profile is taken, and for a second after, it is counted as stray, and ignored, since a counter's may come late, after the counter was cleared or stopped; the idle loop says when a CPU's stray count grows.
+//! The interrupt is the counter's sample if the counter overflowed, as it says, and is armed. One whose counter overflowed while being armed or disarmed, as a CPU's idle loop or `stop` does while it may take the interrupt, is the counter's but no sample, and ignored. One whose counter did not overflow is counted as stray, and ignored, on aarch64 always, as its ID says it is the monitors' (`aarch64::IDENTIFIED`), and on x86_64 while a profile is taken, and for a second after, since a counter's may come late, after the counter was cleared or stopped; otherwise it stops the machine as any other exception does, as a hypervisor's diagnostic non-maskable interrupt should. The idle loop says when a CPU's stray count grows.
 
-use crate::arch::{cpuid, rdmsr, wrmsr};
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+
+#[cfg(target_arch = "aarch64")]
+use aarch64::quiet as quiet_monitors;
+#[cfg(target_arch = "aarch64")]
+use aarch64::{Counter, IDENTIFIED, LONGEST_PERIOD};
+#[cfg(target_arch = "aarch64")]
+pub(crate) use aarch64::{has_monitors, reset as reset_monitors};
+#[cfg(target_arch = "x86_64")]
+use x86_64::{Counter, IDENTIFIED, LONGEST_PERIOD};
+
 use crate::cpu;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -23,154 +36,10 @@ const CAPACITY: usize = 1 << 19;
 /// The most addresses a sample has: the instruction, and its callers'.
 const DEPTH: usize = 24;
 
-/// The local APIC's performance counter entry, in x2APIC mode, delivering non-maskable interrupts, or masked.
-const LVT_PERFORMANCE: u32 = 0x834;
-const DELIVER_NMI: u64 = 0x400;
-const MASKED: u64 = 1 << 16;
-
-/// An event selector's bits: count in user and kernel mode, interrupt on overflow, enabled.
-const USER: u64 = 1 << 16;
-const KERNEL: u64 = 1 << 17;
-const INTERRUPT: u64 = 1 << 20;
-const ENABLE: u64 = 1 << 22;
-
-/// A CPU's counter, as its vendor has it: the event selector, the counter, the event that counts cycles not halted, the counter's width, and, from Intel's version 2 and AMD's PerfMonV2 on, the global control, the overflow status, and the register that clears it.
-#[derive(Clone, Copy, Debug)]
-struct Counter {
-    selector: u32,
-    counter: u32,
-    event: u64,
-    width: u32,
-    global: Option<Global>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Global {
-    control: u32,
-    status: u32,
-    clear: u32,
-}
-
-/// The longest period: Intel's counter, written through its legacy register, takes 32 bits, sign-extended, so that a period must fit in 31.
-const LONGEST_PERIOD: u64 = (1 << 31) - 1;
-
-/// How long after a profile stops a non-maskable interrupt not the counter's is taken as stray, rather than stopping the machine.
+/// How long after a profile stops an interrupt not the counter's sample is taken as stray, rather than stopping the machine.
 const GRACE_NANOSECONDS: u64 = 1_000_000_000;
 
-impl Counter {
-    /// The CPU's, if it has one the profiler can use.
-    fn detect() -> Result<Self, &'static str> {
-        let vendor = cpuid(0, 0);
-        let intel = (vendor.ebx, vendor.edx, vendor.ecx) == (0x756E_6547, 0x4965_6E69, 0x6C65_746E);
-        let amd = (vendor.ebx, vendor.edx, vendor.ecx) == (0x6874_7541, 0x6974_6E65, 0x444D_4163);
-        if intel {
-            if vendor.eax < 0x0A {
-                return Err("the CPU has no architectural performance monitoring");
-            }
-            let leaf = cpuid(0x0A, 0);
-            let version = leaf.eax & 0xFF;
-            let counters = (leaf.eax >> 8) & 0xFF;
-            let width = (leaf.eax >> 16) & 0xFF;
-            let events = (leaf.eax >> 24) & 0xFF;
-            // EBX's bit 0 says the unhalted core cycles event is not available.
-            if version == 0 || counters == 0 || width < 32 || events == 0 || leaf.ebx & 1 != 0 {
-                return Err(
-                    "the CPU's performance monitoring does not count cycles, as a hypervisor may not offer it",
-                );
-            }
-            Ok(Self {
-                selector: 0x186,
-                counter: 0xC1,
-                event: 0x3C,
-                width,
-                global: (version >= 2).then_some(Global {
-                    control: 0x38F,
-                    status: 0x38E,
-                    clear: 0x390,
-                }),
-            })
-        } else if amd {
-            let extended = cpuid(0x8000_0000, 0).eax;
-            // PerfCtrExtCore, the six core counters, whose registers a hypervisor without a PMU refuses.
-            if extended < 0x8000_0001 || cpuid(0x8000_0001, 0).ecx & (1 << 23) == 0 {
-                return Err(
-                    "the CPU has no core performance counters, as a hypervisor may not offer them",
-                );
-            }
-            let v2 = extended >= 0x8000_0022 && cpuid(0x8000_0022, 0).eax & 1 != 0;
-            Ok(Self {
-                selector: 0xC001_0200,
-                counter: 0xC001_0201,
-                event: 0x76,
-                width: 48,
-                global: v2.then_some(Global {
-                    control: 0xC000_0301,
-                    status: 0xC000_0300,
-                    clear: 0xC000_0302,
-                }),
-            })
-        } else {
-            Err("the CPU is neither Intel's nor AMD's")
-        }
-    }
-
-    /// The value that overflows after `period` counts.
-    fn reload(&self, period: u64) -> u64 {
-        period.wrapping_neg() & ((1 << self.width) - 1)
-    }
-
-    /// Whether the counter has overflowed since it was loaded: as its overflow status says, or, without one, as its top bit, which a reload value sets, is clear.
-    fn overflowed(&self) -> bool {
-        match self.global {
-            Some(global) => rdmsr(global.status) & 1 != 0,
-            None => rdmsr(self.counter) & (1 << (self.width - 1)) == 0,
-        }
-    }
-
-    /// Count `period` cycles, then interrupt.
-    fn arm(&self, period: u64) {
-        // SAFETY: The registers `detect` found the CPU to have.
-        unsafe {
-            wrmsr(self.selector, 0);
-            wrmsr(self.counter, self.reload(period));
-            if let Some(global) = self.global {
-                wrmsr(global.clear, 1);
-                wrmsr(global.control, rdmsr(global.control) | 1);
-            }
-            wrmsr(LVT_PERFORMANCE, DELIVER_NMI);
-            wrmsr(
-                self.selector,
-                self.event | USER | KERNEL | INTERRUPT | ENABLE,
-            );
-        }
-    }
-
-    /// Stop counting, and interrupting.
-    fn disarm(&self) {
-        // SAFETY: As for `arm`.
-        unsafe {
-            wrmsr(self.selector, 0);
-            if let Some(global) = self.global {
-                wrmsr(global.clear, 1);
-            }
-            wrmsr(LVT_PERFORMANCE, DELIVER_NMI | MASKED);
-        }
-    }
-
-    /// After an overflow's interrupt: clear its status, and count `period` more, delivering the next, as the entry is masked on delivery.
-    fn rearm(&self, period: u64) {
-        // SAFETY: As for `arm`.
-        unsafe {
-            wrmsr(self.counter, self.reload(period));
-            if let Some(global) = self.global {
-                wrmsr(global.clear, 1);
-            }
-            wrmsr(LVT_PERFORMANCE, DELIVER_NMI);
-        }
-    }
-}
-
-/// A CPU's samples, written by its own non-maskable interrupts alone: their words, each sample's depth and then its addresses, and how many words there are; those it had no room for; interrupts it could not tell for its counter's, and how many of them its idle loop has said; whether its counter is armed; the profiler's generation it last looked at; and the profile it last armed for, whose samples it holds.
+/// A CPU's samples, written by its own counter's interrupts alone: their words, each sample's depth and then its addresses, and how many words there are; those it had no room for; interrupts it could not tell for its counter's, and how many of them its idle loop has said; whether its counter is armed; the profiler's generation it last looked at; and the profile it last armed for, whose samples it holds.
 struct Buffer {
     samples: Box<[AtomicU64]>,
     count: AtomicUsize,
@@ -231,7 +100,7 @@ fn profiler() -> Result<&'static Profiler, &'static str> {
         .map_err(|error| *error)
 }
 
-/// Begin a profile, sampling each CPU every `1/rate` s of the TSC's ticks of the cycles it runs, which, as its cores may be clocked faster than the TSC, it may take more than `rate` of a second: on this CPU at once, and on the others as their idle loops next pass. Fails if the CPU has no counter the profiler can use, or a profile is being taken.
+/// Begin a profile, sampling each CPU every `1/rate` s of the cycles it runs, as its counter counts a second's (`Counter::cycles_per_second`), which, on x86_64, the TSC's ticks, a core clocked faster may exceed, taking more than `rate` a second: on this CPU at once, and on the others as their idle loops next pass. Fails if the CPU has no counter the profiler can use, or a profile is being taken.
 pub fn start(rate: u32) -> Result<(), &'static str> {
     // Each CPU begins its own samples afresh as it arms (`attend`).
     profiler()?;
@@ -243,7 +112,7 @@ pub fn start(rate: u32) -> Result<(), &'static str> {
         return Err("a profile is being taken");
     }
     let now = crate::time::monotonic_nanoseconds();
-    let cycles = crate::time::counter_at(now + 1_000_000_000) - crate::time::counter_at(now);
+    let cycles = profiler()?.counter.cycles_per_second();
     PERIOD.store(
         (cycles / u64::from(rate)).clamp(1_000, LONGEST_PERIOD),
         Ordering::Relaxed,
@@ -256,7 +125,7 @@ pub fn start(rate: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// What a profile found: its rate and length; each CPU's samples, those it had no room for, and its interrupts it could not tell for its counter's; and the samples by stack, the instruction each interrupted and its callers' return addresses, innermost first.
+/// What a profile found: its rate and length; each CPU's samples, those it had no room for, and its interrupts it could not tell for its counter's; and the samples by stack, the instruction each interrupted and its callers' return addresses, innermost first, each as the program's ELF has it.
 pub struct Report {
     pub rate: u32,
     pub nanoseconds: u64,
@@ -279,6 +148,12 @@ pub fn stop() -> Result<Report, &'static str> {
     let (since, rate, generation) = *began;
     drop(began);
     attend(cpu::current_index());
+    // The addresses as the program's ELF has them: on aarch64, whose image is linked at 0 (`arch/aarch64/link.ld`) and runs where it was placed, less where it runs; on x86_64, linked where it runs, as they are.
+    let displacement = if cfg!(target_arch = "aarch64") {
+        crate::memory::image().0
+    } else {
+        0
+    };
     let mut report = Report {
         rate,
         nanoseconds: crate::time::monotonic_nanoseconds() - since,
@@ -307,7 +182,7 @@ pub fn stop() -> Result<Report, &'static str> {
             };
             let stack = stack
                 .iter()
-                .map(|word| word.load(Ordering::Relaxed))
+                .map(|word| word.load(Ordering::Relaxed).wrapping_sub(displacement))
                 .collect();
             *report.stacks.entry(stack).or_default() += 1;
             samples += 1;
@@ -333,7 +208,7 @@ pub(crate) fn attend(index: usize) {
     if stray != buffer.said.load(Ordering::Relaxed) {
         buffer.said.store(stray, Ordering::Relaxed);
         crate::kprintln!(
-            "base-kernel: profile: cpu {index} has taken {stray} non-maskable interrupts not its counter's"
+            "base-kernel: profile: cpu {index} has taken {stray} interrupts not its counter's samples"
         );
     }
     let generation = GENERATION.load(Ordering::Acquire);
@@ -358,21 +233,30 @@ pub(crate) fn attend(index: usize) {
     }
 }
 
-/// The non-maskable interrupt's handler, from `nmi_entry`, on the CPU's own stack for them, with the interrupted instruction's address: record it, if the CPU's counter overflowed, and count the next period. Returns whether the interrupt was the profiler's to take: false for one not the counter's, but while a profile is taken or just after, which then stops the machine as other exceptions do. It takes no lock, allocates nothing, and indexes nothing unchecked.
+/// The counter's interrupt's handler, from x86_64's `nmi_entry`, on the CPU's own stack for non-maskable interrupts, or aarch64's `interrupt_entry`, on its exception stack, with the interrupted instruction's address, frame pointer and stack pointer: record it, if the CPU's counter overflowed, and count the next period. Returns whether the interrupt was the profiler's to take: false for one that may not be the counter's (on x86_64, but while a profile is taken or just after), which then stops the machine as other exceptions do. It takes no lock, allocates nothing, and indexes nothing unchecked.
 #[unsafe(no_mangle)]
-extern "C" fn profile_nmi(address: u64, frame: u64, stack: u64) -> bool {
+extern "C" fn profile_interrupt(address: u64, frame: u64, stack: u64) -> bool {
     let Some(Ok(profiler)) = PROFILER.get() else {
-        return false;
+        // On aarch64, the monitors', before any profiler, or on a CPU without one: quieted, the cycle counter left counting for a calibration meanwhile.
+        #[cfg(target_arch = "aarch64")]
+        quiet_monitors();
+        return IDENTIFIED;
     };
     let Some(buffer) = profiler.buffers.get(cpu::current_index()) else {
-        return false;
+        #[cfg(target_arch = "aarch64")]
+        quiet_monitors();
+        return IDENTIFIED;
     };
     let counter = &profiler.counter;
-    if !buffer.armed.load(Ordering::Relaxed) || !counter.overflowed() {
-        let lenient = ACTIVE.load(Ordering::Acquire)
+    let overflowed = counter.overflowed();
+    if !buffer.armed.load(Ordering::Relaxed) || !overflowed {
+        counter.acknowledge();
+        let lenient = IDENTIFIED
+            || ACTIVE.load(Ordering::Acquire)
             || crate::time::monotonic_nanoseconds().saturating_sub(STOPPED.load(Ordering::Relaxed))
                 < GRACE_NANOSECONDS;
-        if lenient {
+        // The counter's, overflowed while it was being armed or disarmed, is no sample, but not stray either.
+        if lenient && !overflowed {
             buffer.stray.fetch_add(1, Ordering::Relaxed);
         }
         return lenient;
