@@ -29,7 +29,7 @@ virtio-modern = ["virtio-net"]
 virtio-legacy = ["virtio-net"]
 # The gVNIC driver, Google Compute Engine's virtual NIC, which its machines from the third generation on have alone, and the earlier ones beside virtio-net (see `base-kernel-gvnic`).
 gvnic = ["network-driver", "dep:base-kernel-gvnic"]
-# A sampling profiler, of each CPU's cycles through its performance counter's non-maskable interrupts (`profile`), for measuring; no platform needs it.
+# A sampling profiler, of each CPU's cycles through its performance counter's interrupts, which threads take too: x86_64's non-maskable ones, and aarch64's above the priority mask threads then run behind (`profile`), for measuring; no platform needs it.
 profiler = []
 # Platforms: what an image for each needs, with IPv4, which their usual networks have, and nothing else.
 platform-qemu = ["ipv4", "timer-tsc-deadline", "pci-ecam", "virtio-modern"]
