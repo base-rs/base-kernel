@@ -321,7 +321,7 @@ impl FrameSink for Sink<'_, '_> {
 
 static SHARDS: Once<Vec<Padded>> = Once::new();
 
-/// A shard, on cache lines of its own: its lock, which every operation on its sockets takes, and its stack, which they use, would otherwise share their first and last lines with its neighbours', which other CPUs' owners and tasks write.
+/// A shard, on cache lines of its own: its first line, which holds the lock every operation on its sockets takes, and its last, which holds the fields its owner reads on every poll, would otherwise be shared with the shards beside it, which other CPUs' owners and tasks use.
 #[repr(align(128))]
 struct Padded(Mutex<Shard>);
 
