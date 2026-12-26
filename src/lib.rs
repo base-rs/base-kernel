@@ -40,6 +40,6 @@ pub fn scheduler_with_resolver<R: NameResolver>(
     options: NativeExecutorOptions,
     resolver: R,
 ) -> std::io::Result<Scheduler<R>> {
-    let (selector, drivers) = KernelSelector::with_resolver(options.workers, resolver);
+    let (selector, drivers) = KernelSelector::with_resolver(options.worker_count, resolver);
     Scheduler::with_drivers(selector, drivers, options)
 }

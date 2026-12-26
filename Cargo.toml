@@ -42,9 +42,9 @@ platform-cloud-hypervisor = ["ipv4", "base-kernel-system/platform-cloud-hypervis
 platform-gce = ["ipv4", "base-kernel-system/platform-gce"]
 
 [dependencies]
-# The portable-native branch of base-scheduler, until the selector split, which builds Native without its readiness selector, is released.
-base-scheduler = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
-base-scheduler-native = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native", default-features = false }
+# base-scheduler's main branch, until a release builds Native without its readiness selector.
+base-scheduler = { git = "https://github.com/base-rs/base-scheduler", branch = "main" }
+base-scheduler-native = { git = "https://github.com/base-rs/base-scheduler", branch = "main", default-features = false }
 # Also on the host, where the resolver's tests read and write DNS messages with it.
 base-kernel-net = { path = "crates/net", version = "0.1.0", default-features = false }
 
@@ -53,11 +53,11 @@ base-kernel-system = { path = "crates/system", version = "0.1.0", default-featur
 
 # The Linux guest of the benchmark comparison (`examples/bench.rs`, `bench/`).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-base-scheduler-iouring = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
+base-scheduler-iouring = { git = "https://github.com/base-rs/base-scheduler", branch = "main" }
 libc = "0.2"
 
 [dev-dependencies]
-base-scheduler-conformance = { git = "https://github.com/base-rs/base-scheduler", branch = "portable-native" }
+base-scheduler-conformance = { git = "https://github.com/base-rs/base-scheduler", branch = "main" }
 futures-lite = "2.6.1"
 
 # What exercises IPv4 itself needs its feature.

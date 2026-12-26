@@ -16,7 +16,7 @@ use base_scheduler::{
 /// A fresh scheduler for each case, with two workers, so that operations and wake-ups cross between them.
 fn scheduler() -> Scheduler {
     base_kernel::scheduler(NativeExecutorOptions {
-        workers: 2,
+        worker_count: 2,
         ..Default::default()
     })
     .unwrap()
@@ -378,7 +378,7 @@ mod resolution {
         let record = Arc::new(Record::default());
         let scheduler = base_kernel::scheduler_with_resolver(
             base_kernel::NativeExecutorOptions {
-                workers: 2,
+                worker_count: 2,
                 ..Default::default()
             },
             Table(record.clone()),
@@ -467,7 +467,7 @@ mod signals {
     fn run_case(test: impl AsyncFnOnce(&Fixture)) {
         let scheduler = Arc::new(
             base_kernel::scheduler(NativeExecutorOptions {
-                workers: 2,
+                worker_count: 2,
                 ..Default::default()
             })
             .unwrap(),

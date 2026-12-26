@@ -190,6 +190,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-buffer"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49435df771fa692c39096c2291dafbca82c55fad0c31d8be4d4d19b2daef53bf"
+dependencies = [
+ "event-listener",
+]
+
+[[package]]
 name = "base-console"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -300,16 +309,17 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#571faf3dc5327216777b7ee08b8fe0d7b122fedb"
+version = "0.8.0"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
 dependencies = [
+ "base-buffer",
  "event-listener",
 ]
 
 [[package]]
 name = "base-scheduler-conformance"
-version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#571faf3dc5327216777b7ee08b8fe0d7b122fedb"
+version = "0.8.0"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
 dependencies = [
  "base-scheduler",
  "futures-channel",
@@ -319,8 +329,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-iouring"
-version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#571faf3dc5327216777b7ee08b8fe0d7b122fedb"
+version = "0.8.0"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
 dependencies = [
  "atomic-waker",
  "base-scheduler",
@@ -334,8 +344,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-native"
-version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#571faf3dc5327216777b7ee08b8fe0d7b122fedb"
+version = "0.8.0"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
 dependencies = [
  "async-task",
  "base-scheduler",
@@ -347,8 +357,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-selector"
-version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#571faf3dc5327216777b7ee08b8fe0d7b122fedb"
+version = "0.8.0"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
 dependencies = [
  "async-io",
  "base-scheduler",
@@ -364,8 +374,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-timers"
-version = "0.6.8"
-source = "git+https://github.com/base-rs/base-scheduler?branch=portable-native#571faf3dc5327216777b7ee08b8fe0d7b122fedb"
+version = "0.8.0"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
 
 [[package]]
 name = "base-security"
