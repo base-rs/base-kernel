@@ -178,9 +178,9 @@ secondary_entry:
     wfi
     b       11b
 
-    // A CPU without the atomics the kernel is built for waits here for ever.
+    // A CPU without the atomics the kernel is built for waits here for ever, its interrupts masked, halted rather than spinning, as an emulator's `wfe` would.
 unsupported:
-    wfe
+    wfi
     b       unsupported
 
     // From EL2, if entered there, to EL1, returning to the caller there: EL1 in AArch64, with the counter and the virtual timer, its GICv3 system registers if the CPU has them, floating point untrapped, and its MMU off. At EL1 already, return.

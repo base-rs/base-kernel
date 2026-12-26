@@ -16,7 +16,7 @@ It depends on the [`main` branch of `base-scheduler`](https://github.com/base-rs
 
 - `rustup`, with the toolchain from `rust-toolchain.toml` (1.99.0) and Hermit's prebuilt standard library for it, [`rust-std-hermit` 1.99.0](https://github.com/hermit-os/rust-std-hermit/releases/tag/1.99.0) (run its `install.sh`). Images build for its target, `x86_64-unknown-hermit`, whose standard library calls the `sys_*` functions our kernel defines.
 - QEMU with KVM.
-- For aarch64 images, optionally: `rust-std-hermit`'s `aarch64-unknown-hermit` library (`rust-std-1.99.0-aarch64-unknown-hermit.tar.gz`, its `install.sh`) and `qemu-system-aarch64`, which emulates aarch64 on another host. aarch64 images run on CPUs with the Large System Extensions' atomics and RCpc load-acquire, as Neoverse N1 and later have (Graviton 2 on, Ampere Altra, Axion), and QEMU's emulated Neoverse N2.
+- For aarch64 images, optionally: `rust-std-hermit`'s `aarch64-unknown-hermit` library (`rust-std-1.99.0-aarch64-unknown-hermit.tar.gz`, its `install.sh`) and `qemu-system-aarch64`, which emulates aarch64 on another host. aarch64 images run on CPUs with the Large System Extensions' atomics and RCpc load-acquire, as Neoverse N1 and later have (Graviton 2 on, Ampere Altra, Axion), and QEMU's emulated Neoverse N2; on a CPU without them, booted directly, the kernel stops before it writes anything, and the UEFI loader refuses it, saying why.
 
 Run Cargo from `rustup` (`~/.cargo/bin` on the `PATH`), so that `rust-toolchain.toml` applies.
 

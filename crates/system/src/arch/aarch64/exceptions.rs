@@ -126,11 +126,8 @@ interrupt_entry:
     mov     x3, #1
     lsl     x2, x3, x2
     add     x1, x1, #{pending}
-7:
-    ldxr    x3, [x1]
-    orr     x3, x3, x2
-    stxr    w0, x3, [x1]
-    cbnz    w0, 7b
+    // Set atomically, LSE's way, as the kernel is built for it.
+    stset   x2, [x1]
     // An LPI has no active state to end.
     b       5f
 3:
@@ -155,11 +152,7 @@ interrupt_entry:
     msr     icc_dir_el1, x0
 8:
     add     x1, x1, #{pending}
-9:
-    ldxr    x3, [x1]
-    orr     x3, x3, x2
-    stxr    w0, x3, [x1]
-    cbnz    w0, 9b
+    stset   x2, [x1]
 5:
     ldp     x2, x3, [sp, #16]
     ldp     x0, x1, [sp], #32

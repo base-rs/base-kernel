@@ -143,7 +143,7 @@ mod uefi_main {
         static IMAGE: AtomicU64 = AtomicU64::new(0);
         static IMAGE_SIZE: AtomicU64 = AtomicU64::new(0);
 
-        /// Place the image at a 2 MiB boundary, past its header's offset, its zero-initialized data zeroed; returns its first byte, its entry.
+        /// Refuse a CPU without the atomics the kernel is built for; place the image at a 2 MiB boundary, past its header's offset, its zero-initialized data zeroed; returns its first byte, its entry.
         pub fn load(kernel: &[u8]) -> Result<u64, &'static str> {
             // The kernel is built for these (`.cargo/config.toml`), and its boot code stops without them, with no console yet to say why.
             let (isa0, isa1): (u64, u64);
