@@ -114,8 +114,12 @@ pub fn unpark(thread: &Arc<Thread>) {
 }
 
 /// Block the running thread until `unpark`, or until the monotonic clock reaches `deadline`. May return spuriously.
+///
+/// The timed wait stays queued after the thread wakes, until its next park asks for another deadline, or none, or the deadline passes, when the idle loop drops it without waking the thread unless it is still parked: so that a thread parking for the same deadline over and over, as a network shard's owner does for its stack's next timer, takes the queue's lock for none of them, and one parking for a new deadline, once.
 pub fn park(deadline: Option<u64>) {
-    let thread = super::current();
+    let cpu = cpu::current();
+    // SAFETY: The running thread, which its CPU's idle loop (or, for the main thread, `start_main`) keeps alive while it runs: borrowed, rather than counted, for the park.
+    let thread = unsafe { &*cpu.current.get() };
     if thread
         .state
         .compare_exchange(NOTIFIED, RUNNING, Ordering::Acquire, Ordering::Relaxed)
@@ -123,27 +127,40 @@ pub fn park(deadline: Option<u64>) {
     {
         return;
     }
-    let cpu = cpu::current();
-    if let Some(deadline) = deadline {
-        if time::monotonic_nanoseconds() >= deadline {
-            return;
+    if deadline.is_some_and(|deadline| time::monotonic_nanoseconds() >= deadline) {
+        return;
+    }
+    if thread.timer.get() != deadline {
+        let mut queue = cpu.wake.queue.lock();
+        // The entry from an earlier park, moved to the new deadline, with its reference to the thread.
+        let entry = thread
+            .timer
+            .replace(deadline)
+            .and_then(|earlier| queue.timers.remove(&(earlier, thread.id)));
+        if let Some(deadline) = deadline {
+            let entry = entry.unwrap_or_else(super::current);
+            queue.timers.insert((deadline, thread.id), entry);
         }
-        cpu.wake
-            .queue
-            .lock()
-            .timers
-            .insert((deadline, thread.id), thread.clone());
     }
     match thread
         .state
         .compare_exchange(RUNNING, PARKED, Ordering::AcqRel, Ordering::Acquire)
     {
-        Ok(_) => switch_to_idle(&thread),
+        Ok(_) => switch_to_idle(thread),
         // An `unpark` arrived in between.
         Err(_) => thread.state.store(RUNNING, Ordering::Release),
     }
-    if let Some(deadline) = deadline {
-        cpu.wake.queue.lock().timers.remove(&(deadline, thread.id));
+}
+
+/// Drop the running thread's timed wait, if one is kept from its last park (see `park`).
+pub(crate) fn cancel_timer(thread: &Thread) {
+    if let Some(deadline) = thread.timer.take() {
+        cpu::current()
+            .wake
+            .queue
+            .lock()
+            .timers
+            .remove(&(deadline, thread.id));
     }
 }
 
@@ -194,7 +211,9 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 if entry.key().0 > now {
                     break;
                 }
-                expired.push(entry.remove());
+                let thread = entry.remove();
+                thread.timer.set(None);
+                expired.push(thread);
             }
             if expired.is_empty() {
                 let next = queue.ready.pop_front();
@@ -220,7 +239,14 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
         };
         if !expired.is_empty() {
             for thread in expired.drain(..) {
-                unpark(&thread);
+                // A thread woken otherwise since it parked for the deadline, which its wait was kept past (see `park`), sees it pass itself, as it looks again: unparking it too would only end its next park at once.
+                if thread
+                    .state
+                    .compare_exchange(PARKED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    enqueue(thread);
+                }
             }
             continue;
         }

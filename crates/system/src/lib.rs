@@ -209,10 +209,15 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
         let mut armed = alloc::vec![false; routed.len()];
         while network::lease().is_none() && time::monotonic_nanoseconds() < deadline {
             for index in 0..routed.len() {
-                if network::poll(index, &mut wakers) {
-                    armed[index] = false;
-                } else if routed[index] && !armed[index] {
-                    armed[index] = network::with(index, network::Shard::prepare_wait);
+                let wait = if routed[index] && !armed[index] {
+                    network::Wait::Prepare
+                } else {
+                    network::Wait::Neither
+                };
+                match network::poll(index, &mut wakers, wait) {
+                    network::Polled::Received => armed[index] = false,
+                    network::Polled::Nothing => {}
+                    network::Polled::Prepared(_) => armed[index] = true,
                 }
             }
             wakers.clear();

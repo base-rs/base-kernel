@@ -30,6 +30,8 @@ pub struct Thread {
     pub(crate) state: AtomicU8,
     /// The saved stack pointer while switched away; only this thread's CPU accesses it.
     pub(crate) stack_pointer: UnsafeCell<u64>,
+    /// The deadline of this thread's entry in its CPU's timed waits, if it has one: kept from one `scheduler::park` to the next, rather than taken out as it wakes, so that a park for the same deadline touches neither the entry nor the queue's lock. Changed only on the thread's CPU, under its queue's lock.
+    pub(crate) timer: Cell<Option<u64>>,
     pub(crate) tls: ThreadLocals,
     /// The function and argument a new thread starts with, taken when it first runs.
     start: Cell<Option<(extern "C" fn(usize), usize)>>,
@@ -38,7 +40,7 @@ pub struct Thread {
     _stack: Option<Stack>,
 }
 
-// SAFETY: `stack_pointer` and `start` are accessed only by the thread's own CPU; the thread-locals are used only by the thread; everything else is synchronized.
+// SAFETY: `stack_pointer`, `timer` and `start` are accessed only by the thread's own CPU; the thread-locals are used only by the thread; everything else is synchronized.
 unsafe impl Send for Thread {}
 unsafe impl Sync for Thread {}
 
@@ -89,6 +91,7 @@ pub unsafe fn start_main(tls: ThreadLocals) -> Result<(), &'static str> {
         cpu: cpu.index,
         state: AtomicU8::new(scheduler::RUNNING),
         stack_pointer: UnsafeCell::new(0),
+        timer: Cell::new(None),
         tls,
         start: Cell::new(None),
         join,
@@ -125,6 +128,7 @@ pub fn spawn(
         cpu,
         state: AtomicU8::new(scheduler::RUNNING),
         stack_pointer: UnsafeCell::new(stack_pointer),
+        timer: Cell::new(None),
         tls,
         start: Cell::new(Some((function, argument))),
         join,
@@ -151,6 +155,8 @@ fn exit() -> ! {
     if let Some(joiner) = joiner {
         scheduler::unpark(&joiner);
     }
+    // Its timed wait, kept from its last park, would keep it until the deadline.
+    scheduler::cancel_timer(&thread);
     let pointer = Arc::as_ptr(&thread);
     // The idle loop holds the last reference, and drops it once this thread's stack is no longer in use.
     drop(thread);

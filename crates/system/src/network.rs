@@ -720,8 +720,30 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
     result
 }
 
-/// For shard `index`'s owner: poll it (see `Shard::poll`), then hand the frames it received for other shards to them, adding the readers they woke to `wakers`; shard 0's first resets the device, if it has asked. Returns whether frames arrived.
-pub fn poll(index: usize, wakers: &mut Vec<Waker>) -> bool {
+/// What an owner's `poll` does with the shard's interrupts, in the same hold of its lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// Nothing: the owner goes on polling.
+    Neither,
+    /// The owner is about to park: if the poll receives nothing, ask for the interrupts (`Shard::prepare_wait`).
+    Prepare,
+    /// The owner has just woken: stop them first (`Shard::finish_wait`).
+    Finish,
+}
+
+/// What an owner's `poll` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Polled {
+    /// Frames, or with `Wait::Prepare`, frames that arrived as it asked for the interrupts, which it stopped again: the owner polls again rather than park.
+    Received,
+    /// No frames.
+    Nothing,
+    /// No frames, and with `Wait::Prepare`, the interrupts asked for: the owner may park, until the stack's next timer, if it has one (`Shard::next_deadline`).
+    Prepared(Option<u64>),
+}
+
+/// For shard `index`'s owner: poll it (see `Shard::poll`), dealing with its interrupts as `wait` says in the same hold of its lock, then hand the frames it received for other shards to them, adding the readers they woke to `wakers`; shard 0's first resets the device, if it has asked.
+pub fn poll(index: usize, wakers: &mut Vec<Waker>, wait: Wait) -> Polled {
     // Read before it is taken, so that polls do not take its cache line from the CPUs that read it while it is clear, as it nearly always is.
     if index == 0
         && ATTENTION.load(Ordering::Relaxed)
@@ -731,15 +753,27 @@ pub fn poll(index: usize, wakers: &mut Vec<Waker>) -> bool {
         let _ = reset_device("the device asked");
     }
     let mut forwards = Vec::new();
-    let received = with(index, |shard| {
+    let polled = with(index, |shard| {
+        if wait == Wait::Finish {
+            shard.finish_wait();
+        }
         let received = shard.poll(wakers, &mut forwards);
         shard.forwarded += forwards.len() as u64;
-        received
+        if received {
+            Polled::Received
+        } else if wait != Wait::Prepare {
+            Polled::Nothing
+        } else if shard.prepare_wait() {
+            Polled::Prepared(shard.next_deadline())
+        } else {
+            shard.finish_wait();
+            Polled::Received
+        }
     });
     for (steering, frame, verified) in forwards {
         forward(index, steering, &frame, verified, wakers);
     }
-    received
+    polled
 }
 
 /// Have `stack` handle `frame` as received, trusting its checksum if `verified`.
@@ -987,13 +1021,13 @@ impl Shard {
     }
 
     /// For the owner, before it parks: when the stack's timers next need `poll`, which the owner's wait is to end by, kept as the deadline it waits for, which a transmission needing sooner wakes it from.
-    pub fn next_deadline(&mut self) -> Option<u64> {
+    fn next_deadline(&mut self) -> Option<u64> {
         self.waited = self.stack.next_deadline();
         self.waited
     }
 
     /// For the owner, before it parks: ask for an interrupt when frames arrive, and when transmitted frames complete if a connection waits for room. Returns `false` if either happened already, so that the owner must poll instead.
-    pub fn prepare_wait(&mut self) -> bool {
+    fn prepare_wait(&mut self) -> bool {
         let blocked = self.stack.is_blocked();
         self.device.as_mut().is_none_or(|device| {
             device.enable_receive_interrupts() && (!blocked || device.enable_transmit_interrupts())
