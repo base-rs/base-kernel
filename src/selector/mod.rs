@@ -244,28 +244,35 @@ pub struct KernelWorker {
 }
 
 impl KernelWorker {
-    /// Poll the shards' queue pairs, waking readers whose datagrams arrived, dealing with their interrupts as `wait` says (see `network::Wait`). Returns whether frames arrived, and with `Wait::Prepare`, whether every shard's interrupts are asked for, and the earliest of the stacks' next timers.
+    /// Poll the shards' queue pairs, waking readers whose datagrams arrived, dealing with their interrupts as `wait` says (see `network::Wait`). Returns whether frames arrived, and the earliest of the stacks' next timers. With `Wait::Prepare`, every shard's interrupts are asked for unless frames arrived, when those asked for are stopped again, since the owner polls again rather than park.
     fn poll_network(&mut self, wait: network::Wait) -> (bool, Option<u64>) {
         let mut worked = false;
         let mut deadline = None;
+        // The shards before the one with frames, whose interrupts were asked for.
+        let mut prepared = 0;
         for &shard in &self.shards {
-            // Once one has frames, the owner polls again rather than park: the others need no interrupts.
-            let wait = if worked { network::Wait::Neither } else { wait };
+            // Once one has frames, the others need no interrupts asked for.
+            let wait = if worked && wait == network::Wait::Prepare {
+                network::Wait::Neither
+            } else {
+                wait
+            };
             match network::poll(shard, &mut self.wakers, wait) {
                 network::Polled::Received => worked = true,
                 network::Polled::Nothing => {}
-                network::Polled::Prepared(next) => deadline = earlier(deadline, next),
+                network::Polled::Prepared(next) => {
+                    prepared += 1;
+                    deadline = earlier(deadline, next);
+                }
             }
             network::wake(&mut self.wakers);
         }
-        (worked, deadline)
-    }
-
-    /// Stop the shards' interrupts while polling.
-    fn finish_wait(&self) {
-        for &shard in &self.shards {
-            network::lock(shard).finish_wait();
+        if worked {
+            for &shard in &self.shards[..prepared] {
+                network::lock(shard).finish_wait();
+            }
         }
+        (worked, deadline)
     }
 }
 
@@ -306,10 +313,6 @@ impl SelectorWorker for KernelWorker {
             network::Wait::Neither
         });
         if !waiting || worked {
-            // Frames for a later shard: the earlier ones' interrupts, asked for, are stopped again.
-            if waiting && self.shards.len() > 1 {
-                self.finish_wait();
-            }
             return Ok(shared.closed.load(Ordering::Acquire));
         }
         let timeout = timeout.map(|timeout| {

@@ -153,14 +153,12 @@ pub fn park(deadline: Option<u64>) {
 }
 
 /// Drop the running thread's timed wait, if one is kept from its last park (see `park`).
-pub(crate) fn cancel_timer(thread: &Thread) {
+pub(crate) fn cancel_timer() {
+    let cpu = cpu::current();
+    // SAFETY: The running thread, as in `park`.
+    let thread = unsafe { &*cpu.current.get() };
     if let Some(deadline) = thread.timer.take() {
-        cpu::current()
-            .wake
-            .queue
-            .lock()
-            .timers
-            .remove(&(deadline, thread.id));
+        cpu.wake.queue.lock().timers.remove(&(deadline, thread.id));
     }
 }
 

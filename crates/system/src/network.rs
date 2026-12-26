@@ -734,11 +734,11 @@ pub enum Wait {
 /// What an owner's `poll` found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Polled {
-    /// Frames, or with `Wait::Prepare`, frames that arrived as it asked for the interrupts, which it stopped again: the owner polls again rather than park.
+    /// Frames; or with `Wait::Prepare`, frames or transmitted ones' completions that arrived as it asked for the interrupts, which it stopped again: the owner polls again rather than park.
     Received,
     /// No frames.
     Nothing,
-    /// No frames, and with `Wait::Prepare`, the interrupts asked for: the owner may park, until the stack's next timer, if it has one (`Shard::next_deadline`).
+    /// With `Wait::Prepare`, no frames, and the interrupts asked for: the owner may park, until the stack's next timer, if it has one (`Shard::next_deadline`).
     Prepared(Option<u64>),
 }
 

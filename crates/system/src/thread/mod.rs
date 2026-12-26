@@ -30,7 +30,7 @@ pub struct Thread {
     pub(crate) state: AtomicU8,
     /// The saved stack pointer while switched away; only this thread's CPU accesses it.
     pub(crate) stack_pointer: UnsafeCell<u64>,
-    /// The deadline of this thread's entry in its CPU's timed waits, if it has one: kept from one `scheduler::park` to the next, rather than taken out as it wakes, so that a park for the same deadline touches neither the entry nor the queue's lock. Changed only on the thread's CPU, under its queue's lock.
+    /// The deadline of this thread's entry in its CPU's timed waits, if it has one: kept from one `scheduler::park` to the next, rather than taken out as it wakes, so that a park for the same deadline touches neither the entry nor the queue's lock. Changed only on the thread's CPU, the entry with it under its queue's lock.
     pub(crate) timer: Cell<Option<u64>>,
     pub(crate) tls: ThreadLocals,
     /// The function and argument a new thread starts with, taken when it first runs.
@@ -156,7 +156,7 @@ fn exit() -> ! {
         scheduler::unpark(&joiner);
     }
     // Its timed wait, kept from its last park, would keep it until the deadline.
-    scheduler::cancel_timer(&thread);
+    scheduler::cancel_timer();
     let pointer = Arc::as_ptr(&thread);
     // The idle loop holds the last reference, and drops it once this thread's stack is no longer in use.
     drop(thread);
