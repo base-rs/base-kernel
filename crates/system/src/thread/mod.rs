@@ -30,7 +30,7 @@ pub struct Thread {
     pub(crate) state: AtomicU8,
     /// The saved stack pointer while switched away; only this thread's CPU accesses it.
     pub(crate) stack_pointer: UnsafeCell<u64>,
-    /// The deadline of this thread's entry in its CPU's timed waits, if it has one: kept from one `scheduler::park` to the next, rather than taken out as it wakes, so that a park for the same deadline touches neither the entry nor the queue's lock. Changed only on the thread's CPU, the entry with it under its queue's lock.
+    /// The deadline of this thread's entry in its CPU's timed waits, if it has one: kept from one `scheduler::park` to the next, rather than taken out as it wakes, so that a park for the same deadline touches neither the entry nor the queue's lock. Changed only on the thread's CPU; the entry is changed with it, under its queue's lock.
     pub(crate) timer: Cell<Option<u64>>,
     pub(crate) tls: ThreadLocals,
     /// The function and argument a new thread starts with, taken when it first runs.

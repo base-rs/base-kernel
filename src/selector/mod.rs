@@ -244,7 +244,7 @@ pub struct KernelWorker {
 }
 
 impl KernelWorker {
-    /// Poll the shards' queue pairs, waking readers whose datagrams arrived, dealing with their interrupts as `wait` says (see `network::Wait`). Returns whether frames arrived, and the earliest of the stacks' next timers. With `Wait::Prepare`, every shard's interrupts are asked for unless frames arrived, when those asked for are stopped again, since the owner polls again rather than park.
+    /// Poll the shards' queue pairs, waking readers whose datagrams arrived, dealing with their interrupts as `wait` says (see `network::Wait`). Returns whether frames arrived, and with `Wait::Prepare`, the earliest of the stacks' next timers. With it, every shard's interrupts are asked for unless frames arrived, when those asked for are stopped again, since the owner polls again rather than park.
     fn poll_network(&mut self, wait: network::Wait) -> (bool, Option<u64>) {
         let mut worked = false;
         let mut deadline = None;
