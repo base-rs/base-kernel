@@ -383,7 +383,7 @@ fn main() -> io::Result<()> {
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let (selector, drivers) = IoUringSelector::with_workers(
         IoUringOptions {
-            capacity: 1024,
+            request_count_limit: 1024,
             ..Default::default()
         },
         workers,
@@ -392,7 +392,7 @@ fn main() -> io::Result<()> {
         selector,
         drivers,
         NativeExecutorOptions {
-            workers,
+            worker_count: workers,
             ..Default::default()
         },
     )?);
@@ -406,7 +406,7 @@ fn main() -> io::Result<()> {
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let scheduler = Arc::new(base_kernel::scheduler(
         base_kernel::NativeExecutorOptions {
-            workers,
+            worker_count: workers,
             ..Default::default()
         },
     )?);

@@ -11,9 +11,9 @@ use base_kernel_net::{Datagram, SocketId};
 use base_kernel_system::network;
 use base_scheduler::{
     BufferPool, Cancellation, HeapBufferPool, IoBuf, IoBufSequence, IoBufSequenceMut,
-    OperationResult, OwnedSocketRecvMessage, SocketAddress, SocketPacketReader,
-    SocketPacketReading, SocketPacketWriter, SocketPacketWriting, SocketRecvFlags,
-    SocketRecvResult, SocketSendFlags,
+    OperationResult, OwnedSocketReceiveMessage, SocketAddress, SocketPacketReader,
+    SocketPacketReading, SocketPacketWriter, SocketPacketWriting, SocketReceiveFlags,
+    SocketReceiveResult, SocketSendFlags,
 };
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice, IoSliceMut};
@@ -36,12 +36,12 @@ fn scatter<'a>(source: &[u8], ranges: impl Iterator<Item = &'a mut [u8]>) -> usi
 }
 
 /// The result of receiving `datagram` into `bytes` of `capacity`.
-fn result(datagram: &Datagram, bytes: usize, capacity: usize, ipv6: bool) -> SocketRecvResult {
-    SocketRecvResult {
+fn result(datagram: &Datagram, bytes: usize, capacity: usize, ipv6: bool) -> SocketReceiveResult {
+    SocketReceiveResult {
         bytes,
         address: Some(outward(ipv6, datagram.source)),
         truncated: datagram.payload.len() > capacity,
-        ..SocketRecvResult::default()
+        ..SocketReceiveResult::default()
     }
 }
 
@@ -131,7 +131,7 @@ impl KernelPacketReader<'_> {
 }
 
 impl SocketPacketReader for KernelPacketReader<'_> {
-    type Message = OwnedSocketRecvMessage<<HeapBufferPool as BufferPool>::Buffer>;
+    type Message = OwnedSocketReceiveMessage<<HeapBufferPool as BufferPool>::Buffer>;
 
     async fn read(
         &mut self,
@@ -166,7 +166,7 @@ impl SocketPacketReader for KernelPacketReader<'_> {
             let bytes = datagram.payload.len().min(capacity);
             buffer.as_mut()[..bytes].copy_from_slice(&datagram.payload[..bytes]);
             buffer.truncate(bytes);
-            return Ok(Some(OwnedSocketRecvMessage::new(
+            return Ok(Some(OwnedSocketReceiveMessage::new(
                 result(&datagram, bytes, capacity, self.ipv6),
                 buffer,
             )));
@@ -177,7 +177,7 @@ impl SocketPacketReader for KernelPacketReader<'_> {
         &mut self,
         buffer: &mut [u8],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         let capacity = buffer.len();
         let ipv6 = self.ipv6;
         self.receive(cancellation, |datagram| {
@@ -191,17 +191,17 @@ impl SocketPacketReader for KernelPacketReader<'_> {
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
-        self.read_vectored_with_flags(buffers, SocketRecvFlags::default(), cancellation)
+    ) -> OperationResult<SocketReceiveResult> {
+        self.read_vectored_with_flags(buffers, SocketReceiveFlags::default(), cancellation)
             .await
     }
 
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         let capacity = buffers.iter().map(|buffer| buffer.len()).sum();
         let ipv6 = self.ipv6;
         self.receive(cancellation, |datagram| {
@@ -217,9 +217,9 @@ impl SocketPacketReader for KernelPacketReader<'_> {
     async fn read_owned_vectored<Buffers: IoBufSequenceMut>(
         &mut self,
         mut buffers: Buffers,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, Buffers) {
+    ) -> (OperationResult<SocketReceiveResult>, Buffers) {
         let count = buffers.buffer_count();
         let capacity = (0..count).map(|index| buffers.buffer(index).len()).sum();
         let ipv6 = self.ipv6;

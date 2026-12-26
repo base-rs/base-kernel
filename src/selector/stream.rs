@@ -11,7 +11,7 @@ use base_kernel_net::{Error, tcp};
 use base_kernel_system::network;
 use base_scheduler::{
     BufferPool, Cancellation, HeapBufferPool, IoBuf, IoBufSequence, IoBufSequenceMut,
-    OperationError, OperationResult, SocketRecvFlags, SocketRecvResult, SocketSendFlags,
+    OperationError, OperationResult, SocketReceiveFlags, SocketReceiveResult, SocketSendFlags,
     SocketStreamReader, SocketStreamReading, SocketStreamWriter, SocketStreamWriting,
 };
 use std::any::Any;
@@ -89,10 +89,10 @@ impl KernelStreamReader<'_> {
     }
 }
 
-fn stream_result(bytes: usize) -> SocketRecvResult {
-    SocketRecvResult {
+fn stream_result(bytes: usize) -> SocketReceiveResult {
+    SocketReceiveResult {
         bytes,
-        ..SocketRecvResult::default()
+        ..SocketReceiveResult::default()
     }
 }
 
@@ -178,9 +178,9 @@ impl SocketStreamReader for KernelStreamReader<'_> {
     async fn read_vectored_with_flags(
         &mut self,
         buffers: &mut [IoSliceMut<'_>],
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> OperationResult<SocketRecvResult> {
+    ) -> OperationResult<SocketReceiveResult> {
         let mut ranges: Vec<&mut [u8]> = buffers.iter_mut().map(|buffer| &mut **buffer).collect();
         let bytes = self.receive(&mut ranges, flags.peek, cancellation).await?;
         Ok(stream_result(bytes))
@@ -189,9 +189,9 @@ impl SocketStreamReader for KernelStreamReader<'_> {
     async fn read_owned_vectored<Buffers: IoBufSequenceMut>(
         &mut self,
         mut buffers: Buffers,
-        flags: SocketRecvFlags,
+        flags: SocketReceiveFlags,
         cancellation: &Cancellation,
-    ) -> (OperationResult<SocketRecvResult>, Buffers) {
+    ) -> (OperationResult<SocketReceiveResult>, Buffers) {
         let count = buffers.buffer_count();
         let capacity = (0..count).map(|index| buffers.buffer(index).len()).sum();
         // The sequence lends each range through its own mutable borrow, so the data is copied into them one at a time.
