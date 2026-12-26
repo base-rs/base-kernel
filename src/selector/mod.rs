@@ -244,21 +244,43 @@ pub struct KernelWorker {
 }
 
 impl KernelWorker {
-    /// Poll the shards' queue pairs, waking readers whose datagrams arrived. Returns whether frames arrived.
-    fn poll_network(&mut self) -> bool {
+    /// Poll the shards' queue pairs, waking readers whose datagrams arrived, dealing with their interrupts as `wait` says (see `network::Wait`). Returns whether frames arrived, and with `Wait::Prepare`, the earliest of the stacks' next timers. With it, every shard's interrupts are asked for unless frames arrived, when those asked for are stopped again, since the owner polls again rather than park.
+    fn poll_network(&mut self, wait: network::Wait) -> (bool, Option<u64>) {
         let mut worked = false;
+        let mut deadline = None;
+        // The shards before the one with frames, whose interrupts were asked for.
+        let mut prepared = 0;
         for &shard in &self.shards {
-            worked |= network::poll(shard, &mut self.wakers);
+            // Once one has frames, the others need no interrupts asked for.
+            let wait = if worked && wait == network::Wait::Prepare {
+                network::Wait::Neither
+            } else {
+                wait
+            };
+            match network::poll(shard, &mut self.wakers, wait) {
+                network::Polled::Received => worked = true,
+                network::Polled::Nothing => {}
+                network::Polled::Prepared(next) => {
+                    prepared += 1;
+                    deadline = earlier(deadline, next);
+                }
+            }
             network::wake(&mut self.wakers);
         }
-        worked
-    }
-
-    /// Stop the shards' interrupts while polling.
-    fn finish_wait(&self) {
-        for &shard in &self.shards {
-            network::lock(shard).finish_wait();
+        if worked {
+            for &shard in &self.shards[..prepared] {
+                network::lock(shard).finish_wait();
+            }
         }
+        (worked, deadline)
+    }
+}
+
+/// The earlier of two deadlines, either of which may be none.
+fn earlier(first: Option<u64>, second: Option<u64>) -> Option<u64> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (first, second) => first.or(second),
     }
 }
 
@@ -277,43 +299,32 @@ impl SelectorWorker for KernelWorker {
     }
 
     fn turn(&mut self, timeout: Option<Duration>) -> io::Result<bool> {
-        let worked = self.poll_network();
         let shared = self.shared.clone();
         let now = base_kernel_system::time::monotonic_nanoseconds();
         // The selector's timers that are due: their tasks are work, which the turn returns to.
         let (fired, timer) = shared.timers.fire(now);
+        // A wake after this, as the shards are polled, unparks the worker too, which makes `park` return at once.
         let woken = shared.woken.swap(false, Ordering::SeqCst);
-        if worked || fired || woken || timeout == Some(Duration::ZERO) {
+        let waiting = !(fired || woken || timeout == Some(Duration::ZERO));
+        // Polled and, if the worker is to park, the interrupts asked for in the same hold of each shard's lock.
+        let (worked, stacks) = self.poll_network(if waiting {
+            network::Wait::Prepare
+        } else {
+            network::Wait::Neither
+        });
+        if !waiting || worked {
             return Ok(shared.closed.load(Ordering::Acquire));
         }
-        let mut deadline = timeout.map(|timeout| {
+        let timeout = timeout.map(|timeout| {
             now.saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
         });
-        deadline = match (deadline, timer) {
-            (Some(timeout), Some(timer)) => Some(timeout.min(timer)),
-            (timeout, timer) => timeout.or(timer),
-        };
-        for &shard in &self.shards {
-            let mut network = network::lock(shard);
-            // Frames that arrived after the poll: poll again rather than park.
-            if !network.prepare_wait() {
-                drop(network);
-                self.finish_wait();
-                return Ok(shared.closed.load(Ordering::Acquire));
-            }
-            // Wake for the stack's timers, such as ARP retries, too.
-            deadline = match (deadline, network.next_deadline()) {
-                (Some(timeout), Some(timer)) => Some(timeout.min(timer)),
-                (timeout, timer) => timeout.or(timer),
-            };
-        }
+        // Wake for the stacks' timers, such as ARP retries, too.
+        let deadline = earlier(earlier(timeout, timer), stacks);
         // Returns early after a wake-up or a device interrupt, including one that raced the checks above, since `unpark` before `park` makes `park` return at once.
         scheduler::park(deadline);
         shared.woken.store(false, Ordering::SeqCst);
-        if !self.shards.is_empty() {
-            self.finish_wait();
-            self.poll_network();
-        }
+        // Interrupts stopped and the shards polled in the same hold of each one's lock.
+        self.poll_network(network::Wait::Finish);
         Ok(shared.closed.load(Ordering::Acquire))
     }
 }
