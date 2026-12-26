@@ -54,6 +54,9 @@ const DISTRIBUTOR_TYPE_2: usize = 0x000C;
 const TYPE_2_SGIS_WITHOUT_ACTIVE_STATE: u32 = 1 << 8;
 const DISTRIBUTOR_GROUP: usize = 0x0080;
 const DISTRIBUTOR_ENABLE: usize = 0x0100;
+const DISTRIBUTOR_DISABLE: usize = 0x0180;
+const DISTRIBUTOR_CLEAR_PENDING: usize = 0x0280;
+const DISTRIBUTOR_DEACTIVATE: usize = 0x0380;
 const DISTRIBUTOR_PRIORITY: usize = 0x0400;
 const DISTRIBUTOR_CONFIGURATION: usize = 0x0C00;
 const DISTRIBUTOR_ROUTE: usize = 0x6100;
@@ -402,6 +405,16 @@ pub fn route_spi(
     SLOT_SPIS[slot].store(interrupt, Ordering::Relaxed);
     let distributor = DISTRIBUTOR.load(Ordering::Relaxed);
     let (word, bit) = (u64::from(interrupt / 32) * 4, interrupt % 32);
+    // Disabled, its disabling in effect, and neither pending nor active, whatever the firmware left, before it is configured, as changing an enabled interrupt's trigger is unpredictable, and an active one would never be taken.
+    write(distributor + DISTRIBUTOR_DISABLE as u64 + word, 1 << bit);
+    while read(distributor + DISTRIBUTOR_CONTROL as u64) & REGISTER_WRITE_PENDING != 0 {
+        core::hint::spin_loop();
+    }
+    write(
+        distributor + DISTRIBUTOR_CLEAR_PENDING as u64 + word,
+        1 << bit,
+    );
+    write(distributor + DISTRIBUTOR_DEACTIVATE as u64 + word, 1 << bit);
     SPI_SLOTS[(interrupt - FIRST_SPI) as usize].store(slot as u8 + 1, Ordering::Release);
     write(
         distributor + DISTRIBUTOR_GROUP as u64 + word,

@@ -132,8 +132,8 @@ pub fn performance_monitor() -> Option<u32> {
         .filter(|&interrupt| interrupt != 0)
 }
 
-/// The console UART the SPCR names, and its registers' address, if it names one in memory of a kind the kernel drives.
-pub fn console() -> Option<(Uart, u64)> {
+/// The console UART the SPCR names, its registers' address, and its interrupt, the GSIV, where the SPCR gives one for a GIC; if it names a UART in memory of a kind the kernel drives.
+pub fn console() -> Option<(Uart, u64, Option<u32>)> {
     let spcr = find(b"SPCR")?;
     if length(spcr) < 52 {
         return None;
@@ -167,7 +167,12 @@ pub fn console() -> Option<(Uart, u64)> {
         },
         _ => return None,
     };
-    Some((uart, address))
+    // SAFETY: Within the SPCR, as its length says: its interrupt types, of which bit 3 is the GIC's (`ARMH GIC`), and the GSIV, the GIC's INTID.
+    let interrupt = (length(spcr) >= 58)
+        .then(|| unsafe { (field::<u8>(spcr, 52), field::<u32>(spcr, 54)) })
+        .filter(|&(types, _)| types & (1 << 3) != 0)
+        .map(|(_, interrupt)| interrupt);
+    Some((uart, address, interrupt))
 }
 
 /// The IORT's nodes: an ITS group, and a PCI root complex.

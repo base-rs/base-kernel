@@ -215,10 +215,10 @@ unsafe fn uefi_boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
 fn read_acpi() -> Result<(), &'static str> {
     // SAFETY: The root pointer the loader found, in memory the identity map maps as normal memory, as `uefi_boot_info` made it.
     unsafe { crate::acpi::init(ACPI_ROOT.load(Ordering::Relaxed))? };
-    if let Some((uart, base)) = crate::acpi::console() {
+    if let Some((uart, base, interrupt)) = crate::acpi::console() {
         crate::memory::map_device(base, 4096)?;
-        // SAFETY: The SPCR names the UART's registers there, just mapped as device memory; on the boot CPU alone.
-        unsafe { super::serial::set_up(uart, base as usize) };
+        // SAFETY: The SPCR names the UART's registers there, just mapped as device memory; on the boot CPU alone. Its interrupt is taken as level-triggered, as QEMU's and SBSA's UARTs are: the SPCR names no trigger, which the DSDT's `_CRS` for the UART gives, which the kernel does not read, so that a UART signalling by edges, as Firecracker's 16550 does, would need it.
+        unsafe { super::serial::set_up(uart, base as usize, interrupt.map(|id| (id, true))) };
     }
     kprintln!(
         "base-kernel: booted through UEFI; ACPI's tables: {}",
@@ -336,8 +336,12 @@ pub fn cpus(info: &BootInfo) -> Result<Vec<u32>, &'static str> {
     Ok(hardware_ids)
 }
 
-/// The platform's devices the kernel keeps for itself: none yet on aarch64, whose console's input and power button are still to come.
-pub fn start_platform() {}
+/// The platform's devices the kernel keeps for itself, on the boot CPU, which takes their interrupts: the serial console's input, for Ctrl-C; the power button is still to come on aarch64.
+pub fn start_platform() {
+    if let Err(message) = crate::console::enable_input() {
+        kprintln!("base-kernel: console input: {message}; Ctrl-C does nothing");
+    }
+}
 
 /// Make an application processor's own state usable, as `prepare` and `start_interrupts` make the boot CPU's, and enter its data, entry `index`.
 pub fn prepare_application_processor(index: usize) -> Result<(), &'static str> {
