@@ -10,7 +10,7 @@
 use crate::memory;
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 const CONTROL: u64 = 0x0000;
@@ -50,22 +50,32 @@ const REDISTRIBUTOR_WRITE_BACK: u64 = 0b111 << 7;
 static LPI_BITS: AtomicU32 = AtomicU32::new(0);
 const MOST_LPI_BITS: u32 = 16;
 
-/// The first interrupt ID past the LPIs.
-fn lpi_end() -> u32 {
+/// The first interrupt ID past those `LPI_BITS` have, which the redistributors' tables cover.
+fn id_end() -> u32 {
     1 << LPI_BITS.load(Ordering::Relaxed)
 }
 
-/// Once the ITS is set up, how many CPUs' slots its LPIs have room for, to `gic::MAXIMUM_CPUS`, and how many bits of ID they have: CPUs past them are not delivered MSI-X. None before, or without an ITS.
-pub fn cpus_reached() -> Option<(usize, u32)> {
+/// The first interrupt ID past the LPIs the kernel maps: `id_end`, or fewer where a hypervisor limits the LPIs (`GICD_TYPER.num_LPIs`). Set by `init`.
+static LPI_END: AtomicU32 = AtomicU32::new(0);
+
+fn lpi_end() -> u32 {
+    LPI_END.load(Ordering::Relaxed)
+}
+
+/// The collections the ITS has IDs for (`GITS_TYPER.CIDbits`, or 16 bits), one for each CPU it reaches. Set by `init`.
+static COLLECTION_IDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Once the ITS is set up, how many CPUs it reaches: as many as its LPIs have room for the slots of, and it has collections for, to `gic::MAXIMUM_CPUS`. CPUs past them are not delivered MSI-X. None before, or without an ITS.
+pub fn cpus_reached() -> Option<usize> {
     if PROPERTIES.load(Ordering::Relaxed) == 0 {
         return None;
     }
     let per_cpu = crate::interrupt::DEVICE_VECTORS as u32 * super::gic::LPIS_PER_SLOT;
     let cpus = ((lpi_end() - super::gic::FIRST_LPI) / per_cpu) as usize;
-    Some((
-        cpus.min(super::gic::MAXIMUM_CPUS),
-        LPI_BITS.load(Ordering::Relaxed),
-    ))
+    Some(
+        cpus.min(COLLECTION_IDS.load(Ordering::Relaxed))
+            .min(super::gic::MAXIMUM_CPUS),
+    )
 }
 /// Each LPI's configuration: the one priority every interrupt has, bit 1, which is reserved as one, and enabled.
 const LPI_ENABLED: u8 = 0x80 | 0b10 | 1;
@@ -94,6 +104,8 @@ struct Commands {
     next: usize,
     /// Whether collections are named by their redistributors' physical addresses (`GITS_TYPER.PTA`), rather than their processor numbers.
     by_address: bool,
+    /// The bits of device ID the ITS has (`GITS_TYPER.Devbits`), past which a device's commands would stop it in error.
+    device_bits: u64,
     devices: BTreeMap<u32, BTreeMap<u32, u32>>,
     lpis: BTreeSet<u32>,
 }
@@ -130,14 +142,29 @@ fn table(size: usize, align: usize) -> Result<u64, &'static str> {
 
 /// Set up the ITS at `base`, on the boot CPU, after the distributor and before any CPU's redistributor: its device and collection tables, its command queue, and the LPIs' configuration table; and enable it. Without one, MSI-X is not delivered.
 ///
-/// `id_bits` is how many bits of interrupt ID the distributor has (`GICD_TYPER.IDbits`, plus one), at least 14 where it takes LPIs.
-pub fn init(base: u64, id_bits: u32) -> Result<(), &'static str> {
+/// `id_bits` is how many bits of interrupt ID the distributor has (`GICD_TYPER.IDbits`, plus one), at least 14 where it takes LPIs; `limited`, its `GICD_TYPER.num_LPIs`, nonzero where a hypervisor limits the LPIs to 2 to the power of one more than it.
+pub fn init(base: u64, id_bits: u32, limited: u32) -> Result<(), &'static str> {
     // Fewer, which the architecture does not allow, would leave no LPIs at all.
     if id_bits < 14 {
         return Err("the distributor's interrupt IDs have too few bits for LPIs");
     }
     LPI_BITS.store(id_bits.min(MOST_LPI_BITS), Ordering::Relaxed);
+    let end = match limited {
+        0 => id_end(),
+        limited => id_end().min(super::gic::FIRST_LPI.saturating_add(1 << (limited + 1).min(31))),
+    };
+    LPI_END.store(end, Ordering::Relaxed);
     let kind = read64(base + TYPE);
+    // Checked here rather than left to stop the ITS at a command in error, which stops every command after it too.
+    if ((kind >> 8) & 0x1F) + 1 < EVENT_BITS {
+        return Err("the ITS's event IDs have too few bits for MSI-X's 2048 vectors");
+    }
+    let collection_bits = if kind & (1 << 36) != 0 {
+        ((kind >> 32) & 0xF) + 1
+    } else {
+        16
+    };
+    COLLECTION_IDS.store(1 << collection_bits, Ordering::Relaxed);
     let device_bits = ((kind >> 13) & 0x1F) + 1;
     for index in 0..8 {
         let register = base + TABLES + 8 * index;
@@ -180,12 +207,13 @@ pub fn init(base: u64, id_bits: u32) -> Result<(), &'static str> {
         VALID | INNER_WRITE_BACK | queue | INNER_SHAREABLE | (QUEUE_SIZE / 4096 - 1) as u64,
     );
     write64(base + COMMAND_WRITE, 0);
-    let properties = table((lpi_end() - super::gic::FIRST_LPI) as usize, 4096)?;
+    let properties = table((id_end() - super::gic::FIRST_LPI) as usize, 4096)?;
     PROPERTIES.store(properties, Ordering::Relaxed);
     *COMMANDS.lock() = Some(Commands {
         queue,
         next: 0,
         by_address: kind & (1 << 19) != 0,
+        device_bits,
         devices: BTreeMap::new(),
         lpis: BTreeSet::new(),
     });
@@ -212,7 +240,7 @@ pub fn init_cpu(frame: u64, processor: u64, index: usize) -> Result<(), &'static
             | REDISTRIBUTOR_WRITE_BACK
             | u64::from(LPI_BITS.load(Ordering::Relaxed) - 1),
     );
-    let pending = table((lpi_end() / 8) as usize, 64 << 10)?;
+    let pending = table((id_end() / 8) as usize, 64 << 10)?;
     write64(
         frame + PENDING_BASE,
         PENDING_ZEROED | pending | INNER_SHAREABLE | REDISTRIBUTOR_WRITE_BACK,
@@ -280,6 +308,9 @@ pub fn map(
     } else {
         processor
     };
+    if u64::from(device) >> commands.device_bits != 0 {
+        return Err("the device's ID has more bits than the ITS's");
+    }
     let device_id = u64::from(device) << 32;
     if !commands.devices.contains_key(&device) {
         let entry = ((read64(BASE.load(Ordering::Acquire) + TYPE) >> 4) & 0xF) + 1;

@@ -209,7 +209,7 @@ pub fn init_distributor() -> Result<(), &'static str> {
         let result = if kind & TYPE_LPIS == 0 {
             Err("the distributor takes no LPIs")
         } else {
-            super::its::init(its, id_bits)
+            super::its::init(its, id_bits, (kind >> 11) & 0x1F)
         };
         if let Err(message) = result {
             crate::kprintln!("base-kernel: GICv3 ITS: {message}; MSI-X is not delivered");
@@ -315,14 +315,14 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
     let physical_lpis = read64(frame + REDISTRIBUTOR_TYPE as u64) & 1 != 0;
     // As many CPUs as the distributor's LPIs have room for, once, by the first CPU past them, rather than by each.
     let reached = super::its::cpus_reached();
-    if let Some((cpus, bits)) = reached
+    if let Some(cpus) = reached
         && index == cpus
     {
         crate::kprintln!(
-            "base-kernel: GICv3 ITS: CPUs from {cpus} on are not delivered MSI-X, as the distributor's {bits}-bit LPI IDs have room for {cpus} CPUs' alone"
+            "base-kernel: GICv3 ITS: CPUs from {cpus} on are not delivered MSI-X, as the LPIs and collections the kernel uses reach {cpus} CPUs alone"
         );
     }
-    if index < reached.map_or(MAXIMUM_CPUS, |(cpus, _)| cpus) && physical_lpis {
+    if index < reached.unwrap_or(MAXIMUM_CPUS) && physical_lpis {
         // Kept only for a CPU the ITS reaches, so that no MSI-X entry is routed to one it does not (`arch::check_msi_target`).
         match super::its::init_cpu(frame, processor, index) {
             Ok(()) => {
