@@ -104,8 +104,8 @@ struct Commands {
     next: usize,
     /// Whether collections are named by their redistributors' physical addresses (`GITS_TYPER.PTA`), rather than their processor numbers.
     by_address: bool,
-    /// The bits of device ID the ITS has (`GITS_TYPER.Devbits`), past which a device's commands would stop it in error.
-    device_bits: u64,
+    /// The device IDs the ITS has, and its device table covers, past which a device's commands would stop it in error.
+    device_ids: u64,
     devices: BTreeMap<u32, BTreeMap<u32, u32>>,
     lpis: BTreeSet<u32>,
 }
@@ -154,6 +154,10 @@ pub fn init(base: u64, id_bits: u32, limited: u32) -> Result<(), &'static str> {
         limited => id_end().min(super::gic::FIRST_LPI.saturating_add(1 << (limited + 1).min(31))),
     };
     LPI_END.store(end, Ordering::Relaxed);
+    let per_cpu = crate::interrupt::DEVICE_VECTORS as u32 * super::gic::LPIS_PER_SLOT;
+    if end - super::gic::FIRST_LPI < per_cpu {
+        return Err("the hypervisor's LPIs are too few for even one CPU's");
+    }
     let kind = read64(base + TYPE);
     // Checked here rather than left to stop the ITS at a command in error, which stops every command after it too.
     if ((kind >> 8) & 0x1F) + 1 < EVENT_BITS {
@@ -164,8 +168,11 @@ pub fn init(base: u64, id_bits: u32, limited: u32) -> Result<(), &'static str> {
     } else {
         16
     };
-    COLLECTION_IDS.store(1 << collection_bits, Ordering::Relaxed);
+    let mut collections = 1 << collection_bits;
     let device_bits = ((kind >> 13) & 0x1F) + 1;
+    // The device IDs the device table covers, which may be fewer than the ITS's bits of them; and whether there is a collection table, without which the ITS's own collections (`GITS_TYPER.HCC`) are all there are.
+    let mut device_ids = 1u64 << device_bits;
+    let mut collection_table = false;
     for index in 0..8 {
         let register = base + TABLES + 8 * index;
         let current = read64(register);
@@ -186,6 +193,10 @@ pub fn init(base: u64, id_bits: u32, limited: u32) -> Result<(), &'static str> {
             .ok_or("the ITS takes none of the page sizes for a table")?;
         // Whole pages, at most 256 of them, flat.
         let pages = (entries * entry).div_ceil(page).clamp(1, 256);
+        match table_type {
+            DEVICES => device_ids = device_ids.min(pages * page / entry),
+            _ => collection_table = true,
+        }
         let address = table((pages * page) as usize, page as usize)?;
         write64(
             register,
@@ -201,6 +212,10 @@ pub fn init(base: u64, id_bits: u32, limited: u32) -> Result<(), &'static str> {
             return Err("the ITS will not read its tables as shareable memory");
         }
     }
+    if !collection_table {
+        collections = collections.min(((kind >> 24) & 0xFF) as usize);
+    }
+    COLLECTION_IDS.store(collections, Ordering::Relaxed);
     let queue = table(QUEUE_SIZE, 64 << 10)?;
     write64(
         base + COMMAND_BASE,
@@ -213,7 +228,7 @@ pub fn init(base: u64, id_bits: u32, limited: u32) -> Result<(), &'static str> {
         queue,
         next: 0,
         by_address: kind & (1 << 19) != 0,
-        device_bits,
+        device_ids,
         devices: BTreeMap::new(),
         lpis: BTreeSet::new(),
     });
@@ -223,7 +238,7 @@ pub fn init(base: u64, id_bits: u32, limited: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Enable LPIs at this CPU's redistributor, at `frame`, of processor number `processor`, and make the CPU, entry `index`, the ITS's collection `index`: an error if its slots' LPIs lie past the LPIs the distributor has.
+/// Enable LPIs at this CPU's redistributor, at `frame`, of processor number `processor`, and make the CPU, entry `index`, the ITS's collection `index`: an error if its slots' LPIs lie past the LPIs the kernel maps.
 pub fn init_cpu(frame: u64, processor: u64, index: usize) -> Result<(), &'static str> {
     let properties = PROPERTIES.load(Ordering::Relaxed);
     if properties == 0 {
@@ -231,7 +246,7 @@ pub fn init_cpu(frame: u64, processor: u64, index: usize) -> Result<(), &'static
     }
     let last = super::gic::device_vector(index, crate::interrupt::DEVICE_VECTORS - 1);
     if last + super::gic::LPIS_PER_SLOT > lpi_end() {
-        return Err("the CPU's LPIs lie past those the distributor has");
+        return Err("the CPU's LPIs lie past those the kernel maps");
     }
     write64(
         frame + PROPERTIES_BASE,
@@ -308,8 +323,8 @@ pub fn map(
     } else {
         processor
     };
-    if u64::from(device) >> commands.device_bits != 0 {
-        return Err("the device's ID has more bits than the ITS's");
+    if u64::from(device) >= commands.device_ids {
+        return Err("the device's ID is past those the ITS's device table covers");
     }
     let device_id = u64::from(device) << 32;
     if !commands.devices.contains_key(&device) {

@@ -202,7 +202,7 @@ pub fn init_distributor() -> Result<(), &'static str> {
     }
     let its = ITS.load(Ordering::Relaxed);
     let kind = read(distributor + DISTRIBUTOR_TYPE as u64);
-    // At least 14 bits where the distributor takes LPIs, as the architecture has it: LPIs from 8192, room for 32 CPUs' (`its::cpus_reached`).
+    // At least 14 bits where the distributor takes LPIs, as the architecture has it: LPIs from 8192, room for 32 CPUs' at most (`its::cpus_reached`), fewer where a hypervisor limits the LPIs or the ITS has fewer collections.
     let id_bits = ((kind >> 19) & 0x1F) + 1;
     // Without it, the machine boots on, its devices' MSI-X undelivered, as before the ITS was driven.
     if its != 0 {
@@ -313,7 +313,7 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
     }
     write(private + SGI_ENABLE as u64, enabled);
     let physical_lpis = read64(frame + REDISTRIBUTOR_TYPE as u64) & 1 != 0;
-    // As many CPUs as the distributor's LPIs have room for, once, by the first CPU past them, rather than by each.
+    // As many CPUs as the ITS's LPIs and collections reach, reported once, by the first CPU past them, rather than by each.
     let reached = super::its::cpus_reached();
     if let Some(cpus) = reached
         && index == cpus
