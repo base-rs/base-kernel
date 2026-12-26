@@ -3,7 +3,7 @@
 
 //! Thread stacks: fixed slots in `memory::STACK_REGION`, each with unmapped pages below its stack, so that an overflow faults instead of overwriting other memory.
 //!
-//! A slot's pages are mapped from the top down as stacks need them, and stay mapped: a finished thread's slot, with its memory, goes to the next thread. Mappings are never removed, so no CPU needs its TLB flushed. A new stack takes the free slot that best fits it: the least mapped of those mapped for its size, or else the most mapped, so that the memory held in free slots serves the stacks that need it rather than growing with each mix of sizes, as it would if a large stack took a small stack's slot while large slots stayed free.
+//! A slot's pages are mapped from the top down as stacks need them, and stay mapped: a finished thread's slot, with its memory, goes to the next thread. Mappings are never removed, so no CPU needs its TLB flushed. A new stack takes the free slot that best fits it: the least mapped of those mapped for its size, or else the most mapped, so that a stack maps memory only if no free slot is mapped for it, rather than whenever a large stack would otherwise take a small stack's slot while large slots stayed free.
 
 use crate::memory::{self, STACK_REGION, STACK_REGION_SIZE};
 use alloc::collections::BTreeMap;
@@ -24,29 +24,31 @@ struct Slot {
 }
 
 struct Slots {
-    /// The indexes of free slots, by the bytes they have mapped.
+    /// The indexes of free slots, by the bytes they have mapped. Emptied entries are kept, so that freeing a slot allocates only when its size's entry outgrows its peak, as a single list would, rather than as each size's last free slot comes and goes; there are as many entries as sizes of stack, few in practice.
     free: BTreeMap<usize, Vec<usize>>,
     next: usize,
 }
 
 impl Slots {
-    /// The free slot that best fits a stack of `size` bytes, if any slot is free.
+    /// The free slot that best fits a stack of `size` bytes, if any is free: the least mapped of those mapped for its size, which maps nothing; or else the most mapped, which maps the least. A stack then maps memory only if no free slot is mapped for it, and slots hold at most the most threads alive at once times the largest stack.
     fn take(&mut self, size: usize) -> Option<Slot> {
-        let mapped = self
+        let (&mapped, indexes) = match self
             .free
-            .range(size..)
-            .next()
-            .or_else(|| self.free.last_key_value())
-            .map(|(&mapped, _)| mapped)?;
-        let indexes = self.free.get_mut(&mapped)?;
-        // No entry is left empty, so this pops a slot.
-        let index = indexes.pop()?;
-        if indexes.is_empty() {
-            self.free.remove(&mapped);
-        }
+            .range_mut(size..)
+            .find(|(_, indexes)| !indexes.is_empty())
+        {
+            Some(fitting) => fitting,
+            None => self
+                .free
+                .iter_mut()
+                .rev()
+                .find(|(_, indexes)| !indexes.is_empty())?,
+        };
+        let index = indexes.pop().expect("a nonempty entry");
         Some(Slot { index, mapped })
     }
 
+    /// Return a slot, with its mapped memory, for reuse.
     fn give(&mut self, slot: Slot) {
         self.free.entry(slot.mapped).or_default().push(slot.index);
     }
