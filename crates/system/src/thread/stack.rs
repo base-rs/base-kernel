@@ -30,7 +30,7 @@ struct Slots {
 }
 
 impl Slots {
-    /// The free slot that best fits a stack of `size` bytes, if any is free: the least mapped of those mapped for its size, which maps nothing; or else the most mapped, which maps the least. A stack then maps memory only if no free slot is mapped for it, and slots hold at most the most threads alive at once times the largest stack.
+    /// The free slot that best fits a stack of `size` bytes, if any is free: the least mapped of those mapped for its size, which maps nothing; or else the most mapped, which maps the least. A stack then maps memory only if no free slot is mapped for its size.
     fn take(&mut self, size: usize) -> Option<Slot> {
         let (&mapped, indexes) = match self
             .free
