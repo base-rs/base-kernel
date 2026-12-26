@@ -66,6 +66,12 @@ fn allocate(index: usize, target: Target) -> Option<Registration> {
 }
 
 impl Registration {
+    /// The slot of its CPU's device vectors, which an interrupt controller that routes interrupts to slots, as aarch64's GIC routes SPIs, is given.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
+    }
+
     /// Whether the vector has been raised since it was registered: so that a device's first interrupt can be said, and a device that never interrupts told from a slow one.
     pub fn has_interrupted(&self) -> bool {
         cpu::all()[self.cpu].interrupted.load(Ordering::Relaxed) & (1 << self.slot) != 0

@@ -155,15 +155,15 @@ sys.exit(echoed != data)
 	rm -f "$log"
 }
 
-# boot_stopping EXAMPLE LOG INPUT [ARGUMENTS...]: boot EXAMPLE in the background with its output in LOG, emptied first, its serial input from the FIFO INPUT, and its monitor on the socket MONITOR names, and wait until it is running; sets `vm`.
+# boot_stopping EXAMPLE LOG INPUT [ARGUMENTS...]: boot EXAMPLE, built for CHECK_TARGET (x86_64-unknown-hermit by default), in the background with its output in LOG, emptied first, its serial input from the FIFO INPUT, and its monitor on the socket MONITOR names, for at most BOOT_SECONDS (60 by default), and wait until it is running; sets `vm`.
 boot_stopping() {
 	local example="$1" log="$2" input="$3"
 	shift 3
 	: >"$log"
 	BASE_KERNEL_CPUS=2 BASE_KERNEL_MONITOR="$MONITOR" \
-		timeout 60 cargo boot -q ${PROFILE:-} --example "$example" -- "$@" <"$input" >"$log" 2>&1 &
+		timeout "${BOOT_SECONDS:-60}" cargo run -q --target "${CHECK_TARGET:-x86_64-unknown-hermit}" ${PROFILE:-} --example "$example" -- "$@" <"$input" >"$log" 2>&1 &
 	vm=$!
-	for _ in $(seq 1 600); do
+	for _ in $(seq 1 $((${BOOT_SECONDS:-60} * 10))); do
 		grep -q "waiting for a signal\|answering" "$log" && break
 		sleep 0.1
 	done
@@ -216,6 +216,35 @@ stop_check() {
 		echo "ok   stopping: the power button and Ctrl-C, handled and not, and powering off at exit"
 	else
 		echo "FAIL stopping: ${problems[*]}"
+		tail -20 "$log" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	rm -f "$log" "$MONITOR" "$input"
+}
+
+# interrupt_check NAME [VARIABLE=VALUE...]: Ctrl-C on the serial console raises SIGINT, which `stop` handles, exiting with its number: `stop` built for CHECK_TARGET, before it boots, so that the wait is the boot's, and booted on the machine the variables make for `run.sh`, given 120 s, as an emulated machine's firmware may take a while on a busy host, as `dhcp_check` is.
+interrupt_check() {
+	local name="$1" assignment log input status BOOT_SECONDS=120
+	shift
+	for assignment in "$@"; do
+		local -x "$assignment"
+	done
+	cargo build -q --target "${CHECK_TARGET:-x86_64-unknown-hermit}" ${PROFILE:-} --example stop
+	log=$(mktemp)
+	input=$(mktemp -u)
+	MONITOR=$(mktemp -u /tmp/bk-monitor.XXXXXX)
+	mkfifo "$input"
+	# Held open, so that the machine's serial input does not end.
+	exec 4<>"$input"
+	boot_stopping stop "$log" "$input"
+	printf '\x03' >&4
+	wait "$vm"
+	status=$?
+	exec 4>&-
+	if [ "$status" -eq 2 ]; then
+		echo "ok   Ctrl-C ($name): SIGINT, status 2"
+	else
+		echo "FAIL Ctrl-C ($name): status $status, expected 2"
 		tail -20 "$log" | sed 's/^/     /'
 		failures=$((failures + 1))
 	fi
@@ -419,7 +448,7 @@ image_check() {
 	rm -rf "$directory"
 }
 
-# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, the network leased by DHCP and echoing TCP (`dhcp_check`), and the profiler sampling (`profile_check`), booted directly and, where AAVMF, aarch64's UEFI firmware, is found, through UEFI, as GCP's Axion machines boot, the machine then described by ACPI's tables, and every conformance case on 2 CPUs.
+# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, the network leased by DHCP and echoing TCP (`dhcp_check`), the profiler sampling (`profile_check`), and Ctrl-C raising SIGINT (`interrupt_check`), booted directly and, where AAVMF, aarch64's UEFI firmware, is found, through UEFI, as GCP's Axion machines boot, the machine then described by ACPI's tables, and every conformance case on 2 CPUs.
 # Skipped without them, but for `--aarch64`, which asks for these checks alone and fails without them.
 aarch64_check() {
 	local missing=""
@@ -454,12 +483,16 @@ aarch64_check() {
 	CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64" "BARs placed in the host bridge's windows"
 	# The profiler, its interrupt as the device tree names it, threads behind the priority mask.
 	profile_check aarch64
+	# The console's input, its UART's interrupt as the device tree names it, routed through the distributor.
+	CHECK_TARGET=aarch64-unknown-hermit interrupt_check aarch64
 	# Through UEFI and the loader, the firmware's BARs, ACPI's CPUs started through PSCI, and MSI-X through the ITS by the IORT's device IDs; the loader and the disk's writer built first, so that their building is not the boot's wait.
 	if [ -r /usr/share/edk2/aarch64/QEMU_EFI.fd ] || [ -r /usr/share/AAVMF/AAVMF_CODE.fd ] || [ -n "${BASE_KERNEL_AAVMF_CODE:-}" ]; then
 		cargo build -q -p base-kernel-boot --target aarch64-unknown-uefi && cargo build -q -p base-kernel-image
 		CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64, through UEFI" "booted through UEFI; ACPI's tables" BASE_KERNEL_BOOT=uefi
 		# The profiler's interrupt, as the MADT names it.
 		profile_check aarch64 BASE_KERNEL_BOOT=uefi
+		# The console's interrupt, as the SPCR names it.
+		CHECK_TARGET=aarch64-unknown-hermit interrupt_check "aarch64, through UEFI" BASE_KERNEL_BOOT=uefi
 	elif [ -n "$AARCH64_ONLY" ]; then
 		echo "FAIL aarch64: no AAVMF, aarch64's UEFI firmware (qemu-efi-aarch64, edk2-aarch64), for booting through UEFI"
 		failures=$((failures + 1))

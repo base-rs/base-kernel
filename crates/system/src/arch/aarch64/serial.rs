@@ -1,10 +1,11 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The serial console on aarch64: the UART the device tree names for its standard output, or its first, or, booted through UEFI, the one ACPI's SPCR names (`set_up`), at its memory-mapped registers: an Arm PL011, as QEMU's `virt` machine and Cloud Hypervisor have, or a subset of one, as SBSA's generic UART is, or a 16550, as Firecracker has, its registers `register_shift` apart and `register_width` wide. Until one is set up, the first 8 KiB written are kept, and written once it is, as ACPI's tables are read only once the identity map is made; on a machine without one, what is written is dropped.
+//! The serial console on aarch64: the UART the device tree names for its standard output, or its first, or, booted through UEFI, the one ACPI's SPCR names (`set_up`), at its memory-mapped registers: an Arm PL011, as QEMU's `virt` machine and Cloud Hypervisor have, or a subset of one, as SBSA's generic UART is, or a 16550, as Firecracker has, its registers `register_shift` apart and `register_width` wide. Until one is set up, the first 8 KiB written are kept, and written once it is, as ACPI's tables are read only once the identity map is made; on a machine without one, what is written is dropped. Its input interrupts the boot CPU, through the GIC's distributor, the UART's interrupt as the device tree or SPCR names it, so that Ctrl-C raises `SIGINT` (`enable_input`).
 
-use base_kernel_devicetree::{DeviceTree, UartKind};
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use crate::{cpu, interrupt, signal};
+use base_kernel_devicetree::{DeviceTree, InterruptKind, Trigger, UartKind};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 /// A console UART's kind.
 #[derive(Clone, Copy, Debug)]
@@ -31,20 +32,32 @@ const PL011: u8 = 1;
 const NS16550: u8 = 2;
 const NS16550_WORDS: u8 = 3;
 
-// The PL011's registers: data, flags, line control and control; the flags' transmit FIFO full.
+/// The UART's interrupt, the GIC's INTID, as the device tree or SPCR names it, or 0 for none; and whether it is level-triggered.
+static INTERRUPT: AtomicU32 = AtomicU32::new(0);
+static LEVEL: AtomicBool = AtomicBool::new(true);
+
+/// Ctrl-C.
+const CONTROL_C: u8 = 0x03;
+
+// The PL011's registers: data, flags, line control, control, interrupt mask and interrupt clear, the last two SBSA's generic UART's too; the flags' receive FIFO empty and transmit FIFO full; and the interrupts on received data and on its timeout, which a byte too few to reach the FIFO's level raises.
 const PL011_DATA: usize = 0x00;
 const PL011_FLAGS: usize = 0x18;
 const PL011_LINE_CONTROL: usize = 0x2C;
 const PL011_CONTROL: usize = 0x30;
+const PL011_INTERRUPT_MASK: usize = 0x38;
+const PL011_INTERRUPT_CLEAR: usize = 0x44;
+const PL011_RECEIVE_EMPTY: u32 = 1 << 4;
 const PL011_TRANSMIT_FULL: u32 = 1 << 5;
+const PL011_RECEIVED: u32 = (1 << 4) | (1 << 6);
 
-// The 16550's registers, as numbered before spacing: data, interrupt enable, FIFO control, line control, modem control and line status; the line status's transmitter empty.
+// The 16550's registers, as numbered before spacing: data, interrupt enable, FIFO control, line control, modem control and line status; the line status's data ready and transmitter empty.
 const NS16550_DATA: usize = 0;
 const NS16550_INTERRUPTS: usize = 1;
 const NS16550_FIFO: usize = 2;
 const NS16550_LINE_CONTROL: usize = 3;
 const NS16550_MODEM_CONTROL: usize = 4;
 const NS16550_LINE_STATUS: usize = 5;
+const NS16550_DATA_READY: u8 = 0x01;
 const NS16550_TRANSMIT_EMPTY: u8 = 0x20;
 
 /// Which CPU is running, nonzero before the CPU table is set up too, for the console's lock: `TPIDR_EL1`, which the boot code clears and `cpu::enter` sets, plus one.
@@ -74,15 +87,24 @@ pub fn init() {
             words: register_width == 4,
         },
     };
+    // Its interrupt, if a shared peripheral one, which the distributor routes.
+    let interrupt = uart
+        .interrupt
+        .filter(|interrupt| interrupt.kind == InterruptKind::Spi)
+        .map(|interrupt| (interrupt.id(), interrupt.trigger == Trigger::Level));
     // SAFETY: The device tree names the UART's registers there, which the boot tables map as device memory.
-    unsafe { set_up(kind, uart.region.address as usize) };
+    unsafe { set_up(kind, uart.region.address as usize, interrupt) };
 }
 
-/// Set up the UART of kind `uart` at `base` as the console, and write what was written before it.
+/// Set up the UART of kind `uart` at `base` as the console, its input to interrupt as `interrupt`, its INTID and whether it is level-triggered, says, if it says (`enable_input`), and write what was written before it.
 ///
 /// # Safety
 /// `base` must be the UART's registers, mapped as device memory; on the boot CPU alone, before any other runs.
-pub unsafe fn set_up(uart: Uart, base: usize) {
+pub unsafe fn set_up(uart: Uart, base: usize, interrupt: Option<(u32, bool)>) {
+    if let Some((id, level)) = interrupt {
+        INTERRUPT.store(id, Ordering::Relaxed);
+        LEVEL.store(level, Ordering::Relaxed);
+    }
     match uart {
         Uart::Pl011 { configurable } => {
             if configurable {
@@ -168,7 +190,66 @@ pub fn write_byte(byte: u8) {
     }
 }
 
-/// Ctrl-C from the console needs its UART's interrupt routed through the GIC's distributor, which is still to come on aarch64.
+/// Interrupt on received bytes, on the boot CPU, so that Ctrl-C raises `SIGINT`: the UART's interrupt routed through the distributor to a handler's slot, what arrived before discarded, and its receive interrupts enabled. Called on the boot CPU, once its interrupts are set up.
 pub fn enable_input() -> Result<(), &'static str> {
-    Err("console input is not yet taken on aarch64")
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return Err("no console UART");
+    }
+    let id = INTERRUPT.load(Ordering::Relaxed);
+    if id == 0 {
+        return Err("the firmware names no shared interrupt for the console's UART");
+    }
+    let boot = &cpu::all()[0];
+    let registration = interrupt::register_handler(boot.index, receive)
+        .ok_or("no interrupt vector for the serial console")?;
+    super::gic::route_spi(
+        id,
+        LEVEL.load(Ordering::Relaxed),
+        registration.hardware_id,
+        registration.slot(),
+    )?;
+    // Kept for the machine's life.
+    core::mem::forget(registration);
+    let pl011 = KIND.load(Ordering::Relaxed) == PL011;
+    let base = BASE.load(Ordering::Relaxed);
+    if pl011 {
+        // SAFETY: The PL011's registers, which `set_up` found: what its receive interrupts recorded before, cleared before the drain, so that a byte arriving after the drain's last look raises one anew.
+        unsafe { super::write32(base + PL011_INTERRUPT_CLEAR, PL011_RECEIVED) };
+    }
+    drain(false);
+    if pl011 {
+        // SAFETY: As above: its receive interrupts unmasked.
+        unsafe { super::write32(base + PL011_INTERRUPT_MASK, PL011_RECEIVED) };
+    } else {
+        // Data available (the IER's bit 0), with OUT2, which gates a PC's UART's interrupt line, set too.
+        write_register(NS16550_MODEM_CONTROL, 0x0B);
+        write_register(NS16550_INTERRUPTS, 0x01);
+    }
+    Ok(())
+}
+
+/// Read what the console received, until its FIFO is empty, which lowers its receive interrupts, as reading a PL011's FIFO empty clears them: if `raising`, Ctrl-C raises `SIGINT`; otherwise it is discarded, as what arrived before input was taken is. A PL011's are not cleared after, as Linux's driver leaves them too, since a byte arriving after the last look would have its interrupt cleared with them, and, in QEMU's PL011, which interrupts only as its FIFO reaches its level, never interrupt again.
+fn drain(raising: bool) {
+    let base = BASE.load(Ordering::Relaxed);
+    if KIND.load(Ordering::Relaxed) == PL011 {
+        // SAFETY: The PL011's registers, which `set_up` found.
+        unsafe {
+            while super::read32(base + PL011_FLAGS) & PL011_RECEIVE_EMPTY == 0 {
+                if super::read32(base + PL011_DATA) as u8 == CONTROL_C && raising {
+                    signal::raise(signal::SIGINT);
+                }
+            }
+        }
+    } else {
+        while read_register(NS16550_LINE_STATUS) & NS16550_DATA_READY != 0 {
+            if read_register(NS16550_DATA) == CONTROL_C && raising {
+                signal::raise(signal::SIGINT);
+            }
+        }
+    }
+}
+
+/// Take what the console received, in the boot CPU's idle loop, before its interrupt is deactivated: Ctrl-C raises `SIGINT`.
+fn receive() {
+    drain(true);
 }
