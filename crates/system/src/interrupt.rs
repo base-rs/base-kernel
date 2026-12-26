@@ -8,7 +8,6 @@
 use crate::cpu::{self, Cpu};
 use crate::thread::{Thread, scheduler};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 /// One bit each in `Cpu::interrupts`.
@@ -92,27 +91,43 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
     if pending == 0 {
         return false;
     }
-    cpu.interrupted.fetch_or(pending, Ordering::Relaxed);
+    // Read first, so that a vector raised before, as nearly all are, takes no write of the line.
+    if cpu.interrupted.load(Ordering::Relaxed) & pending != pending {
+        cpu.interrupted.fetch_or(pending, Ordering::Relaxed);
+    }
     // The vectors whose stubs left them in service: one acknowledgement each.
     let late = pending & cpu.late_eoi.load(Ordering::Acquire);
-    let (mut threads, mut handlers) = (Vec::new(), Vec::new());
+    // Threads woken under the lock, which only queues them, so that none is counted or collected; handlers, which may register vectors themselves, run after it.
+    let mut handlers = 0u64;
     {
         let registered = cpu.interrupt_threads.lock();
-        for slot in (0..DEVICE_VECTORS).filter(|slot| pending & (1 << slot) != 0) {
+        for slot in slots(pending) {
             match &registered[slot] {
-                Some(Target::Wake(thread)) => threads.push(thread.clone()),
-                Some(Target::Run(handler)) => handlers.push(*handler),
+                Some(Target::Wake(thread)) => scheduler::unpark(thread),
+                Some(Target::Run(_)) => handlers |= 1 << slot,
                 Some(Target::Record) | None => {}
             }
         }
     }
     // A handler's vector is in service until acknowledged, which holds it, and vectors of its priority and below, back, until its source is quiet.
-    for handler in handlers {
-        handler();
+    for slot in slots(handlers) {
+        let handler = match &cpu.interrupt_threads.lock()[slot] {
+            Some(Target::Run(handler)) => Some(*handler),
+            _ => None,
+        };
+        if let Some(handler) = handler {
+            handler();
+        }
     }
     crate::arch::end_late_interrupts(late);
-    for thread in &threads {
-        scheduler::unpark(thread);
-    }
     true
+}
+
+/// The slots whose bits are set in `bits`, lowest first.
+fn slots(mut bits: u64) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        let slot = bits.trailing_zeros() as usize;
+        bits &= bits.wrapping_sub(1);
+        (slot < DEVICE_VECTORS).then_some(slot)
+    })
 }
