@@ -3,9 +3,10 @@
 
 //! Thread stacks: fixed slots in `memory::STACK_REGION`, each with unmapped pages below its stack, so that an overflow faults instead of overwriting other memory.
 //!
-//! A slot's pages are mapped from the top down as stacks need them, and stay mapped: a finished thread's slot, with its memory, goes to the next thread. Mappings are never removed, so no CPU needs its TLB flushed.
+//! A slot's pages are mapped from the top down as stacks need them, and stay mapped: a finished thread's slot, with its memory, goes to the next thread. Mappings are never removed, so no CPU needs its TLB flushed. A new stack takes the free slot that best fits it: the least mapped of those mapped for its size, or else the most mapped, so that the memory held in free slots serves the stacks that need it rather than growing with each mix of sizes, as it would if a large stack took a small stack's slot while large slots stayed free.
 
 use crate::memory::{self, STACK_REGION, STACK_REGION_SIZE};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use spin::Mutex;
@@ -23,12 +24,36 @@ struct Slot {
 }
 
 struct Slots {
-    free: Vec<Slot>,
+    /// The indexes of free slots, by the bytes they have mapped.
+    free: BTreeMap<usize, Vec<usize>>,
     next: usize,
 }
 
+impl Slots {
+    /// The free slot that best fits a stack of `size` bytes, if any slot is free.
+    fn take(&mut self, size: usize) -> Option<Slot> {
+        let mapped = self
+            .free
+            .range(size..)
+            .next()
+            .or_else(|| self.free.last_key_value())
+            .map(|(&mapped, _)| mapped)?;
+        let indexes = self.free.get_mut(&mapped)?;
+        // No entry is left empty, so this pops a slot.
+        let index = indexes.pop()?;
+        if indexes.is_empty() {
+            self.free.remove(&mapped);
+        }
+        Some(Slot { index, mapped })
+    }
+
+    fn give(&mut self, slot: Slot) {
+        self.free.entry(slot.mapped).or_default().push(slot.index);
+    }
+}
+
 static SLOTS: Mutex<Slots> = Mutex::new(Slots {
-    free: Vec::new(),
+    free: BTreeMap::new(),
     next: 0,
 });
 
@@ -44,7 +69,7 @@ impl Stack {
         }
         let mut slot = {
             let mut slots = SLOTS.lock();
-            match slots.free.pop() {
+            match slots.take(size) {
                 Some(slot) => slot,
                 None if slots.next < SLOT_COUNT => {
                     slots.next += 1;
@@ -60,7 +85,7 @@ impl Stack {
             let extra = size - slot.mapped;
             let memory = memory::allocate(Layout::from_size_align(extra, PAGE_SIZE).ok()?);
             if memory.is_null() {
-                SLOTS.lock().free.push(slot);
+                SLOTS.lock().give(slot);
                 return None;
             }
             let bottom = Self::top_of(&slot) - size as u64;
@@ -108,7 +133,7 @@ static MAPPED: [core::sync::atomic::AtomicU64; SLOT_COUNT] =
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        SLOTS.lock().free.push(Slot {
+        SLOTS.lock().give(Slot {
             index: self.0.index,
             mapped: self.0.mapped,
         });

@@ -24,6 +24,19 @@ fn hardware_id() -> u32 {
     0
 }
 
+/// Stacks for the checks that run several threads for each CPU at once, which need little of theirs: at std's default of 1 MiB, the four sleepers per CPU alone would take the whole of `run.sh`'s default 512 MiB at 128 CPUs, as stacks are mapped as they are created.
+const SMALL_STACK: usize = 128 << 10;
+
+/// `thread::spawn` with a `SMALL_STACK`.
+fn spawn_small<T: Send + 'static>(
+    function: impl FnOnce() -> T + Send + 'static,
+) -> thread::JoinHandle<T> {
+    thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(function)
+        .unwrap()
+}
+
 fn check(name: &str, passed: bool, detail: String) -> bool {
     println!("{} {name}: {detail}", if passed { "ok  " } else { "FAIL" });
     passed
@@ -55,7 +68,7 @@ fn main() {
     let handles: Vec<_> = (0..threads)
         .map(|_| {
             let counter = counter.clone();
-            thread::spawn(move || {
+            spawn_small(move || {
                 for _ in 0..increments {
                     *counter.lock().unwrap() += 1;
                 }
@@ -149,7 +162,7 @@ fn main() {
     let handles: Vec<_> = (0..sleepers)
         .map(|_| {
             let arrived = arrived.clone();
-            thread::spawn(move || {
+            spawn_small(move || {
                 arrived.fetch_add(1, Ordering::SeqCst);
                 while arrived.load(Ordering::SeqCst) < sleepers {
                     thread::sleep(Duration::from_millis(1));
@@ -241,9 +254,9 @@ fn main() {
     let start = Instant::now();
     let total: usize = (0..creators)
         .map(|_| {
-            thread::spawn(move || {
+            spawn_small(move || {
                 (0..per_creator)
-                    .map(|index| thread::spawn(move || index).join().unwrap())
+                    .map(|index| spawn_small(move || index).join().unwrap())
                     .sum::<usize>()
             })
         })
