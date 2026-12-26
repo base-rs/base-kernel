@@ -128,7 +128,9 @@ pub unsafe fn boot_info(handoff: usize) -> Result<BootInfo, &'static str> {
             gic::locate(
                 gic.distributor.address,
                 &redistributors,
-                gic.its.first().map(|its| its.region.address),
+                gic.its
+                    .first()
+                    .map(|its| (its.region.address, its.region.size)),
             );
             // SAFETY: Only the boot CPU runs.
             let maps = unsafe { &mut *MSI_MAPS.get() };
@@ -252,7 +254,12 @@ fn read_acpi() -> Result<(), &'static str> {
     if !matches!(gic.version, 0 | 3 | 4) {
         return Err("the machine's GIC is not a GICv3 or GICv4; the kernel drives GICv3");
     }
-    gic::locate(gic.distributor, &gic.redistributors, gic.its);
+    // The MADT gives the ITS's address alone, its size the architecture's.
+    gic::locate(
+        gic.distributor,
+        &gic.redistributors,
+        gic.its.map(|its| (its, 0)),
+    );
     // SAFETY: Only the boot CPU runs.
     let maps = unsafe { &mut *MSI_MAPS.get() };
     for map in crate::acpi::msi_maps() {

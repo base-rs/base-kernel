@@ -37,8 +37,12 @@ static PROCESSOR_NUMBERS: [AtomicU64; MAXIMUM_CPUS] = [const { AtomicU64::new(0)
 /// The most CPUs whose redistributors are kept, as many as the LPIs have room for (`its`): 16 bits' worth, 57344, of 256 each.
 pub const MAXIMUM_CPUS: usize = 224;
 
-/// The ITS's registers, as the device tree gives them; 0 without one.
+/// The ITS's registers, as the device tree or MADT gives them, and their size, as the device tree gives it, or the architecture's 128 KiB, its control and translation frames, as the MADT gives none; 0 without one.
 static ITS: AtomicU64 = AtomicU64::new(0);
+static ITS_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// The ITS's registers' size where the firmware gives none: its control frame and its translation frame, 64 KiB each.
+const ITS_FRAMES: u64 = 128 << 10;
 
 /// The distributor's registers, and the redistributors' regions, up to four, as the device tree gives them: their addresses and sizes.
 static DISTRIBUTOR: AtomicU64 = AtomicU64::new(0);
@@ -108,21 +112,29 @@ const INTERFACE_MASK_HINTS: u64 = 1 << 6;
 #[cfg(feature = "profiler")]
 const INTERFACE_PRIORITY_BITS_SHIFT: u64 = 8;
 
-/// Record where the distributor's, redistributors' and ITS's registers are, as the device tree says, before `init_distributor`.
-pub fn locate(distributor: u64, redistributors: &[(u64, u64)], its: Option<u64>) {
+/// Record where the distributor's, redistributors' and ITS's registers are, as the device tree or ACPI says, before `init_distributor`: the ITS's address and size, a size of 0 being `ITS_FRAMES`.
+pub fn locate(distributor: u64, redistributors: &[(u64, u64)], its: Option<(u64, u64)>) {
     DISTRIBUTOR.store(distributor, Ordering::Relaxed);
-    ITS.store(its.unwrap_or(0), Ordering::Relaxed);
+    let (its, its_size) = its.unwrap_or((0, 0));
+    ITS.store(its, Ordering::Relaxed);
+    ITS_SIZE.store(
+        if its_size == 0 { ITS_FRAMES } else { its_size },
+        Ordering::Relaxed,
+    );
     for (slot, &(address, size)) in REDISTRIBUTORS.iter().zip(redistributors) {
         slot.0.store(address, Ordering::Relaxed);
         slot.1.store(size, Ordering::Relaxed);
     }
 }
 
-/// Make the GIC's registers addressable where the identity map does not reach them, as QEMU's `virt` machine's redistributors for its CPUs past the 123rd, at 256 GiB: the distributor's, 64 KiB, the ITS's, 128 KiB, and every redistributor region. Called before the GIC is set up, while the boot CPU alone runs.
+/// Make the GIC's registers addressable where the identity map does not reach them, as QEMU's `virt` machine's redistributors for its CPUs past the 123rd, at 256 GiB: the distributor's, 64 KiB, the ITS's, as large as the firmware says, and every redistributor region. Called before the GIC is set up, while the boot CPU alone runs.
 pub fn map_registers() -> Result<(), &'static str> {
     let mut regions = [
         (DISTRIBUTOR.load(Ordering::Relaxed), 64 << 10),
-        (ITS.load(Ordering::Relaxed), 128 << 10),
+        (
+            ITS.load(Ordering::Relaxed),
+            ITS_SIZE.load(Ordering::Relaxed),
+        ),
     ]
     .into_iter()
     .chain(REDISTRIBUTORS.iter().map(|(address, size)| {
@@ -190,14 +202,18 @@ pub fn init_distributor() -> Result<(), &'static str> {
     }
     let its = ITS.load(Ordering::Relaxed);
     let kind = read(distributor + DISTRIBUTOR_TYPE as u64);
+    // At least 14 bits where the distributor takes LPIs, as the architecture has it: LPIs from 8192, room for 32 CPUs' at most (`its::cpus_reached`), fewer where a hypervisor limits the LPIs or the ITS has fewer collections.
     let id_bits = ((kind >> 19) & 0x1F) + 1;
-    let lpis = kind & TYPE_LPIS != 0 && id_bits >= 15;
     // Without it, the machine boots on, its devices' MSI-X undelivered, as before the ITS was driven.
-    if its != 0
-        && lpis
-        && let Err(message) = super::its::init(its, id_bits)
-    {
-        crate::kprintln!("base-kernel: GICv3 ITS: {message}; MSI-X is not delivered");
+    if its != 0 {
+        let result = if kind & TYPE_LPIS == 0 {
+            Err("the distributor takes no LPIs")
+        } else {
+            super::its::init(its, id_bits, (kind >> 11) & 0x1F)
+        };
+        if let Err(message) = result {
+            crate::kprintln!("base-kernel: GICv3 ITS: {message}; MSI-X is not delivered");
+        }
     }
     Ok(())
 }
@@ -297,12 +313,16 @@ pub fn init_cpu(index: usize) -> Result<(), &'static str> {
     }
     write(private + SGI_ENABLE as u64, enabled);
     let physical_lpis = read64(frame + REDISTRIBUTOR_TYPE as u64) & 1 != 0;
-    if index == MAXIMUM_CPUS {
+    // As many CPUs as the ITS's LPIs and collections reach, reported once, by the first CPU past them, rather than by each.
+    let reached = super::its::cpus_reached();
+    if let Some(cpus) = reached
+        && index == cpus
+    {
         crate::kprintln!(
-            "base-kernel: GICv3 ITS: CPUs from {MAXIMUM_CPUS} on are not delivered MSI-X, as the LPIs have room for {MAXIMUM_CPUS} CPUs' alone"
+            "base-kernel: GICv3 ITS: CPUs from {cpus} on are not delivered MSI-X, as the LPIs and collections the kernel uses reach {cpus} CPUs alone"
         );
     }
-    if index < MAXIMUM_CPUS && physical_lpis {
+    if index < reached.unwrap_or(MAXIMUM_CPUS) && physical_lpis {
         // Kept only for a CPU the ITS reaches, so that no MSI-X entry is routed to one it does not (`arch::check_msi_target`).
         match super::its::init_cpu(frame, processor, index) {
             Ok(()) => {
