@@ -25,6 +25,14 @@ _start:
     .long   0
 
 primary_entry:
+    // The kernel is built for LSE's atomics and RCpc's load-acquire (`.cargo/config.toml`), which a CPU without them would fault on at its first lock, with no console to say so: it stops here instead, before any Rust runs. The UEFI loader checks too, and says why.
+    mrs     x1, id_aa64isar0_el1
+    ubfx    x1, x1, #20, #4
+    cmp     x1, #2
+    b.lo    unsupported
+    mrs     x1, id_aa64isar1_el1
+    ubfx    x1, x1, #20, #4
+    cbz     x1, unsupported
     mov     x19, x0
     bl      enter_el1
     msr     daifset, #0xf
@@ -169,6 +177,11 @@ secondary_entry:
 11:
     wfi
     b       11b
+
+    // A CPU without the atomics the kernel is built for waits here for ever, its interrupts masked, halted rather than spinning, as an emulator's `wfe` would.
+unsupported:
+    wfi
+    b       unsupported
 
     // From EL2, if entered there, to EL1, returning to the caller there: EL1 in AArch64, with the counter and the virtual timer, its GICv3 system registers if the CPU has them, floating point untrapped, and its MMU off. At EL1 already, return.
 enter_el1:

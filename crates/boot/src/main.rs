@@ -143,8 +143,25 @@ mod uefi_main {
         static IMAGE: AtomicU64 = AtomicU64::new(0);
         static IMAGE_SIZE: AtomicU64 = AtomicU64::new(0);
 
-        /// Place the image at a 2 MiB boundary, past its header's offset, its zero-initialized data zeroed; returns its first byte, its entry.
+        /// Refuse a CPU without the atomics the kernel is built for; place the image at a 2 MiB boundary, past its header's offset, its zero-initialized data zeroed; returns its first byte, its entry.
         pub fn load(kernel: &[u8]) -> Result<u64, &'static str> {
+            // The kernel is built for these (`.cargo/config.toml`), and its boot code stops without them, with no console yet to say why.
+            let (isa0, isa1): (u64, u64);
+            // SAFETY: Reads of the instruction set's ID registers, which EL1 and EL2 may read.
+            unsafe {
+                core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isa0, options(nomem, nostack, preserves_flags));
+                core::arch::asm!("mrs {}, id_aa64isar1_el1", out(reg) isa1, options(nomem, nostack, preserves_flags));
+            }
+            if (isa0 >> 20) & 0xF < 2 {
+                return Err(
+                    "the CPU lacks the Large System Extensions' atomics (ARMv8.1), which the kernel is built for",
+                );
+            }
+            if (isa1 >> 20) & 0xF == 0 {
+                return Err(
+                    "the CPU lacks RCpc load-acquire (ARMv8.3's LRCPC), which the kernel is built for",
+                );
+            }
             let image = arm64_image::parse(kernel)?;
             let span = image.offset + image.size;
             // Room to align it in, as UEFI allocates at page boundaries alone.
