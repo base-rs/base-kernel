@@ -213,7 +213,7 @@ fn shard(
     count: usize,
     interface: Option<Interface>,
     device: Option<QueuePair>,
-) -> Mutex<Shard> {
+) -> Padded {
     let mut stack = Stack::new(interface);
     stack.set_shard(index, count);
     for ipv6 in [false, true] {
@@ -232,7 +232,7 @@ fn shard(
     // Unpredictable ephemeral ports and TCP sequence numbers, from the processor's random number generator.
     stack.seed_ephemeral_ports(random());
     stack.seed_tcp([random(), random(), random()]);
-    Mutex::new(Shard {
+    Padded(Mutex::new(Shard {
         index,
         stack,
         device,
@@ -243,7 +243,7 @@ fn shard(
         woken: Vec::new(),
         received: 0,
         forwarded: 0,
-    })
+    }))
 }
 
 /// Transmits through a queue pair, or drops frames without a device.
@@ -319,7 +319,25 @@ impl FrameSink for Sink<'_, '_> {
     }
 }
 
-static SHARDS: Once<Vec<Mutex<Shard>>> = Once::new();
+static SHARDS: Once<Vec<Padded>> = Once::new();
+
+/// A shard, on cache lines of its own: its first line, which holds the lock every operation on its sockets takes, and its last, which holds the fields its owner reads on every poll, would otherwise be shared with the shards beside it, which other CPUs' owners and tasks use.
+#[repr(align(128))]
+struct Padded(Mutex<Shard>);
+
+impl core::ops::Deref for Padded {
+    type Target = Mutex<Shard>;
+
+    fn deref(&self) -> &Mutex<Shard> {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Padded {
+    fn deref_mut(&mut self) -> &mut Mutex<Shard> {
+        &mut self.0
+    }
+}
 
 /// Set up the network: a shard for each of the device's queue pairs, its interface at link address `mac` configured as `parameters` say, if the image has a device; otherwise one for each CPU, for loopback. Shard 0 runs DHCP and IPv6's configuration, when they run.
 pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
@@ -379,14 +397,14 @@ pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
 }
 
 /// A shard for each CPU, without a device.
-fn loopback() -> Vec<Mutex<Shard>> {
+fn loopback() -> Vec<Padded> {
     let count = cpu::count();
     (0..count)
         .map(|index| shard(index, count, None, None))
         .collect()
 }
 
-fn shards() -> &'static [Mutex<Shard>] {
+fn shards() -> &'static [Padded] {
     SHARDS.call_once(loopback)
 }
 
