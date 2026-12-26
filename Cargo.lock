@@ -191,12 +191,9 @@ dependencies = [
 
 [[package]]
 name = "base-buffer"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49435df771fa692c39096c2291dafbca82c55fad0c31d8be4d4d19b2daef53bf"
-dependencies = [
- "event-listener",
-]
+checksum = "5458362768a5be966eeb5e6b422dcf7f7bcff08535fe5a84fab29fb94f5a876d"
 
 [[package]]
 name = "base-console"
@@ -309,8 +306,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.8.0"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
+version = "0.8.1"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#1befba0283a34904cf1d46a6b14990d0936d6e68"
 dependencies = [
  "base-buffer",
  "event-listener",
@@ -318,8 +315,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-conformance"
-version = "0.8.0"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
+version = "0.8.1"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#1befba0283a34904cf1d46a6b14990d0936d6e68"
 dependencies = [
  "base-scheduler",
  "futures-channel",
@@ -329,8 +326,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-iouring"
-version = "0.8.0"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
+version = "0.8.1"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#1befba0283a34904cf1d46a6b14990d0936d6e68"
 dependencies = [
  "atomic-waker",
  "base-scheduler",
@@ -344,8 +341,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-native"
-version = "0.8.0"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
+version = "0.8.1"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#1befba0283a34904cf1d46a6b14990d0936d6e68"
 dependencies = [
  "async-task",
  "base-scheduler",
@@ -357,8 +354,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-selector"
-version = "0.8.0"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
+version = "0.8.1"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#1befba0283a34904cf1d46a6b14990d0936d6e68"
 dependencies = [
  "async-io",
  "base-scheduler",
@@ -374,8 +371,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-timers"
-version = "0.8.0"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#4574b80c563d3e4c5fd79462f13a12f78c900013"
+version = "0.8.1"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#1befba0283a34904cf1d46a6b14990d0936d6e68"
 
 [[package]]
 name = "base-security"
@@ -521,7 +518,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1093,7 +1090,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1320,7 +1317,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
