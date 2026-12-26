@@ -24,6 +24,19 @@ fn hardware_id() -> u32 {
     0
 }
 
+/// Stacks for the checks that run several threads for each CPU at once, which need little of theirs: at std's default of 1 MiB, the four sleepers per CPU alone would take the whole of `run.sh`'s default 512 MiB at 128 CPUs, as stacks are mapped as they are created.
+const SMALL_STACK: usize = 128 << 10;
+
+/// `thread::spawn` with a `SMALL_STACK`.
+fn spawn_small<T: Send + 'static>(
+    function: impl FnOnce() -> T + Send + 'static,
+) -> thread::JoinHandle<T> {
+    thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(function)
+        .unwrap()
+}
+
 fn check(name: &str, passed: bool, detail: String) -> bool {
     println!("{} {name}: {detail}", if passed { "ok  " } else { "FAIL" });
     passed
@@ -33,6 +46,32 @@ fn main() {
     let cpus = thread::available_parallelism().unwrap().get();
     let mut passed = true;
     println!("{cpus} CPUs");
+
+    // Threads on every CPU creating threads at once, the case that crashes Hermit's unlocked page-table updates: first, while no stack's slot is free for reuse, so that the first threads map their stacks' pages on every CPU at once.
+    let creators = cpus * 2;
+    let per_creator = 200;
+    let start = Instant::now();
+    let total: usize = (0..creators)
+        .map(|_| {
+            spawn_small(move || {
+                (0..per_creator)
+                    .map(|index| spawn_small(move || index).join().unwrap())
+                    .sum::<usize>()
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .sum();
+    passed &= check(
+        "concurrent creation",
+        total == creators * per_creator * (per_creator - 1) / 2,
+        format!(
+            "{} threads created by {creators} threads at once in {:?}",
+            creators * per_creator,
+            start.elapsed()
+        ),
+    );
 
     // Placement: one thread per CPU, each reporting where it ran.
     let places: BTreeSet<u32> = (0..cpus)
@@ -55,7 +94,7 @@ fn main() {
     let handles: Vec<_> = (0..threads)
         .map(|_| {
             let counter = counter.clone();
-            thread::spawn(move || {
+            spawn_small(move || {
                 for _ in 0..increments {
                     *counter.lock().unwrap() += 1;
                 }
@@ -149,7 +188,7 @@ fn main() {
     let handles: Vec<_> = (0..sleepers)
         .map(|_| {
             let arrived = arrived.clone();
-            thread::spawn(move || {
+            spawn_small(move || {
                 arrived.fetch_add(1, Ordering::SeqCst);
                 while arrived.load(Ordering::SeqCst) < sleepers {
                     thread::sleep(Duration::from_millis(1));
@@ -232,32 +271,6 @@ fn main() {
         format!(
             "{count} threads spawned and joined, {:?} each",
             elapsed / count as u32
-        ),
-    );
-
-    // Threads on every CPU creating threads at once, the case that crashes Hermit's unlocked page-table updates.
-    let creators = cpus * 2;
-    let per_creator = 200;
-    let start = Instant::now();
-    let total: usize = (0..creators)
-        .map(|_| {
-            thread::spawn(move || {
-                (0..per_creator)
-                    .map(|index| thread::spawn(move || index).join().unwrap())
-                    .sum::<usize>()
-            })
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|handle| handle.join().unwrap())
-        .sum();
-    passed &= check(
-        "concurrent creation",
-        total == creators * per_creator * (per_creator - 1) / 2,
-        format!(
-            "{} threads created by {creators} threads at once in {:?}",
-            creators * per_creator,
-            start.elapsed()
         ),
     );
 
