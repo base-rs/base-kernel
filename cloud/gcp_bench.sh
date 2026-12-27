@@ -254,14 +254,14 @@ seconds=$seconds
 metadata=http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-server
 # How long the server's CPUs have been idle, from its HTTP port, before and after each measurement, so that its busy CPUs through it are known.
 cpu() { curl -fs --max-time 5 "http://\$1:8/cpu" || echo '{}'; }
-# With --profile, our kernel's measurements profiled: begun before the CPUs' first sample, and ended after their last, its most sampled addresses said, each on a line of its own, and the rest's count.
+# With --profile, each server's measurements profiled: begun before the CPUs' first sample, and ended after their last; our kernel's most sampled addresses said, each on a line of its own, and the rest's count, and Linux's flat profile from `perf report`, each line said.
 profile_rate=$profile
 profile_start() {
-	[ -n "\$profile_rate" ] && [ "\$2" != linux ] || return 0
+	[ -n "\$profile_rate" ] || return 0
 	curl -fs --max-time 5 "http://\$1:8/profile/start?rate=\$profile_rate" >/dev/null || echo "bench: the profile of \$3 could not start"
 }
 profile_stop() {
-	[ -n "\$profile_rate" ] && [ "\$2" != linux ] || return 0
+	[ -n "\$profile_rate" ] || return 0
 	curl -fs --max-time 30 "http://\$1:8/profile/stop" >/tmp/profile.txt || { echo "bench: the profile of \$4 could not end"; return 0; }
 	awk -v prefix="bench-profile \$3 \$4" '!/^0x/ { print prefix, \$0; next } ++listed <= 1500 { print prefix, \$0; next } { others += \$2 } END { print prefix, "others", others + 0 }' /tmp/profile.txt
 }
@@ -338,6 +338,16 @@ if [ -n "\$words" ] && [ ! -e /var/lib/bench-linux-parameters ]; then
 	exit 1
 fi
 echo "bench-linux: kernel command line \$(cat /proc/cmdline)"
+# The mitigations of the CPU's vulnerabilities Linux runs with, which its system calls and interrupts pay for: each said.
+for vulnerability in /sys/devices/system/cpu/vulnerabilities/*; do
+	echo "bench-linux: vulnerability \${vulnerability##*/}: \$(cat "\$vulnerability")"
+done
+# With --profile, Linux's profiler, perf, from Debian, which this instance's external address reaches, and every symbol of the kernel's to be named.
+if [ -n "$profile" ]; then
+	DEBIAN_FRONTEND=noninteractive apt-get install -y -q linux-perf >/dev/null 2>&1 || { apt-get update -q >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -q linux-perf >/dev/null 2>&1; } || echo "bench-linux: perf could not be installed"
+	sysctl -q kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1
+	echo "bench-linux: \$(perf version 2>&1)"
+fi
 gcloud storage cp "$bucket/$name-bench" /usr/local/bin/bench && chmod +x /usr/local/bin/bench
 ulimit -n 65536
 # How Linux idles, which its idle time counts: whether it polls before halting. Said to the script's output, which GCE's runner puts on the serial port, as it does not what is written to the port itself.
@@ -384,8 +394,11 @@ for guest in $order; do
 		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" "${small[@]}" --machine-type="$machine" --image="$image" --no-shielded-secure-boot ${profile:+--performance-monitoring-unit=architectural}
 		;;
 	linux)
-		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" --machine-type="$machine" \
-			--image-family="$debian" --image-project=debian-cloud --metadata-from-file=startup-script="$directory/linux.sh"
+		# With --profile, the performance counters perf samples, and an external address, through which Debian's mirror gives perf; the firewall still admits only the run's own addresses.
+		linux_common=("${common[@]}")
+		[ -z "$profile" ] || linux_common=("${common[@]/,no-address/}")
+		cloud gcloud compute instances create "$server" "${linux_common[@]}" "${disk[@]}" --machine-type="$machine" \
+			--image-family="$debian" --image-project=debian-cloud --metadata-from-file=startup-script="$directory/linux.sh" ${profile:+--performance-monitoring-unit=architectural}
 		;;
 	esac
 	address=10.128.0.3

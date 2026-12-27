@@ -8,7 +8,7 @@
 //!
 //! Arguments: `echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
-//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. Without the profiler, they answer 404.
+//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on Linux, through `perf`, which answers with `perf report`'s flat profile instead, and on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. Without the profiler, they answer 404.
 
 // The shared code serves the Linux guest and ours; on the host, this example builds to a message.
 #![cfg_attr(
@@ -251,8 +251,93 @@ fn profile(request: &[u8]) -> (&'static str, String) {
     ("200 OK", body)
 }
 
+/// On Linux, Linux's own profiler, run as root: `GET /profile/start?rate=N` begins `perf record`, sampling every CPU, kernel and user, N times a second, and `GET /profile/stop` ends it and answers with `perf report`'s flat profile, each function's share of the samples, already named, kernel and program alike; 409 where perf is missing or not running.
+#[cfg(target_os = "linux")]
+fn profile(request: &[u8]) -> (&'static str, String) {
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+    static RECORDING: Mutex<Option<Child>> = Mutex::new(None);
+    const DATA: &str = "/tmp/bench-perf.data";
+    let line = std::str::from_utf8(request)
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let path = line.split(' ').nth(1).unwrap_or("");
+    let failed = |error: String| ("409 Conflict", format!("{error}\n"));
+    let mut recording = RECORDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(query) = path.strip_prefix("/profile/start") {
+        let rate: u32 = query
+            .strip_prefix("?rate=")
+            .and_then(|rate| rate.parse().ok())
+            .unwrap_or(1000);
+        if recording.is_some() {
+            return failed(String::from("a profile is already running"));
+        }
+        let started = Command::new("perf")
+            .args(["record", "--all-cpus", "--freq"])
+            .arg(rate.to_string())
+            .args(["--quiet", "--output", DATA])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return match started {
+            Ok(child) => {
+                *recording = Some(child);
+                // perf opens its events after it starts: a moment, so that the measurement's first samples are taken.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                ("200 OK", format!("started at {rate} samples a second\n"))
+            }
+            Err(error) => failed(format!("perf could not start: {error}")),
+        };
+    }
+    if path != "/profile/stop" {
+        return ("404 Not Found", String::from("no such profile request\n"));
+    }
+    let Some(mut child) = recording.take() else {
+        return failed(String::from("no profile is running"));
+    };
+    // SIGINT, on which perf writes what it recorded and exits.
+    // SAFETY: `kill` with a child's process ID, which `wait` has not yet reaped.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    if let Err(error) = child.wait() {
+        return failed(format!("perf did not end: {error}"));
+    }
+    let report = Command::new("perf")
+        .args([
+            "report",
+            "--input",
+            DATA,
+            "--stdio",
+            "--no-children",
+            "--sort",
+            "dso,sym",
+            "--percent-limit",
+            "0.05",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match report {
+        // Without the columns' rules and padding, which run to the widest symbol's width.
+        Ok(output) if output.status.success() => (
+            "200 OK",
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| !line.starts_with("# ."))
+                .map(|line| format!("{}\n", line.trim_end()))
+                .collect(),
+        ),
+        Ok(output) => failed(format!("perf report failed: {}", output.status)),
+        Err(error) => failed(format!("perf report could not start: {error}")),
+    }
+}
+
 /// Without the profiler, there is none to begin or end.
-#[cfg(not(all(target_os = "hermit", feature = "profiler")))]
+#[cfg(not(any(target_os = "linux", all(target_os = "hermit", feature = "profiler"))))]
 fn profile(_request: &[u8]) -> (&'static str, String) {
     (
         "404 Not Found",
