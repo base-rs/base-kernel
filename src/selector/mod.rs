@@ -11,6 +11,7 @@
 //!
 //! Sockets (`socket`) and their packet and stream handles (`packet`, `stream`) operate on the kernel's network directly, from any worker: an operation runs as far as it can under its socket's shard's lock, and otherwise waits for its socket's waker. TCP over loopback is delivered within the operation that sends it. Owned stream output belongs to its socket once submitted, which releases it when it is copied for sending, or acknowledged if it was taken whole, abandoned by its writer, or closed with the socket; other operations retain no storage beyond their own futures, so closing the selector retires everything at once.
 
+mod monitor;
 mod packet;
 mod resolving;
 mod signals;
@@ -230,6 +231,11 @@ impl SelectorDriver for KernelDriver {
             wakers: Vec::new(),
             _thread_bound: PhantomData,
         }
+    }
+
+    // Native's stall monitor runs as a kernel service, on whichever CPU is idle (`monitor`).
+    fn monitor_host(&self) -> Option<Box<dyn base_scheduler_native::MonitorHost>> {
+        Some(Box::new(monitor::KernelMonitorHost))
     }
 }
 

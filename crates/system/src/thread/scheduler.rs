@@ -17,13 +17,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use hermit_abi::Tid;
 
-/// A CPU's idle states: running a thread or its idle loop, polling for work, or halted.
+/// A CPU's idle states: running a thread or its idle loop, polling for work, for `POLL_NANOSECONDS` at most, halted, or waiting in MWAIT, which a write to its count of threads made ready ends, as it ends a poll.
 pub(crate) const BUSY: u8 = 0;
 pub(crate) const POLLING: u8 = 1;
 pub(crate) const HALTED: u8 = 2;
+pub(crate) const WAITING: u8 = 3;
 
-/// How long an idle CPU polls for work before halting.
-const POLL_NANOSECONDS: u64 = 50_000;
+/// How long an idle CPU polls for work before halting, or before it looks again, polling only.
+pub(crate) const POLL_NANOSECONDS: u64 = 50_000;
 
 /// The longest wait in MWAIT, after which the CPU looks again.
 const MWAIT_NANOSECONDS: u64 = 10_000_000;
@@ -196,6 +197,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
     let mut polled = false;
     let mwait = MWAIT.load(Ordering::Relaxed);
     let poll = POLL.load(Ordering::Relaxed);
+    let mut local = super::service::Local::new(index);
     loop {
         // The profiler, started or stopped since the last pass, arms or disarms this CPU's counter.
         #[cfg(feature = "profiler")]
@@ -203,7 +205,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
         // Device interrupts raised since the last pass wake their threads onto this queue.
         crate::interrupt::dispatch(cpu);
         let now = time::monotonic_nanoseconds();
-        let (next, deadline, enqueued) = {
+        let (next, deadline, enqueued, leaves) = {
             let mut queue = cpu.wake.queue.lock();
             while let Some(entry) = queue.timers.first_entry() {
                 if entry.key().0 > now {
@@ -218,21 +220,30 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 if next.is_none() {
                     // Waiting in MWAIT, a CPU is woken by the count's write, as a polling one is.
                     cpu.wake.idle.store(
-                        if polled && !mwait { HALTED } else { POLLING },
+                        match (polled, mwait) {
+                            (false, _) => POLLING,
+                            (true, false) => HALTED,
+                            (true, true) => WAITING,
+                        },
                         Ordering::SeqCst,
                     );
                 }
+                // The count as the queue was found empty, under its lock, so that a thread made ready since, even before the monitor is armed, ends the wait.
+                let enqueued = cpu.wake.enqueued.load(Ordering::Acquire);
+                // Looked for under the lock: on aarch64, a sequentially consistent load waits for this CPU's release stores before it, as the lock's acquisition already has here, but after the lock's release it would wait for that store too, outside the poll.
+                local.find();
+                let leaves = next.is_some() && local.leaves();
                 (
                     next,
                     queue
                         .timers
                         .first_key_value()
                         .map(|((deadline, _), _)| *deadline),
-                    // The count as the queue was found empty, under its lock, so that a thread made ready since, even before the monitor is armed, ends the wait.
-                    cpu.wake.enqueued.load(Ordering::Acquire),
+                    enqueued,
+                    leaves,
                 )
             } else {
-                (None, None, 0)
+                (None, None, 0, false)
             }
         };
         if !expired.is_empty() {
@@ -248,8 +259,38 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
             }
             continue;
         }
+        // With nothing to run, this CPU is idle, its idle state stored: it runs a service that is due (`service`), on its service thread, or, if it watches, waits for the next as for a timer. One due sooner pokes it, as giving it a thread would.
+        let service = match next {
+            None => super::service::idle(&local, now, polled),
+            Some(_) => super::service::Idle::Wait(None),
+        };
+        let mut next = next;
+        let deadline = match service {
+            super::service::Idle::Claimed(thread) => {
+                cpu.wake.idle.store(BUSY, Ordering::SeqCst);
+                // It waits in `park`, nothing having been ready to run here: run it now, rather than behind a thread made ready here meanwhile, which might stall before it ran.
+                if thread
+                    .state
+                    .compare_exchange(PARKED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    // Not parked, it is ready to run already.
+                    polled = false;
+                    continue;
+                }
+                next = Some(thread);
+                deadline
+            }
+            super::service::Idle::Wait(Some(service)) => {
+                Some(deadline.map_or(service, |deadline| deadline.min(service)))
+            }
+            super::service::Idle::Wait(None) => deadline,
+        };
         match next {
             Some(thread) => {
+                if leaves {
+                    super::service::run(&local, &thread);
+                }
                 polled = false;
                 cpu.current.set(Arc::as_ptr(&thread));
                 // SAFETY: The thread's thread-locals and stack live as long as `thread`, which this loop holds while it runs.
