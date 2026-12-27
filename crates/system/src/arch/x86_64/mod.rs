@@ -113,7 +113,7 @@ pub const fn device_vector(cpu: usize, slot: usize) -> u32 {
     FIRST_DEVICE_VECTOR + slot as u32
 }
 
-/// Acknowledge the device interrupts of this CPU's slots in `slots`, one bit each, which their stubs left in service, for handlers that have now run (`interrupt::dispatch`): the local APIC's acknowledges the highest in service, which, as handlers run in order of priority, highest first, is the next of them, so one acknowledgement each is all it takes.
+/// Acknowledge the device interrupts of this CPU's slots in `slots`, one bit each, which their stubs left in service, for handlers that have now run (`interrupt::dispatch`): the local APIC's acknowledges the highest in service, which, as they are acknowledged only once all their handlers have run, and no other vector stays in service, is always one of them, so one acknowledgement each is all it takes.
 #[inline]
 pub fn end_late_interrupts(slots: u64) {
     for _ in 0..slots.count_ones() {

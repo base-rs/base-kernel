@@ -91,13 +91,13 @@ pub(crate) fn dispatch(cpu: &Cpu) -> bool {
     if pending == 0 {
         return false;
     }
-    // Read first, so that a vector raised before, as nearly all are, takes no write of the line.
+    // Read first, so that a vector raised before, as nearly all are, costs a load rather than an atomic read-modify-write.
     if cpu.interrupted.load(Ordering::Relaxed) & pending != pending {
         cpu.interrupted.fetch_or(pending, Ordering::Relaxed);
     }
     // The vectors whose stubs left them in service: one acknowledgement each.
     let late = pending & cpu.late_eoi.load(Ordering::Acquire);
-    // Threads woken under the lock, which only queues them, so that none is counted or collected; handlers, which may register vectors themselves, run after it.
+    // Threads woken under the lock, which only queues them, so that none is cloned into a list to wake after; handlers, which may register vectors themselves, run after it.
     let mut handlers = 0u64;
     {
         let registered = cpu.interrupt_threads.lock();
