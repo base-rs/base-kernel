@@ -44,6 +44,7 @@ pub mod exit;
 pub mod interrupt;
 pub mod memory;
 pub mod network;
+mod padded;
 #[cfg(target_arch = "x86_64")]
 pub mod power;
 #[cfg(feature = "profiler")]

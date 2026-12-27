@@ -11,6 +11,7 @@
 
 use crate::arch::paging::{self, Memory};
 use crate::boot_info::{BootInfo, MemoryRegion};
+use crate::padded::Padded;
 use core::alloc::Layout;
 use core::ptr::{self, NonNull};
 use spin::Mutex;
@@ -51,7 +52,9 @@ struct Heap(Talc<Manual, DefaultBinning>);
 // SAFETY: The allocator's pointers refer to heap memory, which every CPU may use; the mutex serializes access.
 unsafe impl Send for Heap {}
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap(Talc::new(Manual)));
+/// The allocator's lock and pointers, which every allocation and release on any CPU writes, on lines of their own: the linker had placed the network's shards (`network::SHARDS`), which every network operation loads, on the same 64-byte line on aarch64, in images built with the stall monitor's service (`context/architecture.md`), so that each allocation took that line from every other CPU.
+#[used]
+static HEAP: Padded<Mutex<Heap>> = Padded(Mutex::new(Heap(Talc::new(Manual))));
 
 /// A small arena in the image, for what is allocated before `init`: on aarch64, the device tree, which the console and the memory map are read from, is parsed into vectors first. In the image, so that `init` does not claim it again.
 #[cfg(target_arch = "aarch64")]

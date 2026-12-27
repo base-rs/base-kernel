@@ -13,6 +13,7 @@
 
 use crate::drivers::net::{QueuePair, Transmitter};
 use crate::interrupt::{self, Registration};
+use crate::padded::Padded;
 use crate::thread::{Thread, scheduler};
 use crate::{arch, cpu, kprintln, thread, time};
 use alloc::boxed::Box;
@@ -213,7 +214,7 @@ fn shard(
     count: usize,
     interface: Option<Interface>,
     device: Option<QueuePair>,
-) -> Padded {
+) -> PaddedShard {
     let mut stack = Stack::new(interface);
     stack.set_shard(index, count);
     for ipv6 in [false, true] {
@@ -319,25 +320,10 @@ impl FrameSink for Sink<'_, '_> {
     }
 }
 
-static SHARDS: Once<Vec<Padded>> = Once::new();
+static SHARDS: Once<Vec<PaddedShard>> = Once::new();
 
 /// A shard, on cache lines of its own: its first line, which holds the lock every operation on its sockets takes, and its last, which holds the fields its owner reads on every poll, would otherwise be shared with the shards beside it, which other CPUs' owners and tasks use.
-#[repr(align(128))]
-struct Padded(Mutex<Shard>);
-
-impl core::ops::Deref for Padded {
-    type Target = Mutex<Shard>;
-
-    fn deref(&self) -> &Mutex<Shard> {
-        &self.0
-    }
-}
-
-impl core::ops::DerefMut for Padded {
-    fn deref_mut(&mut self) -> &mut Mutex<Shard> {
-        &mut self.0
-    }
-}
+type PaddedShard = Padded<Mutex<Shard>>;
 
 /// Set up the network: a shard for each of the device's queue pairs, its interface at link address `mac` configured as `parameters` say, if the image has a device; otherwise one for each CPU, for loopback. Shard 0 runs DHCP and IPv6's configuration, when they run.
 pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
@@ -397,14 +383,14 @@ pub(crate) fn init(device: Option<(Vec<QueuePair>, MacAddress, Parameters)>) {
 }
 
 /// A shard for each CPU, without a device.
-fn loopback() -> Vec<Padded> {
+fn loopback() -> Vec<PaddedShard> {
     let count = cpu::count();
     (0..count)
         .map(|index| shard(index, count, None, None))
         .collect()
 }
 
-fn shards() -> &'static [Padded] {
+fn shards() -> &'static [PaddedShard] {
     SHARDS.call_once(loopback)
 }
 
