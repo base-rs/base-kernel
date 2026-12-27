@@ -44,7 +44,7 @@ pub(crate) struct Wake {
     pub(crate) queue: Mutex<Queue>,
     /// Counts threads made ready, so that a polling idle loop sees new work without taking `queue`.
     pub(crate) enqueued: AtomicU64,
-    /// `scheduler::BUSY`, `POLLING` or `HALTED`: whether giving this CPU work needs an interrupt. Changed to `POLLING` and `HALTED` only under `queue`.
+    /// `scheduler::BUSY`, `POLLING`, `HALTED` or `WAITING`: whether giving this CPU work needs an interrupt, which only `HALTED` does. Changed to an idle state only under `queue`.
     pub(crate) idle: AtomicU8,
 }
 

@@ -1,10 +1,11 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Threads: creation, exit, joining and sleeping. Scheduling is in `scheduler`, futexes in `futex`, stacks in `stack`.
+//! Threads: creation, exit, joining and sleeping. Scheduling is in `scheduler`, futexes in `futex`, stacks in `stack`, and work for whichever CPU is idle in `service`.
 
 pub mod futex;
 pub mod scheduler;
+pub mod service;
 pub mod stack;
 
 use crate::arch::switch;

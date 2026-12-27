@@ -465,11 +465,11 @@ aarch64_check() {
 		echo "skip aarch64: $missing"
 		return
 	fi
-	local check status cpus example output actual
-	for check in "0 1 hello" "0 4 threads" "70 2 overflow"; do
-		read -r status cpus example <<<"$check"
+	local check status cpus package example output actual
+	for check in "0 1 base-kernel-system hello" "0 4 base-kernel-system threads" "70 2 base-kernel-system overflow" "0 4 base-kernel-system service" "0 4 base-kernel rescue"; do
+		read -r status cpus package example <<<"$check"
 		output=$(BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_PARAMETERS="env=GREETING=hello" timeout 300 \
-			cargo run -q ${PROFILE:-} --target aarch64-unknown-hermit -p base-kernel-system --example "$example" 2>&1)
+			cargo run -q ${PROFILE:-} --target aarch64-unknown-hermit -p "$package" --example "$example" 2>&1)
 		actual=$?
 		if [ "$actual" -eq "$status" ] && { [ "$example" != overflow ] || grep -q "a thread overflowed its stack" <<<"$output"; }; then
 			echo "ok   aarch64: $example on $cpus CPUs: status $actual"
@@ -630,9 +630,17 @@ expect 0 4 base-kernel-system hello
 for cpus in 1 2 4 8; do
 	expect 0 "$cpus" base-kernel-system threads
 done
+# A service is called on an idle CPU while the CPU of its last call runs a thread (`thread::service`).
+for cpus in 2 4; do
+	expect 0 "$cpus" base-kernel-system service
+done
 expect 70 2 base-kernel-system overflow
 for cpus in 1 4 8; do
 	expect 0 "$cpus" base-kernel smoke
+done
+# Stall rescue reaches a worker stuck on any CPU, from another CPU's service thread (`thread::service`).
+for cpus in 2 4; do
+	expect 0 "$cpus" base-kernel rescue
 done
 # Without the TSC-deadline timer, as on GCP's E2 machines: the local APIC's one-shot timer, its rate measured at boot, wakes the CPUs for the executor's timers.
 for cpus in 1 4; do
