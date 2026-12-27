@@ -10,10 +10,10 @@ use super::{Core, KernelSelector, NameResolver};
 use base_kernel_net::{Datagram, SocketId};
 use base_kernel_system::network;
 use base_scheduler::{
-    BufferPool, Cancellation, HeapBufferPool, IoBuf, IoBufSequence, IoBufSequenceMut,
-    OperationResult, OwnedSocketReceiveMessage, SocketAddress, SocketPacketReader,
-    SocketPacketReading, SocketPacketWriter, SocketPacketWriting, SocketReceiveFlags,
-    SocketReceiveResult, SocketSendFlags,
+    Cancellation, HeapBufferPool, IoBuf, IoBufSequence, IoBufSequenceMut, OperationResult,
+    OwnedBuffer, OwnedSocketReceiveMessage, SocketAddress, SocketPacketReader, SocketPacketReading,
+    SocketPacketWriter, SocketPacketWriting, SocketReceiveFlags, SocketReceiveResult,
+    SocketSendFlags,
 };
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice, IoSliceMut};
@@ -131,7 +131,7 @@ impl KernelPacketReader<'_> {
 }
 
 impl SocketPacketReader for KernelPacketReader<'_> {
-    type Message = OwnedSocketReceiveMessage<<HeapBufferPool as BufferPool>::Buffer>;
+    type Message = OwnedSocketReceiveMessage<OwnedBuffer>;
 
     async fn read(
         &mut self,

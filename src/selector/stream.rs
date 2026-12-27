@@ -10,16 +10,14 @@ use super::{Core, KernelSelector, NameResolver};
 use base_kernel_net::{Error, tcp};
 use base_kernel_system::network;
 use base_scheduler::{
-    BufferPool, Cancellation, HeapBufferPool, IoBuf, IoBufSequence, IoBufSequenceMut,
-    OperationError, OperationResult, SocketReceiveFlags, SocketReceiveResult, SocketSendFlags,
+    Cancellation, HeapBufferPool, IoBuf, IoBufSequence, IoBufSequenceMut, OperationError,
+    OperationResult, OwnedBuffer, SocketReceiveFlags, SocketReceiveResult, SocketSendFlags,
     SocketStreamReader, SocketStreamReading, SocketStreamWriter, SocketStreamWriting,
 };
 use std::any::Any;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::marker::PhantomData;
 use std::sync::Arc;
-
-type Lease = <HeapBufferPool as BufferPool>::Buffer;
 
 fn closed_error() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "the handle is closed")
@@ -97,10 +95,8 @@ fn stream_result(bytes: usize) -> SocketReceiveResult {
 }
 
 impl SocketStreamReader for KernelStreamReader<'_> {
-    type Buffer = Lease;
-
     /// Wait for data before taking a buffer from the pool, so that a waiting reader holds none.
-    async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<Lease>> {
+    async fn read(&mut self, cancellation: &Cancellation) -> OperationResult<Option<OwnedBuffer>> {
         cancellation.check()?;
         self.selector.check_open()?;
         if self.closed {
@@ -418,8 +414,8 @@ impl<R: NameResolver> SocketStreamWriting for KernelSelector<R> {
     fn socket_stream_writer<'scheduler>(
         &'scheduler self,
         socket: &KernelSocket,
-    ) -> io::Result<KernelStreamWriter<'scheduler, Lease>> {
-        self.socket_stream_writer_with_buffer::<Lease>(socket)
+    ) -> io::Result<KernelStreamWriter<'scheduler, OwnedBuffer>> {
+        self.socket_stream_writer_with_buffer::<OwnedBuffer>(socket)
     }
 
     fn socket_stream_writer_with_buffer<'scheduler, B: IoBuf>(
