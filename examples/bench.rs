@@ -431,7 +431,8 @@ where
     scheduler
         .socket_bind(&listener, ([0, 0, 0, 0], port).into(), &never)
         .await?;
-    scheduler.socket_listen(&listener, 128, &never).await?;
+    // Room for every connection a measurement opens at once, 256 of them, so that none waits for its SYN to be sent again.
+    scheduler.socket_listen(&listener, 1024, &never).await?;
     println!("bench: serving {mode:?} on port {port}");
 
     // Dropping a task handle destroys its task, so connections are retained until they finish.

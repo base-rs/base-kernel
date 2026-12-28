@@ -3,7 +3,7 @@
 #
 # With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart, and 100 more 50 ms apart; echo's requests per second and round trips, for 1, 64 and 256 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 and 256 connections, by oha, the more connections showing whether the fewer were a limit; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request, and how many of the client's were, by its own `/proc/stat`, so that a measurement shows which side limited it; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; and Linux's are profiled by `perf`, which Debian gives them through an external address of their own for the run, every CPU, kernel and program alike, RATE samples a second, its flat profile, already named, kept as `NAME-ROUND-TEST-CASE.profile.txt` too. Besides `linux`, Native over io_uring, the order may name two more Linux guests, the same program on the same image: `linux-tokio`, over Tokio's multi-threaded runtime instead (`bench --tokio`), and `linux-tuned`, Native over io_uring on a Linux tuned as one might for a server: its CPU vulnerabilities' mitigations off (`mitigations=off`, besides any `--linux-parameters`, so that it too reboots once) and busy polling on (`net.core.busy_poll` and `busy_read`, 50 µs), of which io_uring's reads, which do not wait in the socket, take only a poll of the device's queue when they find nothing. On an Arm machine type (Axion's c4a and n4a, Ampere's t2a), for the server, the client or both, what runs there is built for aarch64: our kernel as the arm64 Image its loader starts, and the Linux programs, which Debian's arm64 image runs, linked by the linker the environment names (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER), or else by Zig, through cloud/zig-cc-aarch64-linux-gnu, against glibc 2.36, with rustup's aarch64-unknown-linux-gnu target installed for this checkout's toolchain, and Large System Extensions' atomics and RCpc loads inline in what they compile, as our kernel's are (`-C target-feature=+lse,+rcpc`, unless CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS is set, even empty); oha is its arm64 release; and of them, `--profile` is for c4a alone, whose servers GCE gives performance counters (`--performance-monitoring-unit`), as it does not n4a's or t2a's. As machines of different architectures may not be placed together (an x86 client and an Arm server could not be), measure an Arm server from an Arm client (`--client-type c4a-standard-8`, say), or else with `--placement none`, whose round trips, about 780 µs between them, cap both kernels' requests alike. With `--linux-parameters WORDS`, Linux's servers boot with those kernel parameters too, added to GRUB's command line by their startup script, which reboots them into it once, and says the command line it then has: `nohlt` on aarch64, or `idle=poll` on x86_64, for Linux's idle CPUs to poll rather than halt, say. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
-# A run of three rounds takes about 25 minutes, about US$0.25.
+# A run of three rounds takes about 27 minutes, about US$0.25.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile="" parameters="" linux_parameters="" baseline=""
@@ -257,8 +257,19 @@ seconds=$seconds
 metadata=http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-server
 # How long the server's CPUs have been idle, from its HTTP port, before and after each measurement, so that its busy CPUs through it are known.
 cpu() { curl -fs --max-time 5 "http://\$1:8/cpu" || echo '{}'; }
-# The client's own, as the server's are said, from its /proc/stat: so that a measurement shows whether the client, rather than the server, was the limit.
-client_cpu() { python3 -c "import os, time; ticks = os.sysconf('SC_CLK_TCK'); lines = open('/proc/stat').read().splitlines(); f = lines[0].split(); print('{\\"cpus\\": %d, \\"now_ns\\": %d, \\"idle_ns\\": %d, \\"steal_ns\\": %d}' % (sum(1 for l in lines if l.startswith('cpu') and l[3].isdigit()), time.clock_gettime_ns(time.CLOCK_MONOTONIC), (int(f[4]) + int(f[5])) * 10**9 // ticks, int(f[8]) * 10**9 // ticks))"; }
+# The client's own, as the server's are said, from its /proc/stat: sampled 1 s into a measurement and 1 s before its end, in the background, so that the client's starting, connecting and summing up, which leave CPUs idle, are outside it; so that a measurement shows whether the client, rather than the server, was the limit.
+client_cpu() { python3 -c "import os, time; ticks = os.sysconf('SC_CLK_TCK'); lines = open('/proc/stat').read().splitlines(); f = lines[0].split(); print('{\\"cpus\\": %d, \\"now_ns\\": %d, \\"idle_ns\\": %d}' % (sum(1 for l in lines if l.startswith('cpu') and l[3].isdigit()), time.clock_gettime_ns(time.CLOCK_MONOTONIC), (int(f[4]) + int(f[5])) * 10**9 // ticks))"; }
+client_sample() {
+	rm -f /tmp/client-before /tmp/client-after
+	client_sampler=""
+	[ "\$seconds" -ge 3 ] || return 0
+	( sleep 1; client_cpu >/tmp/client-before; sleep \$((seconds - 2)); client_cpu >/tmp/client-after ) &
+	client_sampler=\$!
+}
+client_sampled() {
+	[ -z "\$client_sampler" ] || wait "\$client_sampler" || true
+	client_before=\$(cat /tmp/client-before 2>/dev/null || true) client_after=\$(cat /tmp/client-after 2>/dev/null || true)
+}
 # With --profile, each server's measurements profiled: begun before the CPUs' first sample, and ended after their last; our kernel's most sampled addresses said, each on a line of its own, and the rest's count, and Linux's flat profile from perf's report, each line said.
 profile_rate=$profile
 profile_start() {
@@ -310,21 +321,25 @@ while true; do
 		echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 3 >/dev/null 2>&1
 		profile_start "\$address" "\$guest" "echo \${1}x\${2}"
 		nstat -n 2>/dev/null || true
-		before=\$(cpu "\$address") client_before=\$(client_cpu)
+		before=\$(cpu "\$address")
+		client_sample
 		output=\$(echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 "\$seconds" 2>&1 | tail -1)
-		after=\$(cpu "\$address") client_after=\$(client_cpu)
+		after=\$(cpu "\$address")
+		client_sampled
 		profile_stop "\$address" "\$guest" "\$round" "echo-\${1}x\${2}"
 		tcp_counters "\$round" "\$guest" echo "\${1}x\${2}"
-		result "\$round" "\$guest" echo "\${1}x\${2}" "import json, sys; client = lambda pair: (lambda a, b: a['cpus'] - (b['idle_ns'] - a['idle_ns']) / (b['now_ns'] - a['now_ns']))(*[json.loads(x) for x in pair]) if all(pair) else None; r = json.loads(sys.argv[1]); c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us'], 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / r['requests_per_second'], 'client_busy_cpus': client(sys.argv[4:6])}))" "\$output" "\$before" "\$after" "\$client_before" "\$client_after"
+		result "\$round" "\$guest" echo "\${1}x\${2}" "import json, sys; pair = [json.loads(x) for x in sys.argv[4:6]] if all(sys.argv[4:6]) else None; client = {'client_cpus': pair[1]['cpus'], 'client_busy_cpus': pair[1]['cpus'] - (pair[1]['idle_ns'] - pair[0]['idle_ns']) / (pair[1]['now_ns'] - pair[0]['now_ns'])} if pair else {}; r = json.loads(sys.argv[1]); c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us'], 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / r['requests_per_second'], **client}))" "\$output" "\$before" "\$after" "\$client_before" "\$client_after"
 	done
 	for connections in 64 256; do
-	oha --no-tui --output-format json -c "\$connections" -z 3s "http://\$address:8/" >/dev/null 2>&1
-	profile_start "\$address" "\$guest" "http \$connections"
-	before=\$(cpu "\$address") client_before=\$(client_cpu)
-	oha --no-tui --output-format json -c "\$connections" -z "\${seconds}s" "http://\$address:8/" >/tmp/oha.json 2>&1
-	after=\$(cpu "\$address") client_after=\$(client_cpu)
-	profile_stop "\$address" "\$guest" "\$round" "http-\$connections"
-	result "\$round" "\$guest" http "\$connections" "import json, sys; client = lambda pair: (lambda a, b: a['cpus'] - (b['idle_ns'] - a['idle_ns']) / (b['now_ns'] - a['now_ns']))(*[json.loads(x) for x in pair]) if all(pair) else None; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; rate = r['summary']['requestsPerSec']; print(json.dumps({'requests_per_second': rate, 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / rate, 'client_busy_cpus': client(sys.argv[4:6])}))" "" "\$before" "\$after" "\$client_before" "\$client_after"
+		oha --no-tui --output-format json -c "\$connections" -z 3s "http://\$address:8/" >/dev/null 2>&1
+		profile_start "\$address" "\$guest" "http \$connections"
+		before=\$(cpu "\$address")
+		client_sample
+		oha --no-tui --output-format json -c "\$connections" -z "\${seconds}s" "http://\$address:8/" >/tmp/oha.json 2>&1
+		after=\$(cpu "\$address")
+		client_sampled
+		profile_stop "\$address" "\$guest" "\$round" "http-\$connections"
+		result "\$round" "\$guest" http "\$connections" "import json, sys; pair = [json.loads(x) for x in sys.argv[4:6]] if all(sys.argv[4:6]) else None; client = {'client_cpus': pair[1]['cpus'], 'client_busy_cpus': pair[1]['cpus'] - (pair[1]['idle_ns'] - pair[0]['idle_ns']) / (pair[1]['now_ns'] - pair[0]['now_ns'])} if pair else {}; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; rate = r['summary']['requestsPerSec']; print(json.dumps({'requests_per_second': rate, 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / rate, **client}))" "" "\$before" "\$after" "\$client_before" "\$client_after"
 	done
 	echo "bench-round-done \$round"
 	measured=\$round
@@ -466,7 +481,7 @@ for line in open(sys.argv[1]):
                "requests_per_second": result.get("requests_per_second"),
                "p50_us": float(result["p50_us"]), "p99_us": float(result["p99_us"]),
                "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us"),
-               "client_busy_cpus": result.get("client_busy_cpus"),
+               "client_cpus": result.get("client_cpus"), "client_busy_cpus": result.get("client_busy_cpus"),
                "slowest": result.get("slowest")}
         if test == "echo":
             row["megabytes_per_second"] = row["requests_per_second"] * int(case.split("x")[1]) / 1e6
