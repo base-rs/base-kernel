@@ -5,9 +5,11 @@
 
 mod medians;
 mod run;
+mod sweep;
 
 use medians::{Summary, summarize};
 use run::Run;
+use sweep::Sweep;
 
 use bake::{Context, Result};
 use std::path::PathBuf;
@@ -29,6 +31,24 @@ pub fn medians(
 ) -> Result<Summary> {
     let run = Run::read(&context.root().join(results))?;
     Ok(summarize(&run, &test, &case))
+}
+
+/// Compare base-kernel with Linux at each number of connections of a concurrency sweep, HTTP and 64-byte echo, and over the sweep: the geometric mean of the multiples where the Linux reference is at least 90% busy, and of the CPU time ratios at every number.
+#[bake::task(text)]
+pub fn sweep(
+    context: &mut Context,
+    #[bake(
+        help = "The run's results, `cloud/gcp-bench/NAME.json` in the target directory it was built with, relative to the project root, as `cloud/gcp_bench.sh` names it when it finishes."
+    )]
+    results: PathBuf,
+    #[bake(
+        help = "The server's CPUs, where its machine type's name does not end in them, as `c4a-standard-1` ends in one."
+    )]
+    server_cpus: Option<u32>,
+) -> Result<Sweep> {
+    let run = Run::read(&context.root().join(results))?;
+    let server_cpus = sweep::server_cpus(&run.server, server_cpus)?;
+    Ok(sweep::compare(&run, "base-kernel", 64, server_cpus))
 }
 
 #[cfg(test)]
@@ -61,6 +81,53 @@ mod tests {
         assert_eq!(guest["metrics"][0]["median"], 880000.0);
         let missing = context
             .call("cloud:benchmark:medians", &["missing.json"])
+            .unwrap_err();
+        assert!(
+            format!("{missing:?}").contains("missing.json"),
+            "{missing:?}"
+        );
+    }
+
+    #[test]
+    fn compares_a_sweep_on_the_cpus_its_machine_type_names_or_those_given() {
+        let directory = tempfile::tempdir().unwrap();
+        let rows = r#"[
+            {"guest": "base-kernel", "test": "http", "case": "64", "requests_per_second": 900000.0, "busy_cpus": 0.83, "cpu_us": 0.91},
+            {"guest": "linux", "test": "http", "case": "64", "requests_per_second": 450000.0, "busy_cpus": 0.94, "cpu_us": 2.1}
+        ]"#;
+        for (name, server) in [("run.json", "c4a-standard-1"), ("custom.json", "custom")] {
+            std::fs::write(
+                directory.path().join(name),
+                format!(r#"{{"server": "{server}", "client": "c4a-standard-8", "rows": {rows}}}"#),
+            )
+            .unwrap();
+        }
+        let mut context = bake::Registry::discover()
+            .unwrap()
+            .context(directory.path());
+        let sweep = context
+            .call("cloud:benchmark:sweep", &["run.json"])
+            .unwrap();
+        assert_eq!(sweep["server_cpus"], 1);
+        assert_eq!(sweep["tests"][0]["levels"][0]["multiple"], 2.0);
+        assert_eq!(sweep["tests"][0]["rate_levels"], 1);
+        let given = context
+            .call(
+                "cloud:benchmark:sweep",
+                &["custom.json", "--server-cpus", "2"],
+            )
+            .unwrap();
+        assert_eq!(given["server_cpus"], 2);
+        assert_eq!(given["tests"][0]["rate_levels"], 0);
+        let unknown = context
+            .call("cloud:benchmark:sweep", &["custom.json"])
+            .unwrap_err();
+        assert!(
+            format!("{unknown:?}").contains("--server-cpus"),
+            "{unknown:?}"
+        );
+        let missing = context
+            .call("cloud:benchmark:sweep", &["missing.json"])
             .unwrap_err();
         assert!(
             format!("{missing:?}").contains("missing.json"),

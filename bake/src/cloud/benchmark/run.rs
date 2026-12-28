@@ -29,6 +29,7 @@ pub struct Row {
     pub busy_cpus: Option<f64>,
     pub cpu_us: Option<f64>,
     pub client_busy_cpus: Option<f64>,
+    pub client_cpus: Option<f64>,
 }
 
 impl Run {

@@ -1,0 +1,184 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+use super::*;
+
+fn run(rows: &str) -> Run {
+    Run::parse(&format!(
+        r#"{{"server": "c4a-standard-1", "client": "c4a-standard-8", "rows": [{rows}]}}"#
+    ))
+    .unwrap()
+}
+
+const ROWS: &str = r#"
+    {"guest": "base-kernel", "test": "http", "case": "1", "requests_per_second": 40000.0, "busy_cpus": 0.07, "cpu_us": 1.75, "client_busy_cpus": 0.5, "client_cpus": 8},
+    {"guest": "linux", "test": "http", "case": "1", "requests_per_second": 39000.0, "busy_cpus": 0.2, "cpu_us": 5.0},
+    {"guest": "linux-tuned", "test": "http", "case": "1", "requests_per_second": 38000.0, "busy_cpus": 0.19, "cpu_us": 4.0},
+    {"guest": "base-kernel", "test": "http", "case": "64", "requests_per_second": 900000.0, "busy_cpus": 0.83, "cpu_us": 1.0, "client_busy_cpus": 7.8, "client_cpus": 8},
+    {"guest": "linux", "test": "http", "case": "64", "requests_per_second": 450000.0, "busy_cpus": 0.94, "cpu_us": 2.0},
+    {"guest": "base-kernel", "test": "http", "case": "256", "requests_per_second": 1000000.0, "busy_cpus": 0.96, "cpu_us": 0.8, "client_busy_cpus": 7.8, "client_cpus": 8},
+    {"guest": "base-kernel", "test": "http", "case": "256", "requests_per_second": 1000000.0, "busy_cpus": 0.96, "cpu_us": 0.8, "client_busy_cpus": 7.8, "client_cpus": 8},
+    {"guest": "base-kernel", "test": "http", "case": "256", "requests_per_second": 1000000.0, "busy_cpus": 0.96, "cpu_us": 0.8, "client_busy_cpus": 7.0, "client_cpus": 8},
+    {"guest": "linux", "test": "http", "case": "256", "requests_per_second": 400000.0, "busy_cpus": 0.95, "cpu_us": 2.4},
+    {"guest": "base-kernel", "test": "http", "case": "128", "requests_per_second": 950000.0, "busy_cpus": 0.85, "cpu_us": 0.9, "client_busy_cpus": 6.0, "client_cpus": 8},
+    {"guest": "linux", "test": "http", "case": "128", "requests_per_second": 440000.0, "busy_cpus": 0.94, "cpu_us": 2.2},
+    {"guest": "base-kernel", "test": "http", "case": "512", "requests_per_second": 900000.0, "busy_cpus": 0.9, "cpu_us": 0.9},
+    {"guest": "base-kernel", "test": "http", "case": "1024", "requests_per_second": 850000.0, "busy_cpus": 0.9},
+    {"guest": "linux", "test": "http", "case": "1024", "requests_per_second": 370000.0, "busy_cpus": 0.95, "cpu_us": 2.5},
+    {"guest": "linux", "test": "http", "case": "2048", "requests_per_second": 360000.0, "busy_cpus": 0.95, "cpu_us": 2.6},
+    {"guest": "base-kernel", "test": "http", "case": "4096", "requests_per_second": 800000.0, "busy_cpus": 0.9, "cpu_us": 1.0},
+    {"guest": "linux", "test": "http", "case": "4096", "requests_per_second": 350000.0, "busy_cpus": 0.95},
+    {"guest": "base-kernel", "test": "http", "case": "8192", "busy_cpus": 0.9, "cpu_us": 1.0},
+    {"guest": "linux", "test": "http", "case": "8192", "requests_per_second": 340000.0, "busy_cpus": 0.95, "cpu_us": 2.7},
+    {"guest": "base-kernel", "test": "http", "case": "16384", "requests_per_second": 700000.0, "cpu_us": 1.0},
+    {"guest": "linux", "test": "http", "case": "16384", "requests_per_second": 330000.0, "busy_cpus": 0.95, "cpu_us": 2.8},
+    {"guest": "base-kernel", "test": "http", "case": "many", "requests_per_second": 1.0, "busy_cpus": 1.0, "cpu_us": 1.0},
+    {"guest": "base-kernel", "test": "echo", "case": "1x64", "requests_per_second": 45000.0, "busy_cpus": 0.07, "cpu_us": 1.6},
+    {"guest": "linux", "test": "echo", "case": "1x64", "requests_per_second": 46000.0, "busy_cpus": 0.24, "cpu_us": 4.8},
+    {"guest": "base-kernel", "test": "echo", "case": "8x65536", "requests_per_second": 1.0, "busy_cpus": 1.0, "cpu_us": 1.0},
+    {"guest": "base-kernel", "test": "echo", "case": "8xmany", "requests_per_second": 1.0, "busy_cpus": 1.0, "cpu_us": 1.0},
+    {"guest": "base-kernel", "test": "echo", "case": "8", "requests_per_second": 1.0, "busy_cpus": 1.0, "cpu_us": 1.0},
+    {"guest": "base-kernel", "test": "ping", "case": "200", "p50_us": 20.0}
+"#;
+
+#[test]
+fn compares_each_number_of_connections_with_the_linux_guests() {
+    let sweep = compare(&run(ROWS), "base-kernel", 64, 1);
+    assert_eq!(
+        (
+            sweep.server.as_str(),
+            sweep.client.as_str(),
+            sweep.server_cpus,
+            sweep.guest.as_str()
+        ),
+        ("c4a-standard-1", "c4a-standard-8", 1, "base-kernel")
+    );
+    let tests: Vec<&str> = sweep.tests.iter().map(|test| test.test.as_str()).collect();
+    assert_eq!(tests, ["http", "echo"]);
+    let http = &sweep.tests[0];
+    let compared: Vec<u32> = http.levels.iter().map(|level| level.connections).collect();
+    assert_eq!(compared, [1, 64, 128, 256]);
+    // Without base-kernel, without Linux, or lacking a metric on either side, a level is not compared.
+    assert_eq!(http.incomplete, [512, 1024, 2048, 4096, 8192, 16384]);
+
+    // The reference is the Linux guest serving the most, the least the one spending the least CPU time per request.
+    let one = &http.levels[0];
+    assert_eq!(
+        (one.reference.as_str(), one.least.as_str()),
+        ("linux", "linux-tuned")
+    );
+    assert_eq!(
+        (one.basis, one.multiple, one.cpu_multiple),
+        (Basis::Rate, 40000.0 / 39000.0, 4.0 / 1.75)
+    );
+    assert!(!one.reference_saturated);
+    assert_eq!(
+        (one.client_busy_cpus, one.client_cpus),
+        (Some(0.5), Some(8.0))
+    );
+
+    // A client at least 95% busy, base-kernel below saturation: the multiple is of CPU time per request.
+    let limited = &http.levels[1];
+    assert!(limited.client_limited && limited.reference_saturated);
+    assert_eq!((limited.basis, limited.multiple), (Basis::Cpu, 2.0));
+    // A client less busy is not shown to be the limit.
+    let unlimited = &http.levels[2];
+    assert!(!unlimited.client_limited);
+    assert_eq!(
+        (unlimited.basis, unlimited.multiple),
+        (Basis::Rate, 950000.0 / 440000.0)
+    );
+    // Nor is one whose base-kernel was saturated, however busy the client.
+    let saturated = &http.levels[3];
+    assert!(!saturated.client_limited);
+    assert_eq!((saturated.basis, saturated.multiple), (Basis::Rate, 2.5));
+
+    // The rate aggregate leaves out levels whose reference is under 90% busy; the CPU aggregate does not.
+    assert_eq!(http.rate_levels, 3);
+    let rate = (2.0f64 * (950000.0 / 440000.0) * 2.5).powf(1.0 / 3.0);
+    assert!((http.rate_aggregate.unwrap() - rate).abs() < 1e-12);
+    let cpu = ((4.0 / 1.75) * 2.0 * (2.2 / 0.9) * 3.0f64).powf(1.0 / 4.0);
+    assert!((http.cpu_aggregate.unwrap() - cpu).abs() < 1e-12);
+
+    // Echo of other sizes, and cases naming no size, are left out.
+    let echo = &sweep.tests[1];
+    assert_eq!(echo.levels.len(), 1);
+    assert!(echo.incomplete.is_empty());
+    assert_eq!(
+        (echo.levels[0].client_busy_cpus, echo.levels[0].client_cpus),
+        (None, None)
+    );
+    assert_eq!((echo.rate_aggregate, echo.rate_levels), (None, 0));
+}
+
+#[test]
+fn leaves_out_a_test_it_has_no_numbers_of_connections_for() {
+    let sweep = compare(
+        &run(
+            r#"{"guest": "base-kernel", "test": "echo", "case": "8x65536", "requests_per_second": 1.0}"#,
+        ),
+        "base-kernel",
+        64,
+        1,
+    );
+    assert!(sweep.tests.is_empty());
+    let incomplete = compare(
+        &run(
+            r#"{"guest": "base-kernel", "test": "http", "case": "64", "requests_per_second": 1.0}"#,
+        ),
+        "base-kernel",
+        64,
+        1,
+    );
+    assert_eq!(incomplete.tests[0].incomplete, [64]);
+    assert_eq!(
+        (
+            incomplete.tests[0].rate_aggregate,
+            incomplete.tests[0].cpu_aggregate
+        ),
+        (None, None)
+    );
+}
+
+#[test]
+fn takes_the_server_cpus_given_or_from_its_machine_type() {
+    assert_eq!(server_cpus("c4a-standard-1", None).unwrap(), 1);
+    assert_eq!(server_cpus("c4a-highcpu-8", Some(4)).unwrap(), 4);
+    let error = server_cpus("custom", None).unwrap_err().to_string();
+    assert!(
+        error.contains("custom") && error.contains("--server-cpus"),
+        "{error}"
+    );
+}
+
+#[test]
+fn shows_each_level_and_both_aggregates() {
+    let rows = r#"
+        {"guest": "base-kernel", "test": "http", "case": "64", "requests_per_second": 900000.0, "busy_cpus": 0.83, "cpu_us": 1.0, "client_busy_cpus": 7.8, "client_cpus": 8},
+        {"guest": "linux", "test": "http", "case": "64", "requests_per_second": 450000.0, "busy_cpus": 0.94, "cpu_us": 2.0},
+        {"guest": "base-kernel", "test": "http", "case": "128", "requests_per_second": 950000.0},
+        {"guest": "base-kernel", "test": "echo", "case": "1x64", "requests_per_second": 45000.0, "busy_cpus": 0.07, "cpu_us": 1.6},
+        {"guest": "linux", "test": "echo", "case": "1x64", "requests_per_second": 46000.0, "busy_cpus": 0.24, "cpu_us": 4.8}
+    "#;
+    let text = compare(&run(rows), "base-kernel", 64, 1).to_string();
+    assert_eq!(
+        text,
+        "base-kernel against Linux: c4a-standard-1 server of 1 CPU, c4a-standard-8 client; medians of each guest's rounds\n\
+         http\n\
+         \x20 connections  requests/s CPU µs  busy client  reference   requests/s  busy  least CPU   CPU µs  multiple by   counts CPU ×\n\
+         \x20          64      900000   1.00  0.83   7.80  linux           450000  0.94  linux         2.00      2.00 CPU  yes     2.00\n\
+         \x20 rate aggregate: 2.00x, the geometric mean over the 1 of 1 levels whose Linux reference is at least 90% busy\n\
+         \x20 CPU aggregate: 2.00x, the geometric mean over all 1 levels\n\
+         \x20 not compared, lacking a guest or a metric: 128 connections\n\
+         echo\n\
+         \x20 connections  requests/s CPU µs  busy client  reference   requests/s  busy  least CPU   CPU µs  multiple by   counts CPU ×\n\
+         \x20           1       45000   1.60  0.07      -  linux            46000  0.24  linux         4.80      0.98 rate no      3.00\n\
+         \x20 rate aggregate: none, the geometric mean over the 0 of 1 levels whose Linux reference is at least 90% busy\n\
+         \x20 CPU aggregate: 3.00x, the geometric mean over all 1 levels\n"
+    );
+    let two = compare(&run(rows), "base-kernel", 64, 2).to_string();
+    assert!(
+        two.starts_with("base-kernel against Linux: c4a-standard-1 server of 2 CPUs,"),
+        "{two}"
+    );
+}
