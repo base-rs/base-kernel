@@ -224,8 +224,10 @@ dependencies = [
  "base-scheduler-conformance",
  "base-scheduler-iouring",
  "base-scheduler-native",
+ "base-scheduler-tokio",
  "futures-lite",
  "libc",
+ "tokio",
 ]
 
 [[package]]
@@ -374,6 +376,22 @@ dependencies = [
 name = "base-scheduler-timers"
 version = "0.9.1"
 source = "git+https://github.com/base-rs/base-scheduler?branch=main#eeb2f242b5da284cfb22bd1f041756dc6b855ea3"
+
+[[package]]
+name = "base-scheduler-tokio"
+version = "0.9.1"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#eeb2f242b5da284cfb22bd1f041756dc6b855ea3"
+dependencies = [
+ "async-io",
+ "base-scheduler",
+ "event-listener",
+ "futures-channel",
+ "libc",
+ "signal-hook",
+ "socket2",
+ "tokio",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "base-security"
@@ -931,6 +949,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mio"
+version = "1.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
+dependencies = [
+ "libc",
+ "wasi",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1338,6 +1367,19 @@ checksum = "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a"
 dependencies = [
  "displaydoc",
  "zerovec",
+]
+
+[[package]]
+name = "tokio"
+version = "1.55.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
+dependencies = [
+ "libc",
+ "mio",
+ "pin-project-lite",
+ "socket2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]

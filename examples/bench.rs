@@ -4,11 +4,11 @@
 //! Echo and HTTP benchmark servers, written once against the scheduler capabilities, for comparing guests:
 //!
 //! - Our kernel: `NativeScheduler<KernelSelector>`, booted directly. The Hermit proof of concept ran here as `NativeScheduler<HermitSelector>`; see `context/hermit.md`.
-//! - Linux: `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs. As process 1 it mounts `/dev`, loads the virtio network driver and configures the interface itself.
+//! - Linux: `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs, where as process 1 it mounts `/dev`, loads the virtio network driver and configures the interface itself, or as a program; or, given `--tokio`, `TokioScheduler` over a multi-threaded Tokio runtime of a worker a CPU, so that the same server measures Tokio too.
 //!
-//! Arguments: `echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
+//! Arguments: `[--tokio] echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
-//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. Without the profiler, they answer 404.
+//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. On Linux, the same two requests run `perf`, as root, sampling every CPU, kernel and program alike, and the stop answers with `perf report`'s flat profile instead, already named, or 409 where perf is missing or not running. Without either profiler, they answer 404.
 
 // The shared code serves the Linux guest and ours; on the host, this example builds to a message.
 #![cfg_attr(
@@ -44,9 +44,12 @@ struct Arguments {
     servers: Vec<(Mode, u16)>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     address: Option<String>,
+    /// On Linux, Tokio's runtime in place of Native's, from `--tokio` before the mode.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    tokio: bool,
 }
 
-/// Parse the arguments that follow the mode, wherever the boot loader places the mode among the program's arguments.
+/// Parse the mode and the arguments that follow it, wherever the boot loader places the mode among the program's arguments, and `--tokio` before it.
 fn arguments() -> io::Result<Arguments> {
     let arguments: Vec<String> = std::env::args().collect();
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_owned());
@@ -73,6 +76,9 @@ fn arguments() -> io::Result<Arguments> {
     Ok(Arguments {
         servers,
         address: arguments.get(start + 2).cloned(),
+        tokio: arguments[..start]
+            .iter()
+            .any(|argument| argument == "--tokio"),
     })
 }
 
@@ -251,8 +257,96 @@ fn profile(request: &[u8]) -> (&'static str, String) {
     ("200 OK", body)
 }
 
+/// On Linux, Linux's own profiler, run as root: `GET /profile/start?rate=N` begins `perf record`, sampling every CPU, kernel and user, N times a second, and `GET /profile/stop` ends it and answers with `perf report`'s flat profile, each function's share of the samples, already named, kernel and program alike; 409 where perf is missing or not running.
+#[cfg(target_os = "linux")]
+fn profile(request: &[u8]) -> (&'static str, String) {
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+    static RECORDING: Mutex<Option<Child>> = Mutex::new(None);
+    const DATA: &str = "/tmp/bench-perf.data";
+    let line = std::str::from_utf8(request)
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let path = line.split(' ').nth(1).unwrap_or("");
+    let failed = |error: String| ("409 Conflict", format!("{error}\n"));
+    let mut recording = RECORDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(query) = path.strip_prefix("/profile/start") {
+        let rate: u32 = query
+            .strip_prefix("?rate=")
+            .and_then(|rate| rate.parse().ok())
+            .unwrap_or(1000);
+        if recording.is_some() {
+            return failed(String::from("a profile is already running"));
+        }
+        let started = Command::new("perf")
+            .args(["record", "--all-cpus", "--freq"])
+            .arg(rate.to_string())
+            .args(["--quiet", "--output", DATA])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return match started {
+            Ok(mut child) => {
+                // perf opens its events after it starts: a moment, so that the measurement's first samples are taken; and one that has already ended, finding no counter to sample, say, has not started.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if let Ok(Some(status)) = child.try_wait() {
+                    return failed(format!("perf ended at once: {status}"));
+                }
+                *recording = Some(child);
+                ("200 OK", format!("started at {rate} samples a second\n"))
+            }
+            Err(error) => failed(format!("perf could not start: {error}")),
+        };
+    }
+    if path != "/profile/stop" {
+        return ("404 Not Found", String::from("no such profile request\n"));
+    }
+    let Some(mut child) = recording.take() else {
+        return failed(String::from("no profile is running"));
+    };
+    // SIGINT, on which perf writes what it recorded and exits, by a handler of its own, which it installs even where this program was started with SIGINT ignored, as a background job of a script is.
+    // SAFETY: `kill` with a child's process ID, which `wait` has not yet reaped.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    if let Err(error) = child.wait() {
+        return failed(format!("perf did not end: {error}"));
+    }
+    let report = Command::new("perf")
+        .args([
+            "report",
+            "--input",
+            DATA,
+            "--stdio",
+            "--no-children",
+            "--sort",
+            "dso,sym",
+            "--percent-limit",
+            "0.05",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match report {
+        // Without the columns' rules and padding, which run to the widest symbol's width.
+        Ok(output) if output.status.success() => (
+            "200 OK",
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| !line.starts_with("# ."))
+                .map(|line| format!("{}\n", line.trim_end()))
+                .collect(),
+        ),
+        Ok(output) => failed(format!("perf report failed: {}", output.status)),
+        Err(error) => failed(format!("perf report could not start: {error}")),
+    }
+}
+
 /// Without the profiler, there is none to begin or end.
-#[cfg(not(all(target_os = "hermit", feature = "profiler")))]
+#[cfg(not(any(target_os = "linux", all(target_os = "hermit", feature = "profiler"))))]
 fn profile(_request: &[u8]) -> (&'static str, String) {
     (
         "404 Not Found",
@@ -381,6 +475,17 @@ fn main() -> io::Result<()> {
         linux_init::setup(address)?;
     }
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    if arguments.tokio {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()?;
+        let scheduler = Arc::new(base_scheduler_tokio::TokioScheduler::new(
+            runtime.handle().clone(),
+        ));
+        println!("bench: {workers} workers over Tokio");
+        return runtime.block_on(serve_all(scheduler, arguments.servers));
+    }
     let (selector, drivers) = IoUringSelector::with_workers(
         IoUringOptions {
             request_count_limit: 1024,
