@@ -1762,3 +1762,47 @@ fn grows_buffers_for_fast_connections_within_a_budget() {
         assert_eq!(stack.tcp.granted(), (0, 0));
     }
 }
+
+#[test]
+fn advances_the_reader_epoch_whenever_readers_are_taken() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    let epoch = stack.tcp_reader_epoch(server).unwrap();
+    assert!(
+        Arc::ptr_eq(&epoch, &stack.tcp_reader_epoch(server).unwrap()),
+        "made once"
+    );
+    let advanced = || epoch.load(Ordering::SeqCst);
+    // Data with no reader waiting leaves it.
+    stack.tcp_write(client, &[b"a"], 0, &mut frames).unwrap();
+    effects(&mut stack);
+    assert_eq!(advanced(), 0);
+    assert_eq!(read(&mut stack, server, 8).unwrap(), b"a");
+    // A reader woken by data advances it.
+    let (woken, reader) = waker();
+    stack.tcp_wait_readable(server, &reader, None).unwrap();
+    stack.tcp_write(client, &[b"b"], 0, &mut frames).unwrap();
+    assert_eq!(advanced(), 1);
+    effects(&mut stack).0.into_iter().for_each(Waker::wake);
+    assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+    assert_eq!(read(&mut stack, server, 8).unwrap(), b"b");
+    // Forgetting a reader's registration does not, nor does waking a writer alone.
+    let registration = stack.tcp_wait_readable(server, &reader, None).unwrap();
+    stack.tcp_forget_waiter(server, registration);
+    stack.tcp_wait_writable(server, &reader, None).unwrap();
+    assert_eq!(stack.take_all_waiters().len(), 1);
+    assert_eq!(advanced(), 1);
+    // Waking every waiter does, with a reader among them.
+    stack.tcp_wait_readable(server, &reader, None).unwrap();
+    assert_eq!(stack.take_all_waiters().len(), 1);
+    assert_eq!(advanced(), 2);
+    // So does closing the socket.
+    stack.tcp_wait_readable(server, &reader, None).unwrap();
+    stack.tcp_close(server, 0, &mut frames).unwrap();
+    assert_eq!(advanced(), 3);
+    assert_eq!(
+        stack.tcp_reader_epoch(server).map(drop),
+        Err(Error::InvalidSocket)
+    );
+}

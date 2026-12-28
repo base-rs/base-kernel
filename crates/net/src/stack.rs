@@ -957,6 +957,14 @@ impl Stack {
         self.tcp.wait_writable(id, waker, previous)
     }
 
+    /// The socket's reader epoch (`TcpSockets::reader_epoch`).
+    pub fn tcp_reader_epoch(
+        &mut self,
+        id: tcp::SocketId,
+    ) -> Result<alloc::sync::Arc<core::sync::atomic::AtomicU32>, Error> {
+        self.tcp.reader_epoch(id)
+    }
+
     pub fn tcp_forget_waiter(&mut self, id: tcp::SocketId, registration: tcp::Registration) {
         self.tcp.forget_waiter(id, registration);
     }

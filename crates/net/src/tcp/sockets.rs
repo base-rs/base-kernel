@@ -17,6 +17,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::net::{IpAddr, Ipv6Addr, SocketAddr};
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Waker;
 
 /// The ports from which unbound sockets that connect take one: IANA's dynamic range (RFC 6335), as for UDP.
@@ -113,6 +114,8 @@ struct Socket {
     settings: Settings,
     readers: Vec<Waiter>,
     writers: Vec<Waiter>,
+    /// Counts the times its readers were taken, to be woken or dropped, once a reader has asked for it (`reader_epoch`): so that a reader that registered may see, without the stack, that its registration is still there, unwoken.
+    reader_epoch: Option<Arc<AtomicU32>>,
     /// Owned output, and how much of the first has been copied already.
     submissions: VecDeque<Owner>,
     submitted: usize,
@@ -143,6 +146,7 @@ impl Socket {
             settings: Settings::default(),
             readers: Vec::new(),
             writers: Vec::new(),
+            reader_epoch: None,
             submissions: VecDeque::new(),
             submitted: 0,
             closing: false,
@@ -407,6 +411,19 @@ fn wakers_of(waiters: &mut Vec<Waiter>) -> impl Iterator<Item = Waker> + '_ {
     waiters.drain(..).map(|waiter| waiter.waker)
 }
 
+/// The wakers of the socket's readers, taken from them, its reader epoch advanced first if it has one, and it has readers. Only the stack's holder writes it, so a load and a store advance it, rather than an atomic increment; the store releases it to readers that look without the stack, who, if they miss it, are woken.
+fn readers_of(socket: &mut Socket) -> impl Iterator<Item = Waker> + '_ {
+    if !socket.readers.is_empty()
+        && let Some(epoch) = &socket.reader_epoch
+    {
+        epoch.store(
+            epoch.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Release,
+        );
+    }
+    wakers_of(&mut socket.readers)
+}
+
 /// Have `waker` wake the operation of registration `previous` among `waiters`, if it is still there, cloned only if it wakes another task than the one it had; or else a new registration, numbered from `next`, the operation's wait in the other direction, among `others`, forgotten, as it now waits in this one.
 fn register(
     waiters: &mut Vec<Waiter>,
@@ -488,9 +505,8 @@ impl TcpSockets {
             connection.discard_sending(&mut self.held);
             connection.take_released(&mut self.released);
         }
+        self.wakers.extend(readers_of(&mut socket));
         self.released.extend(socket.submissions);
-        self.wakers
-            .extend(socket.readers.into_iter().map(|waiter| waiter.waker));
         self.wakers
             .extend(socket.writers.into_iter().map(|waiter| waiter.waker));
         slot.generation = slot.generation.wrapping_add(1);
@@ -926,6 +942,15 @@ impl TcpSockets {
         ))
     }
 
+    /// The socket's reader epoch, made if it has none: it advances whenever the socket's readers are taken, to be woken or, as the socket is closed or released, dropped. A reader that registered, and read the epoch then, holding the stack, finds it unchanged later only while its registration is still there, unwoken, and so may wait on without the stack. Forgetting a registration (`forget_waiter`) does not advance it.
+    pub fn reader_epoch(&mut self, id: SocketId) -> Result<Arc<AtomicU32>, Error> {
+        let socket = find_mut(&mut self.slots, id)?;
+        Ok(socket
+            .reader_epoch
+            .get_or_insert_with(|| Arc::new(AtomicU32::new(0)))
+            .clone())
+    }
+
     /// Forget the wait `registration` of an operation that has been abandoned.
     pub fn forget_waiter(&mut self, id: SocketId, registration: Registration) {
         if let Ok(socket) = find_mut(&mut self.slots, id) {
@@ -952,7 +977,7 @@ impl TcpSockets {
             .iter_mut()
             .filter_map(|slot| slot.socket.as_mut())
         {
-            wakers.extend(wakers_of(&mut socket.readers));
+            wakers.extend(readers_of(socket));
             wakers.extend(wakers_of(&mut socket.writers));
         }
         wakers
@@ -983,7 +1008,7 @@ impl TcpSockets {
             }
         };
         if readable {
-            self.wakers.extend(wakers_of(&mut socket.readers));
+            self.wakers.extend(readers_of(socket));
         }
         if writable {
             self.wakers.extend(wakers_of(&mut socket.writers));
@@ -1002,7 +1027,7 @@ impl TcpSockets {
         let socket = find_mut(&mut self.slots, id)?;
         socket.open = false;
         let bound = socket.bound.take();
-        self.wakers.extend(wakers_of(&mut socket.readers));
+        self.wakers.extend(readers_of(socket));
         self.wakers.extend(wakers_of(&mut socket.writers));
         if let Some(bound) = bound
             && let Some(indices) = self.by_port.get_mut(&bound.port())

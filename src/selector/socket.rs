@@ -19,8 +19,9 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6};
 use std::ops::ControlFlow;
 use std::pin::pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 
 /// A socket in the kernel's network, closed when dropped: closing a TCP connection lets it finish on its own.
 pub struct KernelSocket {
@@ -286,9 +287,27 @@ pub(crate) fn unspecified(ipv6: bool) -> SocketAddr {
 }
 
 /// A pending TCP operation's wait on a socket, by its registration (`tcp::Registration`), which it keeps through polls, and forgets if the operation is dropped before it completes, so that abandoned and cancelled operations leave nothing behind: its own wait alone, neither its task's others nor, as a waker's address may be another's by then, any other task's.
+///
+/// A reader's, made by `keeping`, outlives its reads instead: a read that empties the socket registers for the next in the same hold of the stack (`Attempt::DoneKeeping`), and the reader forgets it when it is dropped, so that a read abandoned between leaves its registration to be woken once, harmlessly, or taken by the next.
 pub(crate) struct Waiting {
     located: Located,
     registration: Option<tcp::Registration>,
+    /// For a reader's: the socket's reader epoch, once read, and, while its registration is a reader's, the epoch as it was then and the waker it registered.
+    keeping: Option<Keeping>,
+}
+
+#[derive(Default)]
+struct Keeping {
+    epoch: Option<Arc<AtomicU32>>,
+    registered: Option<(u32, (usize, usize))>,
+}
+
+/// What identifies a waker's task, as `Waker::will_wake` compares them, without cloning it.
+fn identity(waker: &Waker) -> (usize, usize) {
+    (
+        waker.data() as usize,
+        std::ptr::from_ref(waker.vtable()) as usize,
+    )
 }
 
 impl Waiting {
@@ -296,6 +315,15 @@ impl Waiting {
         Self {
             located,
             registration: None,
+            keeping: None,
+        }
+    }
+
+    /// A reader's, which it keeps between its reads.
+    pub(crate) fn keeping(located: Located) -> Self {
+        Self {
+            keeping: Some(Keeping::default()),
+            ..Self::new(located)
         }
     }
 
@@ -304,20 +332,45 @@ impl Waiting {
         self.registration.filter(|_| self.located == located)
     }
 
+    /// Whether the operation, polled by `waker`, may wait on without the stack: it is a reader's, registered as a reader on the socket at `located`, for the same task, and the socket's readers have not been taken since, to be woken or dropped, so that its registration is still there to wake it. If the epoch advances after it is read here, the registration's waker is being woken, and the operation is polled again.
+    pub(crate) fn unchanged(&self, located: Located, waker: &Waker) -> bool {
+        match &self.keeping {
+            Some(Keeping {
+                epoch: Some(epoch),
+                registered: Some((seen, registered)),
+            }) => {
+                self.registration.is_some()
+                    && self.located == located
+                    && *registered == identity(waker)
+                    && epoch.load(Ordering::Acquire) == *seen
+            }
+            _ => false,
+        }
+    }
+
     /// Record that the operation waits by `registration` on the socket at `located`, forgetting any wait elsewhere first, from before the socket moved.
     pub(crate) fn set(&mut self, located: Located, registration: tcp::Registration) {
         if self.located != located {
             self.forget();
             self.located = located;
+            if let Some(keeping) = &mut self.keeping {
+                *keeping = Keeping::default();
+            }
         }
         self.registration = Some(registration);
     }
 
     pub(crate) fn clear(&mut self) {
         self.registration = None;
+        if let Some(keeping) = &mut self.keeping {
+            keeping.registered = None;
+        }
     }
 
     fn forget(&mut self) {
+        if let Some(keeping) = &mut self.keeping {
+            keeping.registered = None;
+        }
         if let Some(registration) = self.registration.take() {
             let (shard, id) = self.located;
             network::with(shard, |network| {
@@ -336,6 +389,8 @@ impl Drop for Waiting {
 /// What a TCP operation attempt found.
 pub(crate) enum Attempt<T> {
     Done(OperationResult<T>),
+    /// Done, and the socket is not readable: for a reader's `Waiting`, register for its next read now, in the same hold of the stack, rather than in another as that read begins.
+    DoneKeeping(OperationResult<T>),
     /// Wait for the socket to become readable.
     Readable,
     /// Wait for it to become writable, flushed, or connected.
@@ -347,44 +402,110 @@ pub(crate) async fn wait_for<T>(
     selector: &Core,
     place: &Place,
     cancellation: &Cancellation,
+    attempt: impl FnMut(&mut network::Shard, tcp::SocketId) -> Attempt<T>,
+) -> OperationResult<T> {
+    let mut waiting = Waiting::new(place.get());
+    wait_with(selector, place, cancellation, &mut waiting, attempt).await
+}
+
+/// As `wait_for`, by `waiting`, which may be a reader's that it keeps between reads (`Waiting::keeping`): then, while its registration is unchanged, a poll waits on without taking the stack.
+pub(crate) async fn wait_with<T>(
+    selector: &Core,
+    place: &Place,
+    cancellation: &Cancellation,
+    waiting: &mut Waiting,
     mut attempt: impl FnMut(&mut network::Shard, tcp::SocketId) -> Attempt<T>,
 ) -> OperationResult<T> {
     let watched = !cancellation.is_never();
     let mut cancelled = pin!(cancellation.cancelled());
-    let mut waiting = Waiting::new(place.get());
     poll_fn(|context| {
         if let Err(error) = selector.check_open() {
             return Poll::Ready(Err(error.into()));
         }
         let located @ (shard, id) = place.get();
-        let previous = waiting.at(located);
-        let outcome = network::with(shard, |network| {
-            let outcome = attempt(network, id);
-            let stack = network.stack();
-            let registered = match outcome {
-                Attempt::Done(result) => {
-                    // Its wait, if not yet woken, goes with it, so that the socket keeps no waker for it.
-                    if let Some(registration) = previous {
-                        stack.tcp_forget_waiter(id, registration);
+        if !waiting.unchanged(located, context.waker()) {
+            let previous = waiting.at(located);
+            let keeps = waiting.keeping.is_some();
+            // Borrowed, not cloned, so that a poll costs no count of the epoch's references; the socket's here, not one's it was before it moved.
+            let epoch = waiting
+                .keeping
+                .as_ref()
+                .filter(|_| waiting.located == located)
+                .and_then(|keeping| keeping.epoch.as_ref());
+            let outcome = network::with(shard, |network| {
+                let outcome = attempt(network, id);
+                let stack = network.stack();
+                let (registered, reading, done) = match outcome {
+                    Attempt::Done(result) => {
+                        // Its wait, if not yet woken, goes with it, so that the socket keeps no waker for it.
+                        if let Some(registration) = previous {
+                            stack.tcp_forget_waiter(id, registration);
+                        }
+                        return Err(result);
                     }
-                    return Err(result);
+                    Attempt::DoneKeeping(result) if keeps => (
+                        stack.tcp_wait_readable(id, context.waker(), previous),
+                        true,
+                        Some(result),
+                    ),
+                    Attempt::DoneKeeping(result) => {
+                        if let Some(registration) = previous {
+                            stack.tcp_forget_waiter(id, registration);
+                        }
+                        return Err(result);
+                    }
+                    Attempt::Readable => (
+                        stack.tcp_wait_readable(id, context.waker(), previous),
+                        true,
+                        None,
+                    ),
+                    Attempt::Writable => (
+                        stack.tcp_wait_writable(id, context.waker(), previous),
+                        false,
+                        None,
+                    ),
+                };
+                let registration = match registered {
+                    Ok(registration) => registration,
+                    // A read that is done stands, whether or not the next could register.
+                    Err(error) => return Err(done.unwrap_or_else(|| Err(io_error(error).into()))),
+                };
+                // `close` marks the selector closed before waking waiters under the lock: look again while holding it, so that a close since the check above is not missed.
+                if let Err(error) = selector.check_open() {
+                    stack.tcp_forget_waiter(id, registration);
+                    return Err(done.unwrap_or_else(|| Err(error.into())));
                 }
-                Attempt::Readable => stack.tcp_wait_readable(id, context.waker(), previous),
-                Attempt::Writable => stack.tcp_wait_writable(id, context.waker(), previous),
-            };
-            let registration = registered.map_err(|error| Err(io_error(error).into()))?;
-            // `close` marks the selector closed before waking waiters under the lock: look again while holding it, so that a close since the check above is not missed.
-            if let Err(error) = selector.check_open() {
-                stack.tcp_forget_waiter(id, registration);
-                return Err(Err(error.into()));
-            }
-            Ok(registration)
-        });
-        match outcome {
-            Ok(registration) => waiting.set(located, registration),
-            Err(result) => {
-                waiting.clear();
-                return Poll::Ready(result);
+                // A reader's: the epoch, as its registration leaves it, read while holding the stack, which alone advances it; the epoch itself fetched only the first time.
+                let seen = match (keeps && reading, epoch) {
+                    (false, _) => None,
+                    (true, Some(epoch)) => Some((None, epoch.load(Ordering::Relaxed))),
+                    (true, None) => stack.tcp_reader_epoch(id).ok().map(|epoch| {
+                        let seen = epoch.load(Ordering::Relaxed);
+                        (Some(epoch), seen)
+                    }),
+                };
+                Ok((registration, seen, done))
+            });
+            match outcome {
+                Ok((registration, seen, done)) => {
+                    waiting.set(located, registration);
+                    if let Some(keeping) = &mut waiting.keeping {
+                        keeping.registered = None;
+                        if let Some((fetched, seen)) = seen {
+                            if fetched.is_some() {
+                                keeping.epoch = fetched;
+                            }
+                            keeping.registered = Some((seen, identity(context.waker())));
+                        }
+                    }
+                    if let Some(result) = done {
+                        return Poll::Ready(result);
+                    }
+                }
+                Err(result) => {
+                    waiting.clear();
+                    return Poll::Ready(result);
+                }
             }
         }
         if watched
