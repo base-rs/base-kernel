@@ -34,21 +34,21 @@ In December 2026, on a c4a-standard-1 server driven from a c4a-standard-8 client
 
 base-kernel did not saturate. The client probably limited it first: it delivers about 900,000 HTTP requests and 740,000 echoes a second. By CPU time per request (0.99 µs against 2.07 for HTTP, and 0.97 against 2.10 for echo), base-kernel could serve 2.1 and 2.2 times as many.
 
-So whether the twofold requirement is met today depends on the first decision below. On the measured rate alone, it is not.
+So the twofold requirement is not met today on measured rates, which decide until the first decision below is made.
 
 ## Scope
 
 - **Reference workloads:**
   - `http 64`: HTTP/1.1 "Hello, world!" responses over 64 kept-alive connections, from oha.
   - `echo 64x64`: 64-byte messages echoed over 64 connections, from base-scheduler's echo benchmark client.
-- **Machine:** Google Cloud Axion. The server is a c4a-standard-1, where Linux comes close to saturating, and the client is a c4a-standard-8, in one compact placement. It is the one configuration measured so far; whether the requirement applies to others is decision 7.
+- **Machine:** Google Cloud Axion. The server is a c4a-standard-1, where Linux comes close to saturating, and the client is a c4a-standard-8, in one compact placement. It is the one configuration measured where Linux comes close to saturating; whether the requirement applies to others is decision 7.
 - **Linux guests**, the same program on the same Debian 13 image:
   - `linux`: Native over io_uring.
   - `linux-tokio`: base-scheduler's Tokio adapter over Tokio's multi-threaded runtime, with one worker per CPU.
   - `linux-tuned`: Native over io_uring, with `mitigations=off` and busy polling on (`net.core.busy_poll` and `net.core.busy_read` at 50 µs).
 - **Builds:** both kernels' programs are built alike: release profile, fat LTO, one codegen unit, and on aarch64, the Large System Extensions' atomics and RCpc loads (`+lse,+rcpc`).
 - **Not yet in scope:**
-  - x86 machine types, until both kernels are profiled there;
+  - x86 machine types, until both kernels are measured at saturation and profiled there;
   - Firecracker, Cloud Hypervisor and local QEMU, whose host paths limit both guests;
   - other clouds.
 
