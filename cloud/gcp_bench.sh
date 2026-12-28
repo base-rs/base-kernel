@@ -491,7 +491,7 @@ for line in open(sys.argv[1]):
         if test == "echo":
             row["megabytes_per_second"] = row["requests_per_second"] * int(case.split("x")[1]) / 1e6
     except (ValueError, KeyError, TypeError, IndexError):
-        fields = line.split(" ", 5)
+        fields = line.rstrip("\n").split(" ", 5)
         row = {"round": fields[1] if len(fields) > 1 else "?", "guest": fields[2] if len(fields) > 2 else "?",
                "test": fields[3] if len(fields) > 3 else "?", "case": fields[4] if len(fields) > 4 else "?",
                "error": line.strip()[:200]}

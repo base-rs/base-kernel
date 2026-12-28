@@ -195,7 +195,7 @@ impl fmt::Display for Summary {
             self.server, self.client
         );
         for measurement in &self.measurements {
-            // The columns any guest has, so that each guest's line lines up with the others'.
+            // The columns any guest has, so that every guest's line has the same columns, a guest's missing ones as `-`.
             let columns: Vec<Metric> = Metric::ALL
                 .into_iter()
                 .filter(|metric| {

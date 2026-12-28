@@ -17,7 +17,7 @@ use std::path::PathBuf;
 pub fn medians(
     context: &mut Context,
     #[bake(
-        help = "The run's results, `target/cloud/gcp-bench/NAME.json` of the target directory it was built in, relative to the project root."
+        help = "The run's results, `cloud/gcp-bench/NAME.json` in the target directory it was built with, relative to the project root, as `cloud/gcp_bench.sh` names it when it finishes."
     )]
     results: PathBuf,
     #[bake(help = "Summarize only this test, such as `http` or `echo`; repeat for more than one.")]
