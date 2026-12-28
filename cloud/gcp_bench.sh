@@ -513,7 +513,7 @@ for row in rows:
     print(f"{head} {rate} {megabytes} {row['p50_us']:9.0f} {row['p99_us']:9.0f}{cpu}")
 sys.exit(1 if not rows or any("error" in row for row in rows) else 0)
 EOF
-echo "cloud/gcp_bench.sh: results in $results/$name.json" >&2
+echo "cloud/gcp_bench.sh: results in $results/$name.json; each guest's medians by \`cargo bake cloud:benchmark:medians $results/$name.json\`" >&2
 # Each profile, as the client said it, named with its guest's ELF.
 if [ -n "$profile" ]; then
 	cp "$directory/bench.elf" "$results/$name.elf"
