@@ -4,6 +4,7 @@
 //! Futexes: threads waiting for a 32-bit word to change, kept in a table of locked buckets hashed by address.
 
 use super::{Thread, current, scheduler};
+use crate::padded::Padded;
 use crate::time;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -18,7 +19,10 @@ struct Waiter {
 
 const BUCKETS: usize = 64;
 
-static TABLE: [Mutex<Vec<Waiter>>; BUCKETS] = [const { Mutex::new(Vec::new()) }; BUCKETS];
+/// Each bucket's lock on lines of its own, so that the waits and wakes of futexes in different buckets, which other CPUs make, do not take each other's lines, as four buckets to each 128 bytes did. The waiters' lists, allocated as they grow, are not padded.
+#[used]
+static TABLE: [Padded<Mutex<Vec<Waiter>>>; BUCKETS] =
+    [const { Padded(Mutex::new(Vec::new())) }; BUCKETS];
 
 fn bucket(address: usize) -> &'static Mutex<Vec<Waiter>> {
     // Fibonacci hashing of the word index.

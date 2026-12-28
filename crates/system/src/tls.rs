@@ -6,6 +6,7 @@
 //! On x86_64 (variant II), a thread's TLS block lies immediately below its thread pointer, which the FS base holds, and the thread pointer addresses a control block whose first word points to itself. On aarch64 (variant I), the thread pointer, `TPIDR_EL0`, addresses a control block of 16 bytes, and the TLS block follows it, at the next multiple of its alignment. Either way, the block starts as a copy of the image's TLS template: its initialized data, then zeros.
 
 use crate::memory;
+use crate::padded::LINE;
 use core::alloc::Layout;
 use core::ptr;
 
@@ -106,7 +107,7 @@ pub unsafe fn init() {
     }
 }
 
-/// A thread's TLS block and control block.
+/// A thread's TLS block and control block, in an allocation aligned to `padded::LINE` and a multiple of it in size: its thread writes it at every turn of a scheduler, such as base-scheduler's borrows of its worker's context, so that its lines hold no other allocation, such as another thread's `Thread`, which other CPUs write to wake it; the allocator's tag for it, in the line after, is written only when a neighbor is freed.
 pub struct ThreadLocals {
     allocation: *mut u8,
     layout: Layout,
@@ -127,9 +128,11 @@ impl ThreadLocals {
         // The linker addresses thread-locals at the thread pointer minus the template's size rounded up to the template's own alignment, so the block must lie exactly there.
         let block_size = template.memory_size.next_multiple_of(template.align);
         // The control block holds the self pointer; a second word is reserved. The thread pointer is also kept 16-byte aligned.
-        let layout =
-            Layout::from_size_align(block_size.next_multiple_of(16) + 16, template.align.max(16))
-                .ok()?;
+        let layout = Layout::from_size_align(
+            (block_size.next_multiple_of(16) + 16).next_multiple_of(LINE),
+            template.align.max(LINE),
+        )
+        .ok()?;
         let allocation = memory::allocate(layout);
         if allocation.is_null() {
             return None;
@@ -168,8 +171,11 @@ impl ThreadLocals {
             align: 1,
         });
         let offset = 16usize.next_multiple_of(template.align);
-        let layout =
-            Layout::from_size_align(offset + template.memory_size, template.align.max(16)).ok()?;
+        let layout = Layout::from_size_align(
+            (offset + template.memory_size).next_multiple_of(LINE),
+            template.align.max(LINE),
+        )
+        .ok()?;
         let allocation = memory::allocate(layout);
         if allocation.is_null() {
             return None;

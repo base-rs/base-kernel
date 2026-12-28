@@ -6,6 +6,7 @@
 //! A thread stays on the CPU it was placed on and runs only when the thread before it there blocks, so work that must not wait behind a busy or stalled thread, such as an executor's stall monitor, cannot have a thread of its own. Each CPU has a service thread instead, which its idle loop makes ready when it claims a service that is due. Any idle CPU claims a service that is due as it looks for work. One that polls for work looks again within a poll (`scheduler::POLL_NANOSECONDS`), and needs no wake for a deadline: so a service may be called up to a poll after its deadline. One about to wait longer, halted or in MWAIT, while a service is pending, takes the watch (`WATCHER`) if no CPU has it, and waits for the earliest deadline of the services not running (`EARLIEST`) as for a timer, so that the others do not all wake for it. A CPU that gives the watch up, to run a thread other than its own service thread or because that thread is blocked inside a call, hands it on to a CPU halted or waiting in MWAIT, if one is, while a service is pending, and so does a CPU poked to take it that runs a thread instead (`Slot::owes`). A CPU that claims a service runs its service thread next, ahead of any thread made ready there meanwhile. So, while any CPU is idle, a service waits at most a poll past its deadline, unless every idle CPU is blocked in a call of a service, or the watcher's CPU runs its own service thread's call.
 
 use super::{Thread, scheduler};
+use crate::padded::Padded;
 use crate::{arch, cpu};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -70,18 +71,6 @@ struct Entry {
 }
 
 static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-/// A value on a cache line of its own, so that writes to its neighbors cost its readers no miss. A static of it must be `#[used]`, which has LLVM treat the whole static as referenced: otherwise LLVM, which sees only its field accessed, may split the static into the field alone, dropping the padding, and the linker places other statics beside it.
-#[repr(align(128))]
-struct Padded<T>(T);
-
-impl<T> core::ops::Deref for Padded<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
 /// The earliest deadline among the services not running, `u64::MAX` for none: stored under `ENTRIES`, then the watcher, or an idle CPU, poked, so that an idle loop that stores its CPU's idle state before loading this either sees it, or is seen.
 #[used]
 static EARLIEST: Padded<AtomicU64> = Padded(AtomicU64::new(u64::MAX));
