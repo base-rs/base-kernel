@@ -9,7 +9,7 @@ mod sweep;
 
 use medians::{Summary, summarize};
 use run::Run;
-use sweep::Sweep;
+use sweep::{Offered, Sweep};
 
 use bake::{Context, Result};
 use std::path::PathBuf;
@@ -33,7 +33,7 @@ pub fn medians(
     Ok(summarize(&run, &test, &case))
 }
 
-/// Compare base-kernel with Linux at each number of connections of a concurrency sweep, HTTP and 64-byte echo, and over the sweep: the geometric mean of the multiples where the Linux reference is at least 90% busy, and of the CPU time ratios at every number.
+/// Compare base-kernel with Linux at each number of connections of a concurrency sweep, HTTP and 64-byte echo: at equal load, by CPU time per request where `--offered` offered each guest the same rate, with the least multiple and their geometric mean; and unpaced, with the geometric mean of the multiples where the Linux reference is at least 90% busy, and of the CPU time ratios at every number.
 #[bake::task(text)]
 pub fn sweep(
     context: &mut Context,
@@ -49,6 +49,29 @@ pub fn sweep(
     let run = Run::read(&context.root().join(results))?;
     let server_cpus = sweep::server_cpus(&run.server, server_cpus)?;
     Ok(sweep::compare(&run, "base-kernel", 64, server_cpus))
+}
+
+/// The rates for `cloud/gcp_bench.sh --offered FILE`, from a sweep's unpaced measurements: at each number of connections whose Linux reference was at least 90% busy, 90% of the rate of the Linux guest serving the least there, so that every guest can serve it below its limit.
+#[bake::task(text)]
+pub fn offered(
+    context: &mut Context,
+    #[bake(
+        help = "The sweep's results, `cloud/gcp-bench/NAME.json` in the target directory it was built with, relative to the project root, as `cloud/gcp_bench.sh` names it when it finishes."
+    )]
+    results: PathBuf,
+    #[bake(
+        help = "The server's CPUs, where its machine type's name does not end in them, as `c4a-standard-1` ends in one."
+    )]
+    server_cpus: Option<u32>,
+) -> Result<Offered> {
+    let run = Run::read(&context.root().join(results))?;
+    let server_cpus = sweep::server_cpus(&run.server, server_cpus)?;
+    Ok(sweep::offered(&sweep::compare(
+        &run,
+        "base-kernel",
+        64,
+        server_cpus,
+    )))
 }
 
 #[cfg(test)]
@@ -133,5 +156,12 @@ mod tests {
             format!("{missing:?}").contains("missing.json"),
             "{missing:?}"
         );
+        let offered = context
+            .call("cloud:benchmark:offered", &["run.json"])
+            .unwrap();
+        assert_eq!(offered["offers"][0]["requests_per_second"], 405000);
+        for arguments in [&["custom.json"][..], &["missing.json"][..]] {
+            assert!(context.call("cloud:benchmark:offered", arguments).is_err());
+        }
     }
 }

@@ -10,6 +10,8 @@ use std::fmt;
 /// What a row measures, in the order a summary shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Metric {
+    #[serde(rename = "offered_requests_per_second")]
+    OfferedRequestsPerSecond,
     #[serde(rename = "requests_per_second")]
     RequestsPerSecond,
     #[serde(rename = "megabytes_per_second")]
@@ -27,7 +29,8 @@ pub enum Metric {
 }
 
 impl Metric {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
+        Self::OfferedRequestsPerSecond,
         Self::RequestsPerSecond,
         Self::MegabytesPerSecond,
         Self::MedianLatency,
@@ -40,6 +43,7 @@ impl Metric {
     /// The row's value of this metric, where it has one.
     pub fn of(self, row: &Row) -> Option<f64> {
         match self {
+            Self::OfferedRequestsPerSecond => row.offered_requests_per_second,
             Self::RequestsPerSecond => row.requests_per_second,
             Self::MegabytesPerSecond => row.megabytes_per_second,
             Self::MedianLatency => row.p50_us,
@@ -52,6 +56,7 @@ impl Metric {
 
     fn label(self) -> &'static str {
         match self {
+            Self::OfferedRequestsPerSecond => "offered/s",
             Self::RequestsPerSecond => "requests/s",
             Self::MegabytesPerSecond => "MB/s",
             Self::MedianLatency => "p50 µs",
@@ -62,10 +67,13 @@ impl Metric {
         }
     }
 
-    /// Decimal places to show: none for rates and latencies in whole microseconds, one for megabytes, two for CPUs.
+    /// Decimal places to show: none for rates, offered or measured, and latencies in whole microseconds, one for megabytes, two for CPUs.
     fn precision(self) -> usize {
         match self {
-            Self::RequestsPerSecond | Self::MedianLatency | Self::TailLatency => 0,
+            Self::OfferedRequestsPerSecond
+            | Self::RequestsPerSecond
+            | Self::MedianLatency
+            | Self::TailLatency => 0,
             Self::MegabytesPerSecond => 1,
             Self::BusyCpus | Self::CpuPerRequest | Self::ClientBusyCpus => 2,
         }

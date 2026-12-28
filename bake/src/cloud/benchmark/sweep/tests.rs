@@ -164,13 +164,13 @@ fn shows_each_level_and_both_aggregates() {
     assert_eq!(
         text,
         "base-kernel against Linux: c4a-standard-1 server of 1 CPU, c4a-standard-8 client; medians of each guest's rounds\n\
-         http\n\
+         http, unpaced\n\
          \x20 connections  requests/s CPU µs  busy client  reference   requests/s  busy  least CPU   CPU µs  multiple by   counts CPU ×\n\
          \x20          64      900000   1.00  0.83   7.80  linux           450000  0.94  linux         2.00      2.00 CPU  yes     2.00\n\
          \x20 rate aggregate: 2.00x, the geometric mean over the 1 of 1 levels whose Linux reference is at least 90% busy\n\
          \x20 CPU aggregate: 2.00x, the geometric mean over all 1 levels\n\
          \x20 not compared, lacking a guest or a metric: 128 connections\n\
-         echo\n\
+         echo, unpaced\n\
          \x20 connections  requests/s CPU µs  busy client  reference   requests/s  busy  least CPU   CPU µs  multiple by   counts CPU ×\n\
          \x20           1       45000   1.60  0.07      -  linux            46000  0.24  linux         4.80      0.98 rate no      3.00\n\
          \x20 rate aggregate: none, the geometric mean over the 0 of 1 levels whose Linux reference is at least 90% busy\n\
@@ -180,5 +180,108 @@ fn shows_each_level_and_both_aggregates() {
     assert!(
         two.starts_with("base-kernel against Linux: c4a-standard-1 server of 2 CPUs,"),
         "{two}"
+    );
+}
+
+const OFFERED: &str = r#"
+    {"guest": "base-kernel", "test": "http-offered", "case": "64", "offered_requests_per_second": 400000.0, "requests_per_second": 399000.0, "busy_cpus": 0.4, "cpu_us": 1.0},
+    {"guest": "linux", "test": "http-offered", "case": "64", "offered_requests_per_second": 400000.0, "requests_per_second": 399500.0, "busy_cpus": 0.85, "cpu_us": 2.1},
+    {"guest": "linux-tuned", "test": "http-offered", "case": "64", "offered_requests_per_second": 400000.0, "requests_per_second": 380000.0, "busy_cpus": 0.95, "cpu_us": 2.4},
+    {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 390000.0, "requests_per_second": 390000.0, "busy_cpus": 0.4, "cpu_us": 0.8},
+    {"guest": "linux", "test": "http-offered", "case": "128", "offered_requests_per_second": 390000.0, "requests_per_second": 390000.0, "busy_cpus": 0.8, "cpu_us": 2.0},
+    {"guest": "linux-tokio", "test": "http-offered", "case": "128", "offered_requests_per_second": 390000.0, "requests_per_second": 390000.0, "busy_cpus": 0.8, "cpu_us": 2.4},
+    {"guest": "linux", "test": "http-offered", "case": "1", "offered_requests_per_second": 30000.0, "requests_per_second": 30000.0, "busy_cpus": 0.2, "cpu_us": 5.0},
+    {"guest": "base-kernel", "test": "http-offered", "case": "2", "requests_per_second": 30000.0, "busy_cpus": 0.1, "cpu_us": 2.0},
+    {"guest": "base-kernel", "test": "http-offered", "case": "4", "offered_requests_per_second": 30000.0, "requests_per_second": 30000.0, "cpu_us": 2.0},
+    {"guest": "base-kernel", "test": "http-offered", "case": "8", "offered_requests_per_second": 30000.0, "requests_per_second": 20000.0, "busy_cpus": 0.1, "cpu_us": 2.0},
+    {"guest": "linux", "test": "http-offered", "case": "8", "offered_requests_per_second": 30000.0, "requests_per_second": 30000.0, "busy_cpus": 0.2, "cpu_us": 5.0},
+    {"guest": "base-kernel", "test": "http-offered", "case": "16", "offered_requests_per_second": 30000.0, "requests_per_second": 30000.0, "busy_cpus": 0.1, "cpu_us": 2.0},
+    {"guest": "linux", "test": "http-offered", "case": "16", "requests_per_second": 30000.0, "busy_cpus": 0.2, "cpu_us": 5.0},
+    {"guest": "base-kernel", "test": "http-offered", "case": "32", "offered_requests_per_second": 30000.0, "requests_per_second": 30000.0, "busy_cpus": 0.1, "cpu_us": 2.0},
+    {"guest": "linux", "test": "http-offered", "case": "32", "offered_requests_per_second": 31000.0, "requests_per_second": 30000.0, "busy_cpus": 0.2, "cpu_us": 5.0},
+    {"guest": "base-kernel", "test": "http-offered", "case": "256", "offered_requests_per_second": 300000.0, "requests_per_second": 300000.0, "busy_cpus": 0.3, "cpu_us": 0.8},
+    {"guest": "linux", "test": "http-offered", "case": "256", "offered_requests_per_second": 300000.0, "requests_per_second": 300000.0, "busy_cpus": 0.8},
+    {"guest": "base-kernel", "test": "http-offered", "case": "512", "offered_requests_per_second": 300000.0, "requests_per_second": 300000.0, "busy_cpus": 0.3, "cpu_us": 0.8},
+    {"guest": "linux", "test": "http-offered", "case": "512", "offered_requests_per_second": 300000.0, "requests_per_second": 200000.0, "busy_cpus": 1.0, "cpu_us": 3.0}
+"#;
+
+#[test]
+fn compares_cpu_time_per_request_where_every_guest_was_offered_the_same_rate() {
+    let sweep = compare(&run(OFFERED), "base-kernel", 64, 1);
+    assert!(sweep.tests.is_empty());
+    assert_eq!(sweep.equal_load.len(), 1);
+    let http = &sweep.equal_load[0];
+    assert_eq!(http.test, "http-offered");
+    let compared: Vec<u32> = http.levels.iter().map(|level| level.connections).collect();
+    assert_eq!(compared, [64, 128]);
+    // Without base-kernel, or its offered rate or a metric; with base-kernel behind; with a Linux guest's offered rate missing or unequal, or its metric missing; or with every Linux guest behind: not compared.
+    assert_eq!(http.incomplete, [1, 2, 4, 8, 16, 32, 256, 512]);
+    // A Linux guest behind the offered rate is named and left out; of those that kept up, the least CPU time per request is compared.
+    let behind = &http.levels[0];
+    assert_eq!(
+        (behind.least.as_str(), behind.behind.clone()),
+        ("linux", vec!["linux-tuned".to_owned()])
+    );
+    assert_eq!(
+        (
+            behind.offered_requests_per_second,
+            behind.requests_per_second,
+            behind.multiple
+        ),
+        (400000.0, 399000.0, 2.1)
+    );
+    let kept = &http.levels[1];
+    assert!(kept.behind.is_empty());
+    assert_eq!((kept.least.as_str(), kept.multiple), ("linux", 2.5));
+    assert_eq!(
+        (http.minimum, http.geometric_mean),
+        (Some(2.1), Some((2.1f64 * 2.5).sqrt()))
+    );
+}
+
+#[test]
+fn shows_each_level_at_equal_load() {
+    let text = compare(&run(OFFERED), "base-kernel", 64, 1).to_string();
+    assert_eq!(
+        text,
+        "base-kernel against Linux: c4a-standard-1 server of 1 CPU, c4a-standard-8 client; medians of each guest's rounds\n\
+         http-offered, each guest offered the same rate\n\
+         \x20 connections   offered/s requests/s CPU µs  busy  least CPU   CPU µs  multiple  behind\n\
+         \x20          64      400000     399000   1.00  0.40  linux         2.10      2.10  linux-tuned\n\
+         \x20         128      390000     390000   0.80  0.40  linux         2.00      2.50  -\n\
+         \x20 at equal load: least 2.10x, geometric mean 2.29x, of CPU time per request over 2 levels\n\
+         \x20 not compared, lacking a guest or a metric, offered unequal rates, or behind them: 1, 2, 4, 8, 16, 32, 256, 512 connections\n"
+    );
+    let none = compare(&run(r#"{"guest": "linux", "test": "echo-offered", "case": "1x64", "offered_requests_per_second": 1.0}"#), "base-kernel", 64, 1).to_string();
+    assert!(none.ends_with("  at equal load: least none, geometric mean none, of CPU time per request over 0 levels\n  not compared, lacking a guest or a metric, offered unequal rates, or behind them: 1 connections\n"), "{none}");
+}
+
+#[test]
+fn lists_nothing_as_not_compared_when_every_level_at_equal_load_is() {
+    let rows: Vec<&str> = OFFERED
+        .lines()
+        .filter(|line| line.contains(r#""case": "128""#))
+        .map(|line| line.trim().trim_end_matches(','))
+        .collect();
+    let text = compare(&run(&rows.join(",")), "base-kernel", 64, 1).to_string();
+    assert!(
+        text.ends_with("of CPU time per request over 1 levels\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn offers_a_share_of_the_slowest_linux_guest_where_the_reference_is_saturated() {
+    let offered = offered(&compare(&run(ROWS), "base-kernel", 64, 1));
+    let lines = offered.to_string();
+    // At one connection the reference is not saturated; at 64, 128 and 256 one Linux guest serves alone; of echo, none is saturated.
+    assert_eq!(lines, "http 64 405000\nhttp 128 396000\nhttp 256 360000\n");
+    let slowest = &compare(&run(ROWS), "base-kernel", 64, 1).tests[0].levels[0];
+    assert_eq!(
+        (
+            slowest.slowest.as_str(),
+            slowest.slowest_requests_per_second
+        ),
+        ("linux-tuned", 38000.0)
     );
 }

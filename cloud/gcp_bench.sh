@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--linux-parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
+# Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--linux-parameters WORDS] [--baseline PATH] [--offered FILE] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
 # With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart, and 100 more 50 ms apart; echo's requests per second and round trips, for every power of two from 1 to 1024 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for every power of two from 1 to 1024 connections, by oha, the sweep showing each kernel's rate as concurrency grows, and where it peaks; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request, and how many of the client's were, by its own `/proc/stat`, sampled from 1 s into the measurement to 1 s before its end, and left out with `--seconds` under 3, so that a measurement shows which side limited it; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; and Linux's are profiled by `perf`, which Debian gives them through an external address of their own for the run, every CPU, kernel and program alike, RATE samples a second, its flat profile, already named, kept as `NAME-ROUND-TEST-CASE.profile.txt` too. Besides `linux`, Native over io_uring, the order may name two more Linux guests, the same program on the same image: `linux-tokio`, over Tokio's multi-threaded runtime instead (`bench --tokio`), and `linux-tuned`, Native over io_uring on a Linux tuned as one might for a server: its CPU vulnerabilities' mitigations off (`mitigations=off`, besides any `--linux-parameters`, so that it too reboots once) and busy polling on (`net.core.busy_poll` and `busy_read`, 50 µs), of which io_uring's reads, which do not wait in the socket, take only a poll of the device's queue when they find nothing. On an Arm machine type (Axion's c4a and n4a, Ampere's t2a), for the server, the client or both, what runs there is built for aarch64: our kernel as the arm64 Image its loader starts, and the Linux programs, which Debian's arm64 image runs, linked by the linker the environment names (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER), or else by Zig, through cloud/zig-cc-aarch64-linux-gnu, against glibc 2.36, with rustup's aarch64-unknown-linux-gnu target installed for this checkout's toolchain, and Large System Extensions' atomics and RCpc loads inline in what they compile, as our kernel's are (`-C target-feature=+lse,+rcpc`, unless CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS is set, even empty); oha is its arm64 release; and of them, `--profile` is for c4a alone, whose servers GCE gives performance counters (`--performance-monitoring-unit`), as it does not n4a's or t2a's. As machines of different architectures may not be placed together (an x86 client and an Arm server could not be), measure an Arm server from an Arm client (`--client-type c4a-standard-8`, say), or else with `--placement none`, whose round trips, about 780 µs between them, cap both kernels' requests alike. With `--linux-parameters WORDS`, Linux's servers boot with those kernel parameters too, added to GRUB's command line by their startup script, which reboots them into it once, and says the command line it then has: `nohlt` on aarch64, or `idle=poll` on x86_64, for Linux's idle CPUs to poll rather than halt, say. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 40 minutes, about US$0.40.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile="" parameters="" linux_parameters="" baseline=""
-usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--linux-parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
+dry="" keep="" sweep="" machine=c3-standard-4 client=n2-standard-8 order="base-kernel linux base-kernel" seconds=10 bucket="" scheduler="../base-scheduler" placement=compact profile="" parameters="" linux_parameters="" baseline="" offered_file=""
+usage="usage: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order \"base-kernel linux base-kernel\"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--linux-parameters WORDS] [--baseline PATH] [--offered FILE] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]"
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry=yes ;;
 	--keep) keep=yes ;;
 	--sweep) sweep=yes ;;
-	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement | --profile | --parameters | --linux-parameters | --baseline)
+	--machine-type | --client-type | --order | --seconds | --scheduler | --bucket | --placement | --profile | --parameters | --linux-parameters | --baseline | --offered)
 		[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
 		case "$1" in
 		--machine-type) machine="$2" ;;
@@ -26,6 +26,7 @@ while [ $# -gt 0 ]; do
 		--parameters) parameters="$2" ;;
 		--linux-parameters) linux_parameters="$2" ;;
 		--baseline) baseline="$2" ;;
+		--offered) offered_file="$2" ;;
 		--bucket) bucket="gs://${2#gs://}" bucket="${bucket%/}" ;;
 		esac
 		shift
@@ -54,6 +55,13 @@ for guest in $order; do
 	esac
 done
 [ -z "$baseline" ] || [ -d "$baseline" ] || { echo "cloud/gcp_bench.sh: no checkout of our kernel at $baseline (--baseline PATH)" >&2; exit 2; }
+# With --offered FILE, its lines, each TEST CONNECTIONS RATE, TEST http or echo, of 64-byte messages, measured again at that offered rate, as `cargo bake cloud:benchmark:offered` writes them from an earlier run.
+offered=""
+if [ -n "$offered_file" ]; then
+	[ -f "$offered_file" ] || { echo "cloud/gcp_bench.sh: no offered rates at $offered_file (--offered FILE)" >&2; exit 2; }
+	offered=$(grep -v '^[[:space:]]*$' "$offered_file" | tr '\n' ';')
+	[[ "$offered" =~ ^((http|echo)\ [1-9][0-9]*\ [1-9][0-9]*\;)+$ ]] || { echo "cloud/gcp_bench.sh: each line of $offered_file says TEST CONNECTIONS RATE, TEST http or echo, and both numbers positive (--offered FILE)" >&2; exit 2; }
+fi
 [ -d "$scheduler" ] || { echo "cloud/gcp_bench.sh: no base-scheduler checkout at $scheduler (--scheduler PATH)" >&2; exit 2; }
 # The server's architecture, aarch64 for Arm's machine types (Axion's C4A and N4A, Ampere's T2A), which both servers are built for: our kernel as a Linux arm64 Image the loader starts, and the Linux program, run by Debian's arm64 image.
 arch=x86_64 architecture=X86_64 debian=debian-13
@@ -254,6 +262,7 @@ done
 ulimit -n 65536
 workers=\$(nproc)
 seconds=$seconds
+offered="$offered"
 metadata=http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-server
 # How long the server's CPUs have been idle, from its HTTP port, before and after each measurement, so that its busy CPUs through it are known.
 cpu() { curl -fs --max-time 5 "http://\$1:8/cpu" || echo '{}'; }
@@ -296,6 +305,35 @@ result() {
 	fields=\$(python3 -c "\$5" "\${6:-}" "\${7:-}" "\${8:-}" "\${9:-}" "\${10:-}" 2>&1) || fields="failed: \$(tail -1 <<<"\$fields") \${6:0:100}"
 	echo "bench-result \$1 \$2 \$3 \$4 \$(tr -d '\n' <<<"\${fields:0:300}")"
 }
+# A measurement of echo, TEST CONNECTIONS BYTES [RATE], unpaced, or at RATE requests a second offered across the connections. Warmed up first, and then measured alone, so that the warming up is outside the CPUs' sample, as for HTTP; the measuring client's own starting and connecting are in it, a little of it, for either kernel.
+measure_echo() {
+	local test=\$1 connections=\$2 bytes=\$3 rate=\${4:-}
+	echo-client client "\$address:7" "\$workers" "\$connections" "\$bytes" 0 3 \$rate >/dev/null 2>&1
+	profile_start "\$address" "\$guest" "\$test \${connections}x\${bytes}"
+	nstat -n 2>/dev/null || true
+	before=\$(cpu "\$address")
+	client_sample
+	output=\$(echo-client client "\$address:7" "\$workers" "\$connections" "\$bytes" 0 "\$seconds" \$rate 2>&1 | tail -1)
+	after=\$(cpu "\$address")
+	client_sampled
+	profile_stop "\$address" "\$guest" "\$round" "\$test-\${connections}x\${bytes}"
+	tcp_counters "\$round" "\$guest" "\$test" "\${connections}x\${bytes}"
+	result "\$round" "\$guest" "\$test" "\${connections}x\${bytes}" "import json, sys; samples = sys.argv[4:6]; pair = [json.loads(x) for x in samples] if all(x.startswith('{') for x in samples) else None; client = {'client_cpus': pair[1]['cpus'], 'client_busy_cpus': pair[1]['cpus'] - (pair[1]['idle_ns'] - pair[0]['idle_ns']) / (pair[1]['now_ns'] - pair[0]['now_ns'])} if pair else {'client_sampled': False} if any(samples) else {}; r = json.loads(sys.argv[1]); c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us'], 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / r['requests_per_second'], **client, **({'offered_requests_per_second': r['offered_requests_per_second'], 'send_delay_p99_us': r['paced_send_delay_p99_us']} if r.get('offered_requests_per_second') else {})}))" "\$output" "\$before" "\$after" "\$client_before" "\$client_after"
+}
+# A measurement of HTTP, TEST CONNECTIONS [RATE], unpaced, or at RATE requests a second, which oha offers across the connections, its latencies corrected to start at each request's scheduled send. Warmed up first, likewise.
+measure_http() {
+	local test=\$1 connections=\$2 rate=\${3:-} limit=()
+	[ -z "\$rate" ] || limit=(-q "\$rate" --latency-correction)
+	oha --no-tui --output-format json -c "\$connections" "\${limit[@]}" -z 3s "http://\$address:8/" >/dev/null 2>&1
+	profile_start "\$address" "\$guest" "\$test \$connections"
+	before=\$(cpu "\$address")
+	client_sample
+	oha --no-tui --output-format json -c "\$connections" "\${limit[@]}" -z "\${seconds}s" "http://\$address:8/" >/tmp/oha.json 2>&1
+	after=\$(cpu "\$address")
+	client_sampled
+	profile_stop "\$address" "\$guest" "\$round" "\$test-\$connections"
+	result "\$round" "\$guest" "\$test" "\$connections" "import json, sys; samples = sys.argv[4:6]; pair = [json.loads(x) for x in samples] if all(x.startswith('{') for x in samples) else None; client = {'client_cpus': pair[1]['cpus'], 'client_busy_cpus': pair[1]['cpus'] - (pair[1]['idle_ns'] - pair[0]['idle_ns']) / (pair[1]['now_ns'] - pair[0]['now_ns'])} if pair else {'client_sampled': False} if any(samples) else {}; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; rate = r['summary']['requestsPerSec']; print(json.dumps({'requests_per_second': rate, 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / rate, **client, **({'offered_requests_per_second': float(sys.argv[1])} if sys.argv[1] else {})}))" "\$rate" "\$before" "\$after" "\$client_before" "\$client_after"
+}
 measured=""
 echo bench-client-ready
 while true; do
@@ -322,29 +360,19 @@ while true; do
 	result "\$round" "\$guest" connect 100 "$(printf '%b' "import json, socket, sys, time\ntimes = []\nfor _ in range(100):\n    connection = socket.socket(); connection.settimeout(5); start = time.perf_counter(); connection.connect((sys.argv[1], 7)); times.append((time.perf_counter() - start) * 1e6); connection.close(); time.sleep(0.01)\norder = sorted(times)\nprint(json.dumps({'p50_us': round(order[50]), 'p99_us': round(order[99]), 'slowest': [[n + 1, round(t)] for t, n in sorted(((t, n) for n, t in enumerate(times)), reverse=True)[:3]]}))")" "\$address"
 	for case in "1 64" "2 64" "4 64" "8 64" "16 64" "32 64" "64 64" "128 64" "256 64" "512 64" "1024 64" "1 65536" "8 65536"; do
 		set -- \$case
-		# Warmed up first, and then measured alone, so that the warming up is outside the CPUs' sample, as for HTTP; the measuring client's own starting and connecting are in it, a little of it, for either kernel.
-		echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 3 >/dev/null 2>&1
-		profile_start "\$address" "\$guest" "echo \${1}x\${2}"
-		nstat -n 2>/dev/null || true
-		before=\$(cpu "\$address")
-		client_sample
-		output=\$(echo-client client "\$address:7" "\$workers" "\$1" "\$2" 0 "\$seconds" 2>&1 | tail -1)
-		after=\$(cpu "\$address")
-		client_sampled
-		profile_stop "\$address" "\$guest" "\$round" "echo-\${1}x\${2}"
-		tcp_counters "\$round" "\$guest" echo "\${1}x\${2}"
-		result "\$round" "\$guest" echo "\${1}x\${2}" "import json, sys; samples = sys.argv[4:6]; pair = [json.loads(x) for x in samples] if all(x.startswith('{') for x in samples) else None; client = {'client_cpus': pair[1]['cpus'], 'client_busy_cpus': pair[1]['cpus'] - (pair[1]['idle_ns'] - pair[0]['idle_ns']) / (pair[1]['now_ns'] - pair[0]['now_ns'])} if pair else {'client_sampled': False} if any(samples) else {}; r = json.loads(sys.argv[1]); c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us'], 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / r['requests_per_second'], **client}))" "\$output" "\$before" "\$after" "\$client_before" "\$client_after"
+		measure_echo echo "\$1" "\$2"
 	done
 	for connections in 1 2 4 8 16 32 64 128 256 512 1024; do
-		oha --no-tui --output-format json -c "\$connections" -z 3s "http://\$address:8/" >/dev/null 2>&1
-		profile_start "\$address" "\$guest" "http \$connections"
-		before=\$(cpu "\$address")
-		client_sample
-		oha --no-tui --output-format json -c "\$connections" -z "\${seconds}s" "http://\$address:8/" >/tmp/oha.json 2>&1
-		after=\$(cpu "\$address")
-		client_sampled
-		profile_stop "\$address" "\$guest" "\$round" "http-\$connections"
-		result "\$round" "\$guest" http "\$connections" "import json, sys; samples = sys.argv[4:6]; pair = [json.loads(x) for x in samples] if all(x.startswith('{') for x in samples) else None; client = {'client_cpus': pair[1]['cpus'], 'client_busy_cpus': pair[1]['cpus'] - (pair[1]['idle_ns'] - pair[0]['idle_ns']) / (pair[1]['now_ns'] - pair[0]['now_ns'])} if pair else {'client_sampled': False} if any(samples) else {}; r = json.load(open('/tmp/oha.json')); p = r['latencyPercentiles']; s = r.get('statusCodeDistribution', {}); assert set(s) == {'200'}, s; c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; rate = r['summary']['requestsPerSec']; print(json.dumps({'requests_per_second': rate, 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / rate, **client}))" "" "\$before" "\$after" "\$client_before" "\$client_after"
+		measure_http http "\$connections"
+	done
+	# With --offered, each of its numbers of connections again at its offered rate, the same for every guest, so that each serves the same load at the same concurrency, and their CPU time per request is compared at equal load; their latency is from each request's scheduled send.
+	IFS=';' read -ra offers <<<"\$offered"
+	for offer in "\${offers[@]}"; do
+		set -- \$offer
+		case "\$1" in
+		echo) measure_echo echo-offered "\$2" 64 "\$3" ;;
+		http) measure_http http-offered "\$2" "\$3" ;;
+		esac
 	done
 	echo "bench-round-done \$round"
 	measured=\$round
@@ -485,6 +513,7 @@ for line in open(sys.argv[1]):
         row = {"round": int(round_), "guest": guest, "test": test, "case": case,
                "requests_per_second": result.get("requests_per_second"),
                "p50_us": float(result["p50_us"]), "p99_us": float(result["p99_us"]),
+               "offered_requests_per_second": result.get("offered_requests_per_second"), "send_delay_p99_us": result.get("send_delay_p99_us"),
                "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us"),
                "client_cpus": result.get("client_cpus"), "client_busy_cpus": result.get("client_busy_cpus"), "client_sampled": result.get("client_sampled"),
                "slowest": result.get("slowest")}
@@ -497,9 +526,9 @@ for line in open(sys.argv[1]):
                "error": line.strip()[:200]}
     rows.append(row)
 json.dump({"server": sys.argv[3], "client": sys.argv[4], "rows": rows}, open(sys.argv[2], "w"), indent=2)
-print(f"{'round':5} {'guest':12} {'test':5} {'case':10} {'requests/s':>12} {'MB/s':>9} {'p50 µs':>9} {'p99 µs':>9} {'busy CPUs':>9} {'CPU µs/req':>10} {'client CPUs':>11}")
+print(f"{'round':5} {'guest':12} {'test':12} {'case':10} {'requests/s':>12} {'MB/s':>9} {'p50 µs':>9} {'p99 µs':>9} {'busy CPUs':>9} {'CPU µs/req':>10} {'client CPUs':>11}")
 for row in rows:
-    head = f"{row['round']!s:5} {row['guest']:12} {row['test']:5} {row['case']:10}"
+    head = f"{row['round']!s:5} {row['guest']:12} {row['test']:12} {row['case']:10}"
     if "error" in row:
         print(f"{head} failed: {row['error']}")
         continue

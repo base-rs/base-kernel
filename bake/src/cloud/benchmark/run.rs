@@ -22,6 +22,7 @@ pub struct Row {
     pub test: String,
     pub case: String,
     pub error: Option<String>,
+    pub offered_requests_per_second: Option<f64>,
     pub requests_per_second: Option<f64>,
     pub megabytes_per_second: Option<f64>,
     pub p50_us: Option<f64>,
