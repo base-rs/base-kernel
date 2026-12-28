@@ -269,10 +269,10 @@ client_sample() {
 client_sampled() {
 	[ -z "\$client_sampler" ] || wait "\$client_sampler" || true
 	client_before=\$(cat /tmp/client-before 2>/dev/null || true) client_after=\$(cat /tmp/client-after 2>/dev/null || true)
-	# A sample that was due and failed, said as such, rather than left out as when none was due.
+	# A sample that was due and failed, or was cut short, said as such, rather than left out as when none was due.
 	if [ -n "\$client_sampler" ]; then
-		[ -n "\$client_before" ] || client_before=missing
-		[ -n "\$client_after" ] || client_after=missing
+		[[ "\$client_before" == '{'*'}' ]] || client_before=missing
+		[[ "\$client_after" == '{'*'}' ]] || client_after=missing
 	fi
 }
 # With --profile, each server's measurements profiled: begun before the CPUs' first sample, and ended after their last; our kernel's most sampled addresses said, each on a line of its own, and the rest's count, and Linux's flat profile from perf's report, each line said.
@@ -508,6 +508,8 @@ for row in rows:
     cpu = f" {row['busy_cpus']:9.2f} {row['cpu_us']:10.2f}" if row.get("cpu_us") is not None else ""
     if row.get("client_busy_cpus") is not None:
         cpu += f" {row['client_busy_cpus']:11.2f}"
+    elif row.get("client_sampled") is False:
+        cpu += f" {'failed':>11}"
     print(f"{head} {rate} {megabytes} {row['p50_us']:9.0f} {row['p99_us']:9.0f}{cpu}")
 sys.exit(1 if not rows or any("error" in row for row in rows) else 0)
 EOF
