@@ -41,7 +41,7 @@ So the twofold requirement is not met today on measured rates, which decide unti
 - **Reference workloads:**
   - `http 64`: HTTP/1.1 "Hello, world!" responses over 64 kept-alive connections, from oha.
   - `echo 64x64`: 64-byte messages echoed over 64 connections, from base-scheduler's echo benchmark client.
-- **Machine:** Google Cloud Axion. The server is a c4a-standard-1, where Linux comes close to saturating, and the client is a c4a-standard-8, in one compact placement. It is the one configuration measured where Linux comes close to saturating; whether the requirement applies to others is decision 7.
+- **Machine:** Google Cloud Axion. The server is a c4a-standard-1, where Linux comes close to saturating, and the client is a c4a-standard-8, in one compact placement. It is the only configuration measured in which Linux does; whether the requirement applies to others is decision 7.
 - **Linux guests**, the same program on the same Debian 13 image:
   - `linux`: Native over io_uring.
   - `linux-tokio`: base-scheduler's Tokio adapter over Tokio's multi-threaded runtime, with one worker per CPU.
