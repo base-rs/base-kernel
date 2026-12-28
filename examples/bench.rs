@@ -8,7 +8,7 @@
 //!
 //! Arguments: `[--tokio] echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
-//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on Linux, through `perf`, which answers with `perf report`'s flat profile instead, and on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. Without the profiler, they answer 404.
+//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. On Linux, the same two requests run `perf`, as root, sampling every CPU, kernel and program alike, and the stop answers with `perf report`'s flat profile instead, already named, or 409 where perf is missing or not running. Without either profiler, they answer 404.
 
 // The shared code serves the Linux guest and ours; on the host, this example builds to a message.
 #![cfg_attr(
@@ -49,7 +49,7 @@ struct Arguments {
     tokio: bool,
 }
 
-/// Parse the arguments that follow the mode, wherever the boot loader places the mode among the program's arguments.
+/// Parse the mode and the arguments that follow it, wherever the boot loader places the mode among the program's arguments, and `--tokio` before it.
 fn arguments() -> io::Result<Arguments> {
     let arguments: Vec<String> = std::env::args().collect();
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_owned());
@@ -289,10 +289,13 @@ fn profile(request: &[u8]) -> (&'static str, String) {
             .stderr(Stdio::null())
             .spawn();
         return match started {
-            Ok(child) => {
-                *recording = Some(child);
-                // perf opens its events after it starts: a moment, so that the measurement's first samples are taken.
+            Ok(mut child) => {
+                // perf opens its events after it starts: a moment, so that the measurement's first samples are taken; and one that has already ended, finding no counter to sample, say, has not started.
                 std::thread::sleep(std::time::Duration::from_millis(500));
+                if let Ok(Some(status)) = child.try_wait() {
+                    return failed(format!("perf ended at once: {status}"));
+                }
+                *recording = Some(child);
                 ("200 OK", format!("started at {rate} samples a second\n"))
             }
             Err(error) => failed(format!("perf could not start: {error}")),
@@ -304,7 +307,7 @@ fn profile(request: &[u8]) -> (&'static str, String) {
     let Some(mut child) = recording.take() else {
         return failed(String::from("no profile is running"));
     };
-    // SIGINT, on which perf writes what it recorded and exits.
+    // SIGINT, on which perf writes what it recorded and exits, by a handler of its own, which it installs even where this program was started with SIGINT ignored, as a background job of a script is.
     // SAFETY: `kill` with a child's process ID, which `wait` has not yet reaped.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
     if let Err(error) = child.wait() {
