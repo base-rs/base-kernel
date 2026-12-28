@@ -23,8 +23,8 @@ use core::task::Waker;
 /// The ports from which unbound sockets that connect take one: IANA's dynamic range (RFC 6335), as for UDP.
 pub use crate::udp_sockets::EPHEMERAL_PORTS;
 
-/// The most connections being established for one listener, apart from its backlog of established ones waiting for `accept`, so that a flood of SYNs cannot take the backlog's place.
-pub const HALF_OPEN_LIMIT: usize = 256;
+/// The most connections being established for one listener, apart from its backlog of established ones waiting for `accept`, so that a flood of SYNs cannot take the backlog's place: as many as a client that opens 1024 at once, as the benchmark's sweep does, needs, so that none waits a second to send its SYN again. A connection being established holds no data yet.
+pub const HALF_OPEN_LIMIT: usize = 1024;
 /// The most that connections' buffers, in one table, may grow beyond `connection::BUFFER` in all: room for two connections with both buffers at `connection::BUFFER_LIMIT`, or many more grown less far, per shard. A connection grows its receive buffer only while its application reads quickly, and its send buffer only while its peer acknowledges quickly, but either may stop after, so that what it was granted then fills.
 pub const BUFFER_MEMORY: usize = 32 * 1024 * 1024;
 
