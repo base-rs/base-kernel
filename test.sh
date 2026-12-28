@@ -524,7 +524,7 @@ profile_check() {
 		rm -f "$log" "$profile"
 		return
 	fi
-	# A port free now, as the kernel picks it, rather than a fixed one, which, in the ephemeral range, another program's connection may hold, or, outside it, another run of these checks.
+	# A port free now, as the host's kernel picks it, rather than a fixed one, which, in the ephemeral range, another program's connection may hold, or, outside it, another run of these checks. Linux binds port 0 to an odd port, and gives connections even ones first, so one is unlikely to take it before QEMU binds it.
 	port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 	env "$@" CARGO_TARGET_DIR="$target" "$flags" \
 		BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:$port-:8" \
