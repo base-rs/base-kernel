@@ -521,7 +521,7 @@ The first release's order stands for now: IPv6, DNS, then the clouds. The clouds
 
 ## Run to completion (proposed)
 
-A proposal, not yet scheduled: to reach the agreed target in [throughput against Linux](../design/throughput-against-linux.md), three times the Linux reference's requests per second, and then the proposed four to five times, by doing less work per request on the path both kernels share.
+A proposal, not yet scheduled: to reach the threefold goal in [throughput against Linux](../design/throughput-against-linux.md), by doing less work per request on the path both kernels share.
 
 A profile of HTTP over 64 connections on a c4a-standard-4 put base-kernel's 1.29 µs per request at:
 
@@ -531,39 +531,42 @@ A profile of HTTP over 64 connections on a c4a-standard-4 put base-kernel's 1.29
 | base-scheduler's runtime: task polls, wakes and queues | 329 |
 | gVNIC driver | 131 |
 | Application | 107 |
-| Spin locks, almost all of them shards' | 94 |
+| Locks and atomics, almost all of them shards' spin locks | 94 |
+| Shard layer, scheduler and socket glue | 76 |
 | Copies | 70 |
 | Clock reads | 51 |
-| Shard layer, scheduler and socket glue | 75 |
 | Other | 21 |
 
-Moving work between tasks and locks costs about 480 ns of that: the runtime, the locks, the shard layer and the scheduler. A request today:
+Moving work between tasks and locks costs about 500 ns of that: the runtime, the locks, the shard layer and the scheduler. On the benchmark's path, by the code:
 
-- takes its shard's lock about five times through `network::with` and `network::poll`: once for each read attempt (`stream::read_now`), each wait registration and each write (`tcp_submit`), and the owner's poll, which a turn's requests share;
-- is copied five times;
-- rings about four doorbells, since each `Shard::transmit` that sends rings its queue's transmit doorbell, one for each `write` rather than one for each turn;
-- updates Native's process-wide `outstanding` counter, which every CPU writes.
+- A request takes its shard's lock about three times. `read_into` attempts the read and, finding nothing, registers its wait in one hold (`socket::wait_for`), then attempts it again in another after its wake; `write` takes one (`tcp_write`); and the owner's poll takes one that a turn's requests share.
+- Every `Shard::transmit`, which each read and write runs in, reads the clock, and flushes the transmit queue, ringing its doorbell when frames are pending: one for each `write`, rather than one for each turn.
+- A request's bytes are copied five times on gVNIC: the received payload into the connection's receive buffer and out to the reader's, the application's own, into the send queue's chunks, and, the response being under its 512-byte copybreak, into the frame. DQO's receive queues hand frames over in place, so there is no gathering copy, as there is on virtio-net.
+- Native's per-scheduler `outstanding` counter is written on every schedule and retirement, and read by the steal search and by draining.
+- It allocates nothing but a 4 KiB send chunk about every 52 responses.
 
-It allocates nothing but a 4 KiB send chunk about every 52 responses.
+On a c4a-standard-1 server, the measured configuration, a request costs 0.99 µs, as one CPU shares no cache lines: shard locks stay on their CPU, the `outstanding` counter's line moves nowhere, and there is no other worker to steal. So the first step is a profile there, and the costs below are candidates until it ranks them.
 
-### Proposed, in order
+### Candidates
 
-Each step is one change, measured against the main branch on a c4a-standard-1 server with `--baseline`.
+1. **Doorbells once a turn.** Defer the transmit doorbell from each `Shard::transmit` to the end of the owner's turn, so that a turn's responses share one. Writes from tasks running outside the owner's turn need a bound, so that no frame waits for a turn that may not come: the owner's next poll, or a flush when the writer's task yields.
+2. **The clock once a turn.** Read it once per owner's turn rather than in every `Shard::transmit`. Round-trip-time samples and timers would then see a time up to a turn old; whether that is acceptable is to be checked against the TCP tests.
+3. **One fewer copy.** Deliver received payload directly into a reader's waiting buffer, skipping the connection's receive buffer when a read is waiting.
+4. **Fewer lock holds.** The remaining holds are a read's two and a write's one. Counting acquisitions per request, as the 32-connection investigation above did, comes before any change.
+5. **Run to completion.** The shard's owner polls its device, processes TCP, and runs the connection tasks the turn woke within the same turn, so that a request costs one device poll, the handler and one flush, without a wake through Native's queues. This conflicts with base-scheduler's requirements as they stand:
+   - its `design/worker-progress.md` requires that completion collection not poll application futures inline;
+   - its stall rescue and selector affinity treat a worker as stuck when it does not reach a turn boundary, and tasks run inside a driver turn are in no queue rescue can move.
 
-1. **Doorbells once a turn.** Defer each queue's transmit doorbell to the end of the driver's turn, or to the first wait, so that a turn's responses share one doorbell.
-2. **The clock once a turn.** Read the clock once per driver turn and per task poll, rather than in each `Shard::transmit`, as today. The TCP timers it arms tolerate a turn's staleness.
-3. **Per-worker accounting in Native.** Replace the process-wide `outstanding` counter with per-worker counts that the stall monitor and shutdown sum. This is base-scheduler work.
-4. **Fewer shard acquisitions.** Register a read's wait in the same hold of the lock as the read attempt that found nothing, so that a read takes its shard's lock once. Count acquisitions per request before and after, as the 32-connection investigation above did.
-5. **One fewer copy.** Receive small segments directly into the connection's buffer, under a copybreak, rather than gathering them first.
-6. **Run to completion.** The shard's owner polls its device, processes TCP, and runs the connection tasks the turn woke within the same turn, so that a request costs one device poll, the handler and one flush, without a wake through Native's queues for each request. This needs an executor hook in base-scheduler, so that a selector worker can run the tasks its own turn woke before it returns.
+   So it needs base-scheduler's requirements revised first, or a shape that keeps them: for example an executor-side change that polls the tasks a turn woke at the turn boundary, before the next turn, rather than inside it.
 
-Steps 1–5 are aimed at the agreed threefold target, about 0.75 µs per request. Step 6 is aimed at the proposed 0.5 µs.
+Each candidate is one change, measured against the main branch on a c4a-standard-1 server with `--baseline`.
 
 ### Risks
 
-- **Stall rescue.** A worker must not hold its shard's lock while it polls application code. Otherwise, a task stuck in one poll would stop stall rescue from reaching that shard. Step 6 releases the shard before each handler runs, or it does not run handlers inline.
-- **Latency.** Batching doorbells must not hold a response past the turn that produced it. The p99 guardrail checks this.
-- **Fairness between connections.** Running woken tasks inline needs the same bound per turn that `BATCH` gives receiving, so that one busy connection cannot starve the rest.
+- **Stall rescue.** A worker must not hold its shard's lock while it polls application code, or a task stuck in one poll would stop stall rescue from reaching that shard.
+- **Stranded frames.** A deferred doorbell must have an owner that rings it, even when the owner's worker is stuck in one poll.
+- **Latency.** Batching must not hold a response past the turn that produced it. With 64 closed-loop connections, latency follows throughput, so this needs a measurement at a fixed offered rate, not only the closed-loop p99.
+- **Fairness between connections.** Running woken tasks sooner needs the same bound per turn that `BATCH` gives receiving, so that one busy connection cannot starve the rest.
 
 ## Open questions
 
