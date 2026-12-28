@@ -511,7 +511,7 @@ aarch64_check() {
 profile_check() {
 	local architecture="${1:-x86_64}"
 	shift $(($# > 0 ? 1 : 0))
-	local log profile target="${CARGO_TARGET_DIR:-target}/frame-pointers" name="profile${1:+ ($architecture, $*)}"
+	local log profile port target="${CARGO_TARGET_DIR:-target}/frame-pointers" name="profile${1:+ ($architecture, $*)}"
 	[ "$architecture" = x86_64 ] || [ $# -gt 0 ] || name="profile ($architecture)"
 	log=$(mktemp)
 	profile=$(mktemp)
@@ -524,8 +524,10 @@ profile_check() {
 		rm -f "$log" "$profile"
 		return
 	fi
+	# A port free now, as the host's kernel picks it, rather than a fixed one, which, in the ephemeral range, another program's connection may hold, or, outside it, another run of these checks. Linux binds port 0 to an odd port, and gives connections even ones first, so one is unlikely to take it before QEMU binds it.
+	port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 	env "$@" CARGO_TARGET_DIR="$target" "$flags" \
-		BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:45177-:7,hostfwd=tcp:127.0.0.1:45178-:8" \
+		BASE_KERNEL_CPUS=2 BASE_KERNEL_USER_NETWORK="hostfwd=tcp:127.0.0.1:$port-:8" \
 		timeout 600 cargo run -q "${arguments[@]}" -- both 7 >"$log" 2>&1 </dev/null &
 	local vm=$!
 	for _ in $(seq 1 3000); do
@@ -533,7 +535,7 @@ profile_check() {
 		sleep 0.1
 	done
 	local started
-	started=$(curl -s --max-time 10 "http://127.0.0.1:45178/profile/start?rate=2000")
+	started=$(curl -s --max-time 10 "http://127.0.0.1:$port/profile/start?rate=2000")
 	if [[ "$started" != started* ]]; then
 		kill "$vm" 2>/dev/null
 		wait "$vm" 2>/dev/null
@@ -548,10 +550,10 @@ profile_check() {
 		return
 	fi
 	# Requests on four connections, pipelined, for 3 s, to keep both CPUs busy.
-	python3 -I - <<'LOAD'
-import socket, threading, time
+	PORT=$port python3 -I - <<'LOAD'
+import os, socket, threading, time
 def load():
-    connection = socket.create_connection(("127.0.0.1", 45178), timeout=10)
+    connection = socket.create_connection(("127.0.0.1", int(os.environ["PORT"])), timeout=10)
     end = time.time() + 3
     while time.time() < end:
         connection.sendall(b"GET / HTTP/1.1\r\nHost: bench\r\n\r\n" * 8)
@@ -562,7 +564,7 @@ threads = [threading.Thread(target=load) for _ in range(4)]
 [thread.start() for thread in threads]
 [thread.join() for thread in threads]
 LOAD
-	curl -s --max-time 10 "http://127.0.0.1:45178/profile/stop" >"$profile"
+	curl -s --max-time 10 "http://127.0.0.1:$port/profile/stop" >"$profile"
 	kill "$vm" 2>/dev/null
 	wait "$vm" 2>/dev/null
 	local problems=() samples stray
