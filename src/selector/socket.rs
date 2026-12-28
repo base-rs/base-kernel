@@ -296,13 +296,21 @@ pub(crate) struct Waiting {
     keeping: Option<Keeping>,
 }
 
+/// What a reader's `Waiting` keeps beside its registration.
 #[derive(Default)]
 struct Keeping {
+    /// The socket's reader epoch, fetched by the first registration as a reader there.
     epoch: Option<Arc<AtomicU32>>,
-    registered: Option<(u32, (usize, usize))>,
+    /// While its registration is a reader's: the epoch as it registered, and its waker.
+    registered: Option<Registered>,
 }
 
-/// What identifies a waker's task, as `Waker::will_wake` compares them, without cloning it.
+struct Registered {
+    epoch: u32,
+    waker: (usize, usize),
+}
+
+/// What identifies a waker's task, as `Waker::will_wake` compares them, without cloning it. It is the polling waker's, which the socket cloned, or kept if it would wake the same task (`register`): so it identifies the task only while the clone the socket holds keeps the task alive, as Native's wakers do, every path that drops that clone advancing the epoch or forgetting the registration. An executor whose clones identify otherwise than the wakers they were cloned from only loses the shortcut, as a poll by another identity takes the stack.
 fn identity(waker: &Waker) -> (usize, usize) {
     (
         waker.data() as usize,
@@ -337,12 +345,11 @@ impl Waiting {
         match &self.keeping {
             Some(Keeping {
                 epoch: Some(epoch),
-                registered: Some((seen, registered)),
+                registered: Some(registered),
             }) => {
-                self.registration.is_some()
-                    && self.located == located
-                    && *registered == identity(waker)
-                    && epoch.load(Ordering::Acquire) == *seen
+                self.located == located
+                    && registered.waker == identity(waker)
+                    && epoch.load(Ordering::Acquire) == registered.epoch
             }
             _ => false,
         }
@@ -426,7 +433,7 @@ pub(crate) async fn wait_with<T>(
         if !waiting.unchanged(located, context.waker()) {
             let previous = waiting.at(located);
             let keeps = waiting.keeping.is_some();
-            // Borrowed, not cloned, so that a poll costs no count of the epoch's references; the socket's here, not one's it was before it moved.
+            // Borrowed, not cloned, so that a poll costs no count of the epoch's references: the epoch of the socket where it is now, not of where it was before it moved.
             let epoch = waiting
                 .keeping
                 .as_ref()
@@ -436,19 +443,13 @@ pub(crate) async fn wait_with<T>(
                 let outcome = attempt(network, id);
                 let stack = network.stack();
                 let (registered, reading, done) = match outcome {
-                    Attempt::Done(result) => {
-                        // Its wait, if not yet woken, goes with it, so that the socket keeps no waker for it.
-                        if let Some(registration) = previous {
-                            stack.tcp_forget_waiter(id, registration);
-                        }
-                        return Err(result);
-                    }
                     Attempt::DoneKeeping(result) if keeps => (
                         stack.tcp_wait_readable(id, context.waker(), previous),
                         true,
                         Some(result),
                     ),
-                    Attempt::DoneKeeping(result) => {
+                    Attempt::Done(result) | Attempt::DoneKeeping(result) => {
+                        // Its wait, if not yet woken, goes with it, so that the socket keeps no waker for it.
                         if let Some(registration) = previous {
                             stack.tcp_forget_waiter(id, registration);
                         }
@@ -495,7 +496,10 @@ pub(crate) async fn wait_with<T>(
                             if fetched.is_some() {
                                 keeping.epoch = fetched;
                             }
-                            keeping.registered = Some((seen, identity(context.waker())));
+                            keeping.registered = Some(Registered {
+                                epoch: seen,
+                                waker: identity(context.waker()),
+                            });
                         }
                     }
                     if let Some(result) = done {

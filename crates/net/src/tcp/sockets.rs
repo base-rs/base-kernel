@@ -875,6 +875,8 @@ impl TcpSockets {
         }
         if matches!(how, Shutdown::Write | Shutdown::Both) {
             if pending {
+                // Reading is shut down all the same: its readers are woken to find the end, as they would be by the transmission below.
+                self.wake(id.index, false);
                 return Err(Error::WouldBlock);
             }
             connection.shutdown_write();
@@ -942,7 +944,7 @@ impl TcpSockets {
         ))
     }
 
-    /// The socket's reader epoch, made if it has none: it advances whenever the socket's readers are taken, to be woken or, as the socket is closed or released, dropped. A reader that registered, and read the epoch then, holding the stack, finds it unchanged later only while its registration is still there, unwoken, and so may wait on without the stack. Forgetting a registration (`forget_waiter`) does not advance it.
+    /// The socket's reader epoch, made if it has none: it advances whenever the socket's readers are taken, to be woken or, as the socket is closed or released, dropped. A reader that registered, and read the epoch then, holding the stack, finds it unchanged later only while its registration is still there, unwoken, and so may wait on without the stack. Neither forgetting a registration (`forget_waiter`) nor moving it to the writers (`wait_writable` with it as `previous`) advances it, as only the operation that registered does either.
     pub fn reader_epoch(&mut self, id: SocketId) -> Result<Arc<AtomicU32>, Error> {
         let socket = find_mut(&mut self.slots, id)?;
         Ok(socket
