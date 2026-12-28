@@ -4,9 +4,9 @@
 //! Echo and HTTP benchmark servers, written once against the scheduler capabilities, for comparing guests:
 //!
 //! - Our kernel: `NativeScheduler<KernelSelector>`, booted directly. The Hermit proof of concept ran here as `NativeScheduler<HermitSelector>`; see `context/hermit.md`.
-//! - Linux: `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs. As process 1 it mounts `/dev`, loads the virtio network driver and configures the interface itself.
+//! - Linux: `NativeScheduler<IoUringSelector>`, as `/init` of a minimal initramfs, where as process 1 it mounts `/dev`, loads the virtio network driver and configures the interface itself, or as a program; or, given `--tokio`, `TokioScheduler` over a multi-threaded Tokio runtime of a worker a CPU, so that the same server measures Tokio too.
 //!
-//! Arguments: `echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
+//! Arguments: `[--tokio] echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
 //! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on Linux, through `perf`, which answers with `perf report`'s flat profile instead, and on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. Without the profiler, they answer 404.
 
@@ -44,6 +44,9 @@ struct Arguments {
     servers: Vec<(Mode, u16)>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     address: Option<String>,
+    /// On Linux, Tokio's runtime in place of Native's, from `--tokio` before the mode.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    tokio: bool,
 }
 
 /// Parse the arguments that follow the mode, wherever the boot loader places the mode among the program's arguments.
@@ -73,6 +76,7 @@ fn arguments() -> io::Result<Arguments> {
     Ok(Arguments {
         servers,
         address: arguments.get(start + 2).cloned(),
+        tokio: arguments[..start].iter().any(|argument| argument == "--tokio"),
     })
 }
 
@@ -466,6 +470,17 @@ fn main() -> io::Result<()> {
         linux_init::setup(address)?;
     }
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    if arguments.tokio {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()?;
+        let scheduler = Arc::new(base_scheduler_tokio::TokioScheduler::new(
+            runtime.handle().clone(),
+        ));
+        println!("bench: {workers} workers over Tokio");
+        return runtime.block_on(serve_all(scheduler, arguments.servers));
+    }
     let (selector, drivers) = IoUringSelector::with_workers(
         IoUringOptions {
             request_count_limit: 1024,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measure our kernel against Linux on Google Compute Engine, from one client in the same zone: cloud/gcp_bench.sh [--dry-run] [--keep] [--machine-type TYPE] [--client-type TYPE] [--order "base-kernel linux base-kernel"] [--seconds SECONDS] [--placement compact|none] [--profile RATE] [--parameters WORDS] [--linux-parameters WORDS] [--baseline PATH] [--scheduler PATH] [--bucket NAME] | --sweep [--dry-run] [--bucket NAME]
 #
-# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart, and 100 more 50 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; Linux's servers are not profiled. On an Arm machine type (Axion's c4a and n4a, Ampere's t2a), for the server, the client or both, what runs there is built for aarch64: our kernel as the arm64 Image its loader starts, and the Linux programs, which Debian's arm64 image runs, linked by the linker the environment names (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER), or else by Zig, through cloud/zig-cc-aarch64-linux-gnu, against glibc 2.36, with rustup's aarch64-unknown-linux-gnu target installed for this checkout's toolchain; oha is its arm64 release; and of them, `--profile` is for c4a alone, whose servers GCE gives performance counters (`--performance-monitoring-unit`), as it does not n4a's or t2a's. As machines of different architectures may not be placed together (an x86 client and an Arm server could not be), measure an Arm server from an Arm client (`--client-type c4a-standard-8`, say), or else with `--placement none`, whose round trips, about 780 µs between them, cap both kernels' requests alike. With `--linux-parameters WORDS`, Linux's servers boot with those kernel parameters too, added to GRUB's command line by their startup script, which reboots them into it once, and says the command line it then has: `nohlt` on aarch64, or `idle=poll` on x86_64, for Linux's idle CPUs to poll rather than halt, say. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
+# With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart, and 100 more 50 ms apart; echo's requests per second and round trips, for 1 and 64 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for 64 connections, by oha; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; and Linux's are profiled by `perf`, which Debian gives them through an external address of their own for the run, every CPU, kernel and program alike, RATE samples a second, its flat profile, already named, kept as `NAME-ROUND-TEST-CASE.profile.txt` too. Besides `linux`, Native over io_uring, the order may name two more Linux guests, the same program on the same image: `linux-tokio`, over Tokio's multi-threaded runtime instead (`bench --tokio`), and `linux-tuned`, Native over io_uring on a Linux tuned as one might for a server: its CPU vulnerabilities' mitigations off (`mitigations=off`, besides any `--linux-parameters`) and its sockets busy-polled (`net.core.busy_poll` and `busy_read`, 50 µs). On an Arm machine type (Axion's c4a and n4a, Ampere's t2a), for the server, the client or both, what runs there is built for aarch64: our kernel as the arm64 Image its loader starts, and the Linux programs, which Debian's arm64 image runs, linked by the linker the environment names (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER), or else by Zig, through cloud/zig-cc-aarch64-linux-gnu, against glibc 2.36, with rustup's aarch64-unknown-linux-gnu target installed for this checkout's toolchain, and Large System Extensions' atomics and RCpc loads, as our kernel's are (`-C target-feature=+lse,+rcpc`, unless CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS says otherwise); oha is its arm64 release; and of them, `--profile` is for c4a alone, whose servers GCE gives performance counters (`--performance-monitoring-unit`), as it does not n4a's or t2a's. As machines of different architectures may not be placed together (an x86 client and an Arm server could not be), measure an Arm server from an Arm client (`--client-type c4a-standard-8`, say), or else with `--placement none`, whose round trips, about 780 µs between them, cap both kernels' requests alike. With `--linux-parameters WORDS`, Linux's servers boot with those kernel parameters too, added to GRUB's command line by their startup script, which reboots them into it once, and says the command line it then has: `nohlt` on aarch64, or `idle=poll` on x86_64, for Linux's idle CPUs to poll rather than halt, say. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
 # A run of three rounds takes about 25 minutes, about US$0.25.
 set -euo pipefail
@@ -48,7 +48,7 @@ compact | none) ;;
 esac
 for guest in $order; do
 	case "$guest" in
-	base-kernel | linux) ;;
+	base-kernel | linux | linux-tokio | linux-tuned) ;;
 	baseline) [ -n "$baseline" ] || { echo "cloud/gcp_bench.sh: the baseline guest needs --baseline PATH" >&2; exit 2; } ;;
 	*) echo "cloud/gcp_bench.sh: no such guest: $guest" >&2; exit 2 ;;
 	esac
@@ -77,6 +77,8 @@ if [ "$arch" = aarch64 ] || [ "$client_arch" = aarch64 ]; then
 		export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$PWD/cloud/zig-cc-aarch64-linux-gnu"
 	fi
 	export CC_aarch64_unknown_linux_gnu="${CC_aarch64_unknown_linux_gnu:-$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER}"
+	# Large System Extensions' atomics and RCpc loads, inline, as our kernel's are, which every Arm machine type GCE has, from Neoverse N1 on: without them, each atomic is a call to a helper that checks for them (`__aarch64_cas8_acq_rel`, say).
+	export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:--C target-feature=+lse,+rcpc}"
 	# This checkout's toolchain, which builds them all, base-scheduler's echo client too, as base-scheduler's checkout names none; with aarch64's standard library for Linux.
 	toolchain=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
 	[ -n "$toolchain" ] || { echo "cloud/gcp_bench.sh: no toolchain's channel in rust-toolchain.toml" >&2; exit 2; }
@@ -186,7 +188,8 @@ if [ -n "$baseline" ]; then
 	build_kernel "$baseline" "$target/baseline" "$directory/baseline.elf"
 	build_image "$directory/baseline.elf" "$directory/baseline.tar.gz"
 fi
-cargo build -q --release --target "$arch-unknown-linux-gnu" --example bench
+# With its symbols, which Zig's linker would otherwise strip with the debug information, so that perf names the program's functions.
+CARGO_PROFILE_RELEASE_STRIP=none cargo build -q --release --target "$arch-unknown-linux-gnu" --example bench
 cp "$target/$arch-unknown-linux-gnu/release/examples/bench" "$directory/bench"
 # For an aarch64 client, with this checkout's toolchain, as found above; for x86_64's, with the one base-scheduler's checkout builds with, as before.
 client_toolchain=""
@@ -327,8 +330,12 @@ EOF
 linux_words=$(printf %q "$linux_parameters")
 cat >"$directory/linux.sh" <<EOF
 #!/bin/bash
-# Linux's own kernel parameters, from --linux-parameters: added to GRUB's command line, and the instance rebooted into them, once; and the command line said, so that it shows whether they were taken.
+# Which Linux guest this is, from its instance's metadata: linux, linux-tokio or linux-tuned.
+variant=\$(curl -fs -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-variant || echo linux)
+echo "bench-linux: guest \$variant"
+# Linux's own kernel parameters, from --linux-parameters, and, tuned, with its mitigations off: added to GRUB's command line, and the instance rebooted into them, once; and the command line said, so that it shows whether they were taken.
 words=$linux_words
+[ "\$variant" != linux-tuned ] || words="\${words:+\$words }mitigations=off"
 if [ -n "\$words" ] && [ ! -e /var/lib/bench-linux-parameters ]; then
 	touch /var/lib/bench-linux-parameters
 	printf 'GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT %s"\n' "\$words" >/etc/default/grub.d/99-bench.cfg
@@ -356,7 +363,11 @@ echo "bench-linux: cpuidle driver \$(cat /sys/devices/system/cpu/cpuidle/current
 serial=/dev/ttyS0
 [ -c /dev/ttyAMA0 ] && serial=/dev/ttyAMA0
 systemctl mask --now "serial-getty@\${serial#/dev/}.service" >/dev/null 2>&1
-nohup /usr/local/bin/bench both 7 >"\$serial" 2>&1 &
+# Tuned, each socket's receive busy-polls its device's queue for up to 50 µs before it waits, as poll and epoll do.
+[ "\$variant" != linux-tuned ] || sysctl -q net.core.busy_poll=50 net.core.busy_read=50
+scheduler=""
+[ "\$variant" != linux-tokio ] || scheduler=--tokio
+nohup /usr/local/bin/bench \$scheduler both 7 >"\$serial" 2>&1 &
 EOF
 # The client lasts the run: 10 minutes, and 16 a round at most.
 rounds=$(wc -w <<<"$order")
@@ -393,12 +404,12 @@ for guest in $order; do
 		[ "$guest" = base-kernel ] || image=$name-baseline
 		cloud gcloud compute instances create "$server" "${common[@]}" "${disk[@]}" "${small[@]}" --machine-type="$machine" --image="$image" --no-shielded-secure-boot ${profile:+--performance-monitoring-unit=architectural}
 		;;
-	linux)
+	linux | linux-tokio | linux-tuned)
 		# With --profile, the performance counters perf samples, and an external address, through which Debian's mirror gives perf; the firewall still admits only the run's own addresses.
 		linux_common=("${common[@]}")
 		[ -z "$profile" ] || linux_common=("${common[@]/,no-address/}")
 		cloud gcloud compute instances create "$server" "${linux_common[@]}" "${disk[@]}" --machine-type="$machine" \
-			--image-family="$debian" --image-project=debian-cloud --metadata-from-file=startup-script="$directory/linux.sh" ${profile:+--performance-monitoring-unit=architectural}
+			--image-family="$debian" --image-project=debian-cloud --metadata-from-file=startup-script="$directory/linux.sh" --metadata=bench-variant="$guest" ${profile:+--performance-monitoring-unit=architectural}
 		;;
 	esac
 	address=10.128.0.3
@@ -477,8 +488,16 @@ if [ -n "$profile" ]; then
 		# The round's guest, from the order, says which ELF names it.
 		round=${file#"$results/$name"-} round=${round%%-*}
 		elf="$results/$name.elf"
-		[ "$(cut -d' ' -f"$round" <<<"$(echo $order)")" != baseline ] || elf="$results/$name-baseline.elf"
-		python3 -I bench/profile.py "$elf" "$file" >"${file%.profile}.profile.txt" 2>&1 || true
+		case "$(cut -d' ' -f"$round" <<<"$(echo $order)")" in
+		baseline) elf="$results/$name-baseline.elf" ;;
+		# Linux's, perf's flat profile, which perf has named already.
+		linux*) elf="" ;;
+		esac
+		if [ -n "$elf" ]; then
+			python3 -I bench/profile.py "$elf" "$file" >"${file%.profile}.profile.txt" 2>&1 || true
+		else
+			cp "$file" "${file%.profile}.profile.txt"
+		fi
 		echo "--- ${file##*/}"
 		sed -n '1,/^By symbol/p' "${file%.profile}.profile.txt" | head -24
 	done

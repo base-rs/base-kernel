@@ -51,7 +51,9 @@ base-kernel-system = { path = "crates/system", version = "0.1.0", default-featur
 # The Linux guest of the benchmark comparison (`examples/bench.rs`, `bench/`).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 base-scheduler-iouring = { git = "https://github.com/base-rs/base-scheduler", branch = "main" }
+base-scheduler-tokio = { git = "https://github.com/base-rs/base-scheduler", branch = "main" }
 libc = "0.2"
+tokio = { version = "1.53.3", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 base-scheduler-conformance = { git = "https://github.com/base-rs/base-scheduler", branch = "main" }
