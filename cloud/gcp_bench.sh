@@ -491,7 +491,7 @@ for line in open(sys.argv[1]):
         if test == "echo":
             row["megabytes_per_second"] = row["requests_per_second"] * int(case.split("x")[1]) / 1e6
     except (ValueError, KeyError, TypeError, IndexError):
-        fields = line.split(" ", 5)
+        fields = line.rstrip("\n").split(" ", 5)
         row = {"round": fields[1] if len(fields) > 1 else "?", "guest": fields[2] if len(fields) > 2 else "?",
                "test": fields[3] if len(fields) > 3 else "?", "case": fields[4] if len(fields) > 4 else "?",
                "error": line.strip()[:200]}
@@ -513,7 +513,7 @@ for row in rows:
     print(f"{head} {rate} {megabytes} {row['p50_us']:9.0f} {row['p99_us']:9.0f}{cpu}")
 sys.exit(1 if not rows or any("error" in row for row in rows) else 0)
 EOF
-echo "cloud/gcp_bench.sh: results in $results/$name.json" >&2
+echo "cloud/gcp_bench.sh: results in $results/$name.json; each guest's medians by \`cargo bake cloud:benchmark:medians $results/$name.json\`" >&2
 # Each profile, as the client said it, named with its guest's ELF.
 if [ -n "$profile" ]; then
 	cp "$directory/bench.elf" "$results/$name.elf"
