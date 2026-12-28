@@ -5,81 +5,192 @@
 # the toolchain, or the publishing this workflow trusts; pin them to SHAs if that changes.
 name: Publish to crates.io
 
+# A commit that raises the workspace version is a release. Pull requests and
+# the merge queue run the `check` job, which validates such a change. When a
+# pull request merges and changed a Cargo manifest, the `dispatch` job, which holds
+# no secrets, runs this workflow on main for the merged commit; when that commit
+# raises the version, the run publishes it, tags it, and creates its GitHub Release.
+# Re-run a failed dispatched run to finish its release.
 on:
-  push:
-    branches:
-      - main
   pull_request:
     branches:
       - main
+    types: [opened, synchronize, reopened, closed]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The full commit ID of a merged release commit on main.
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+# Each step has a timeout, 5 minutes, or 10 for the tests, which take longer as a project grows,
+# so that a step that stalls, such as an install or a download, fails in minutes rather than at its
+# job's timeout, and a re-run handles a transient failure.
 jobs:
   check:
+    # A run for a merged commit checks only a commit on main.
+    if: >-
+      (github.event_name == 'pull_request' && github.event.action != 'closed') ||
+      github.event_name == 'merge_group' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
       release: ${{ steps.detect.outputs.release }}
       version: ${{ steps.detect.outputs.version }}
     steps:
+      # A run for a merged commit checks out that commit; otherwise the merge candidate.
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
+          ref: ${{ inputs.sha }}
           fetch-depth: 0
           persist-credentials: false
+      # Anyone who can run this workflow chooses the commit, so check that it was merged
+      # before any of its code runs, rather than leaving that to the code being checked.
+      - name: Check the merged commit
+        timeout-minutes: 5
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+        # A plain `grep` reads all of its input, so `git rev-list` never fails on a closed pipe.
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          if ! git rev-list --first-parent refs/remotes/origin/main | grep -xF "$RELEASE_SHA" > /dev/null; then
+            echo "::error::$RELEASE_SHA is not on the first-parent history of main, so it was not merged; this run checks and publishes only merged commits."
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 5
         with:
           components: clippy, rustfmt
       - name: Install Bake launcher
+        timeout-minutes: 5
         run: cargo install cargo-bake --version 0.3.0 --locked
-      - name: Detect an explicit release request
+      - name: Detect a version change
+        timeout-minutes: 5
         id: detect
         env:
-          BAKE_BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          BAKE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: cargo bake --locked cargo:release:detect --base "$BAKE_BEFORE" --sha "$BAKE_SHA"
+          BAKE_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: cargo bake --locked cargo:release:detect --sha "$BAKE_SHA"
       - name: Validate release candidate
+        timeout-minutes: 5
         if: steps.detect.outputs.release == 'true'
         run: cargo bake --locked cargo:release
+      # A merged commit that is not a release has nothing more to check here.
       - name: Check formatting
+        timeout-minutes: 5
+        if: github.event_name != 'workflow_dispatch' || steps.detect.outputs.release == 'true'
         run: cargo fmt --all -- --check
       - name: Run Clippy
+        timeout-minutes: 5
+        if: github.event_name != 'workflow_dispatch' || steps.detect.outputs.release == 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests
-        if: github.event_name == 'push'
+        timeout-minutes: 10
+        if: github.event_name == 'workflow_dispatch' && steps.detect.outputs.release == 'true'
         run: cargo test --workspace --locked
 
   publish:
     needs: check
-    if: github.event_name == 'push' && needs.check.outputs.release == 'true'
+    if: github.event_name == 'workflow_dispatch' && needs.check.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: crates-io
-    concurrency: release-${{ github.ref }}
+    # Runs for one commit, such as a re-run and a second request, wait for each other.
+    # Releases are separate commits, so a waiting release never replaces another.
+    concurrency: release-${{ inputs.sha }}
     permissions:
       contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
+          ref: ${{ inputs.sha }}
           fetch-depth: 0
           persist-credentials: false
+      # Again before any of the commit's code runs with this job's credentials.
+      - name: Check the merged commit
+        timeout-minutes: 5
+        env:
+          RELEASE_SHA: ${{ inputs.sha }}
+        # A plain `grep` reads all of its input, so `git rev-list` never fails on a closed pipe.
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          if ! git rev-list --first-parent refs/remotes/origin/main | grep -xF "$RELEASE_SHA" > /dev/null; then
+            echo "::error::$RELEASE_SHA is not on the first-parent history of main, so it was not merged; this run checks and publishes only merged commits."
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 5
       - name: Install Bake launcher
+        timeout-minutes: 5
         run: cargo install cargo-bake --version 0.3.0 --locked
-      - name: Find workspace packages that need publishing
+      # Before anything is published: the commit is on main's first-parent history, the
+      # workflow's token can tag it, and every package is already on crates.io.
+      - name: Check that the release can be published and tagged
+        timeout-minutes: 5
         id: packages
         env:
+          GH_TOKEN: ${{ github.token }}
           BAKE_VERSION: ${{ needs.check.outputs.version }}
-        run: cargo bake --locked cargo:publish:pending --version "$BAKE_VERSION"
+          BAKE_SHA: ${{ inputs.sha }}
+        run: cargo bake --locked cargo:release:check --version "$BAKE_VERSION" --sha "$BAKE_SHA" --branch main
       - uses: rust-lang/crates-io-auth-action@v1
+        timeout-minutes: 5
         id: auth
         if: steps.packages.outputs.has_packages == 'true'
+      - name: Explain a failed crates.io authentication
+        timeout-minutes: 5
+        if: failure() && steps.auth.outcome == 'failure'
+        run: |
+          echo "::error::crates.io refused this workflow's token. Each crate needs publish.yml in this repository's crates-io environment as a trusted publisher; register a missing one with \`cargo bake cargo:trusted-publishing:configure PACKAGE\` and a crates.io owner's token in CARGO_REGISTRY_TOKEN, then re-run this run."
       - name: Publish workspace and create GitHub Release
+        timeout-minutes: 5
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           BAKE_VERSION: ${{ needs.check.outputs.version }}
-          BAKE_SHA: ${{ github.sha }}
-        run: cargo bake --locked cargo:release:publish --version "$BAKE_VERSION" --sha "$BAKE_SHA"
+          BAKE_SHA: ${{ inputs.sha }}
+        run: cargo bake --locked cargo:release:publish --version "$BAKE_VERSION" --sha "$BAKE_SHA" --branch main
+
+  # Run this workflow on main for a merged pull request's commit. Only a change to a Cargo
+  # manifest can raise the workspace version; the dispatched run decides whether it does.
+  dispatch:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Request publication of the merged commit
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- ':(glob)**/Cargo.toml'; then
+            echo "No Cargo manifest changed, so there is nothing to publish."
+            exit 0
+          fi
+          if ! gh workflow run publish.yml --repo "$GITHUB_REPOSITORY" --ref main -f sha="$MERGED_SHA"; then
+            echo "::error::Could not start the publish run. If $MERGED_SHA is a release, start it with: gh workflow run publish.yml --ref main -f sha=$MERGED_SHA"
+            exit 1
+          fi
+          echo "Requested a publish run on main for $MERGED_SHA." >> "$GITHUB_STEP_SUMMARY"
