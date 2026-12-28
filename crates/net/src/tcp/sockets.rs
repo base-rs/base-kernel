@@ -875,8 +875,10 @@ impl TcpSockets {
         }
         if matches!(how, Shutdown::Write | Shutdown::Both) {
             if pending {
-                // Reading is shut down all the same: its readers are woken to find the end, as they would be by the transmission below.
-                self.wake(id.index, false);
+                // Reading, if shut down too, is shut down all the same: its readers are woken to find the end, as they would be by the transmission below.
+                if how == Shutdown::Both {
+                    self.wake(id.index, false);
+                }
                 return Err(Error::WouldBlock);
             }
             connection.shutdown_write();

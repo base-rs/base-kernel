@@ -305,6 +305,7 @@ struct Keeping {
     registered: Option<Registered>,
 }
 
+/// A reader's registration as it was made: the socket's reader epoch then, and the identity of the waker it registered (`identity`).
 struct Registered {
     epoch: u32,
     waker: (usize, usize),
