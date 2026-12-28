@@ -481,7 +481,7 @@ Then the comparison with Linux made fair. Linux's server is profiled too, by `pe
 | Echo 8x65536, MB/s; CPU µs a request | 1,178.5; 22.2 | 1,181.2; 28.1 | 1,181.2; 28.3 | 1,181.2; 26.6 |
 | Echo 1x65536, requests/s; CPU µs a request | 12.7k; 19.9 | 10.9k; 28.0 | 10.8k; 28.3 | 11.0k; 26.0 |
 
-Tokio serves as Native does on Linux, within 1% at 64 connections, though it costs 5% more CPU over one connection of 64-byte messages, so the runtime is not what limits Linux; tuning gains it 9–10%, so the tuned guest is the reference. Against it, ours serves 1.93 times its HTTP requests and 1.56 times its echo, with the client limiting ours at 88% and 72% of its CPU, at about 880,000 HTTP requests a second and 740,000 echoes; by CPU time a request, ours could serve 2.1 times its HTTP and 2.2 times its echo. Inline atomics changed nothing measurable in Linux: 417k HTTP requests a second at 2.27 µs, against 421k at 2.25 µs without them, in an earlier run whose base-kernel rounds were as much faster. The 64 KiB echoes over 8 connections are at the network's limit for both, ours 0.2% below Linux's, which is still to be explained.
+Tokio serves as Native does on Linux, within 1% at 64 connections, though it costs 5% more CPU over one connection of 64-byte messages, so the runtime is not what limits Linux; tuning gains it 9–10%, so the tuned guest is the strongest. Against it, ours serves 1.93 times its HTTP requests and 1.56 times its echo, with the client presumably limiting ours at 88% and 72% of its CPU, at about 880,000 HTTP requests a second and 740,000 echoes; by CPU time a request, ours could serve 2.1 times its HTTP and 2.2 times its echo. Inline atomics changed nothing measurable in Linux: 417k HTTP requests a second at 2.27 µs, against 421k at 2.25 µs without them, in an earlier run whose base-kernel rounds were as much faster. The 64 KiB echoes over 8 connections are at the network's limit for both, ours 0.2% below Linux's, which is still to be explained.
 
 Deferring the receive interrupt to the idle loop, which would watch the receive queue's next entry while it polls, as Linux's `napi_defer_hard_irqs` does, and ask for the interrupt only before it halts, was tried and set aside: gVNIC's DQO device writes completions back only while the queue's interrupt is enabled, so the interrupt it was to save still fires on the machines that use DQO, C3, C4 and Axion. It would suit virtio-net and GQI.
 
@@ -519,9 +519,62 @@ The proposed order:
 
 The first release's order stands for now: IPv6, DNS, then the clouds. The clouds step needs working ENA and gVNIC drivers, which are this proposal's starting point. Their performance features, and the rest of the proposal, then go into the zero-copy step and later work, in the order measurements on the clouds' own VMs give.
 
+## Run to completion (proposed)
+
+A proposal, not yet scheduled: to reach the threefold goal in [throughput against Linux](../design/throughput-against-linux.md), by doing less work per request on the path both kernels share.
+
+A profile of HTTP over 64 connections on a c4a-standard-4 put base-kernel's 1.29 µs per request at:
+
+| Category | ns per request |
+|---|---|
+| TCP/IP (`crates/net`) | 411 |
+| base-scheduler's runtime: task polls, wakes and queues | 329 |
+| gVNIC driver | 131 |
+| Application | 107 |
+| Locks and atomics, almost all of them shards' spin locks | 94 |
+| Shard layer, scheduler and socket glue | 76 |
+| Copies | 70 |
+| Clock reads | 51 |
+| Other | 21 |
+
+Moving work between tasks and locks costs about 500 ns of that: the runtime, the locks, the shard layer and the scheduler. On the benchmark's path, by the code:
+
+- A request takes its shard's lock about three times. `read_into` attempts the read and, finding nothing, registers its wait in one hold (`socket::wait_for`), then attempts it again in another after its wake; `write` takes one (`tcp_write`); and the owner's poll takes one that a turn's requests share.
+- Each read and write runs in a `Shard::transmit`, and every `Shard::transmit` reads the clock and flushes the transmit queue. The flush rings the queue's doorbell when frames are pending, so there is one doorbell for each `write` rather than one for each batch of writes.
+- On gVNIC, a request and its response are copied five times between them. The request is copied into the connection's receive buffer and out to the reader's. The response is copied by the application itself, into the send queue's chunks, and, being under the 512-byte copybreak, into the frame. DQO's receive queues hand frames over in place, so there is no gathering copy, as there is on virtio-net.
+- Native's per-scheduler `outstanding` counter is written on every schedule and retirement, and read by the steal search and by draining.
+- It allocates nothing but a 4 KiB send chunk about every 52 responses.
+
+On a c4a-standard-1 server, the measured configuration, a request costs 0.99 µs, presumably partly because one CPU shares no cache lines: shard locks stay on their CPU, the `outstanding` counter's line moves nowhere, and there is no other worker to steal from. So the first step is a profile there, and the costs below are candidates until it ranks them.
+
+`KernelWorker::turn` polls the shards and wakes the tasks with work, then returns; Native runs those tasks in the batch after the turn. So every response is written outside the owner's turn, by a task in the batch that follows it.
+
+### Candidates
+
+1. **Doorbells once a batch.** When the shard's owner writes, defer the transmit doorbell from its `Shard::transmit` to the worker's next turn, which Native takes between every two batches and before it parks, and whose poll flushes already, so that a batch's responses share one doorbell. A write from any other thread flushes at once, as now: `Shard::transmit` already tells the owner from others, to decide whether to wake it. Two cases still hold frames:
+   - **A worker stuck in one poll.** Something else must ring its deferred doorbell after a bound: for example, the kernel's `KernelMonitorHost` checking the shards around Native's monitor pass, which comes every half of the stall threshold while a worker is awake, so within about a millisecond. When no CPU is idle, as on a single CPU or with every CPU busy, no monitor pass runs and the doorbell waits, as rescue itself does then (base-scheduler's stall rescue, decision 17); on a single CPU, a stuck poll holds everything anyway.
+   - **A full queue, and bulk transfer.** A write that fills the queue must still flush at once, and a 64 KiB write's frames would otherwise wait for the rest of the batch before the device starts on them.
+2. **The clock once a turn.** Read it once per turn rather than in every `Shard::transmit`. Round-trip-time samples and timers would then see a time up to a turn and its batch old, which on Axion can exceed a 20–30 µs round trip; whether that is acceptable is to be checked against the TCP tests.
+3. **One fewer copy, for owned reads.** An owned `read` takes its buffer from the pool only once data is there, so that a waiting reader holds none. Posting it to the socket before waiting would let the owner's poll put received payload straight into it, skipping the connection's receive buffer. That costs the property, and brings the posted buffer under the cancellation and owned-buffer retention contracts. It would not help the benchmark as it stands unless the benchmark moved to owned reads on both kernels, since borrowed reads (`read_into`, the benchmark's) cannot do this: their buffers exist only within a poll, and base-scheduler's `design/worker-progress.md` forbids keeping borrowed payload pointers.
+4. **Fewer lock holds.** The remaining holds are a read's two and a write's one. Counting acquisitions per request, as the 32-connection investigation above did, comes before any change.
+5. **Run to completion.** The shard's owner polls its device, processes TCP, and runs the connection tasks the turn woke within the same turn, so that a request costs one device poll, the handler and one flush, without a wake through Native's queues. This conflicts with base-scheduler's requirements as they stand:
+   - its `design/worker-progress.md` requires that completion collection not poll application futures inline;
+   - its stall rescue and selector affinity treat a worker as stuck when it does not reach a turn boundary, and tasks run inside a driver turn are in no queue rescue can move.
+
+   Native already runs the tasks a turn woke in the batch after it. What running to completion would remove is each request's wake through Native: the waker's schedule path, the `outstanding` updates, and the ready queue's push and pop. So it needs base-scheduler's requirements revised first, or a shape that keeps tasks where rescue can reach them: for example, a cheaper path in Native for a task that an affine worker's own turn wakes.
+
+Each candidate is one change, measured against the main branch on a c4a-standard-1 server with `--baseline PATH` and `baseline` in the order.
+
+### Risks
+
+- **Stall rescue.** A worker must not hold its shard's lock while it polls application code, or a task stuck in one poll would stop stall rescue from reaching that shard.
+- **Stranded frames.** A deferred doorbell must have an owner that rings it, even when the owner's worker is stuck in one poll.
+- **Latency.** Batching must not hold a response past the worker's next turn. With 64 closed-loop connections, latency follows throughput, so this needs a measurement at a fixed offered rate, not only the closed-loop p99.
+- **Fairness between connections.** Running woken tasks sooner needs the same bound per turn that `BATCH` gives receiving, so that one busy connection cannot starve the rest.
+
 ## Open questions
 
-- Performance targets for milestones 5–7, relative to the Linux guest; the current baseline is in [the proof of concept's record](hermit.md#measurements).
+- Performance targets beyond those in [throughput against Linux](../design/throughput-against-linux.md): for x86 machine types, other clouds, and Firecracker and Cloud Hypervisor; the proof of concept's baseline is in [its record](hermit.md#measurements).
 - Receive steering beyond tap multiqueue: whether `VIRTIO_NET_F_RSS` or a device's own steering keeps flows on the queue that transmits on them, as a tap device does (milestone 6), which decides how often frames are forwarded between shards.
 - Whether the standard-library interface stays stable enough across Rust releases, given that Hermit publishes `rust-std-hermit` for specific releases.
 - Debugging support beyond the serial console: QEMU's GDB stub with symbols, per-shard counters, packet capture.
