@@ -367,6 +367,8 @@ systemctl mask --now "serial-getty@\${serial#/dev/}.service" >/dev/null 2>&1
 [ "\$variant" != linux-tuned ] || sysctl -q net.core.busy_poll=50 net.core.busy_read=50
 scheduler=""
 [ "\$variant" != linux-tokio ] || scheduler=--tokio
+# Said to the script's output, as the server's own is not: which scheduler serves.
+echo "bench-linux: serving with bench \${scheduler:+\$scheduler }both 7"
 nohup /usr/local/bin/bench \$scheduler both 7 >"\$serial" 2>&1 &
 EOF
 # The client lasts the run: 10 minutes, and 16 a round at most.
