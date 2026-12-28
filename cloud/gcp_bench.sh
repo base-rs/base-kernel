@@ -64,8 +64,8 @@ if [ -n "$offered_file" ]; then
 	[ -n "$lines" ] || { echo "cloud/gcp_bench.sh: $offered_file offers no rate (--offered FILE)" >&2; exit 2; }
 	malformed=$(grep -Evx '(http|echo) [1-9][0-9]* [1-9][0-9]*' <<<"$lines" || true)
 	[ -z "$malformed" ] || { echo "cloud/gcp_bench.sh: each line of $offered_file says TEST CONNECTIONS RATE, TEST http or echo, and both numbers positive, not: $(head -1 <<<"$malformed") (--offered FILE)" >&2; exit 2; }
-	repeated=$(cut -d' ' -f1,2 <<<"$lines" | sort | uniq -d | head -1)
-	[ -z "$repeated" ] || { echo "cloud/gcp_bench.sh: $offered_file offers $repeated connections more than one rate (--offered FILE)" >&2; exit 2; }
+	repeated=$(awk 'seen[$1 " " $2]++ { print $1 " " $2; exit }' <<<"$lines")
+	[ -z "$repeated" ] || { echo "cloud/gcp_bench.sh: $offered_file offers more than one rate for \`$repeated\`, a test and its connections (--offered FILE)" >&2; exit 2; }
 	offered=$(tr '\n' ';' <<<"$lines")
 fi
 # How long a round may take: its 24 unpaced measurements and one for each offer, each warmed up for 3 s, measured for its seconds and sampled for about 5 s more, and 468 s besides, for a server to start, as linux-tuned's reboot takes; 900 s with the defaults and no offers. A server may last as long and 15 minutes more, and the client 10 minutes and a minute more than each round.

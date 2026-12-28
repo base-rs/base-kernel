@@ -15,6 +15,8 @@ pub const SATURATED: f64 = 0.95;
 pub const REFERENCE_SATURATED: f64 = 0.90;
 /// A guest kept up with an offered rate when its median rate achieved is at least this share of it.
 pub const KEPT_UP: f64 = 0.99;
+/// The least multiple at equal load the requirement allows at any number of connections at which Linux is saturated.
+pub const REQUIRED: f64 = 2.0;
 /// The share of the unpaced rate of the Linux guest serving the least at a number of connections that is offered there: so that every guest can serve it, below its limit.
 pub const OFFERED_SHARE: f64 = 0.90;
 
@@ -38,6 +40,8 @@ pub struct EqualLoad {
     pub geometric_mean: Option<f64>,
     pub not_compared: Vec<NotCompared>,
     pub not_offered: Vec<u32>,
+    /// Whether the requirement holds for the test: a level compared, each multiple at least `REQUIRED`, the compared guest measured and keeping up at every level offered a rate, and every level at which Linux is saturated offered one.
+    pub holds: bool,
 }
 
 /// A number of connections offered a rate but not compared.
@@ -51,7 +55,9 @@ pub struct NotCompared {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
-    /// The compared guest, a Linux guest, or a metric of one, is missing.
+    /// The compared guest, or a metric of it, is missing, as where its measurements failed: a violation of the requirement where Linux is saturated, as it cannot be shown to hold.
+    Unmeasured,
+    /// A Linux guest, or a metric of one, is missing.
     Incomplete,
     /// The guests were not all offered the same rate.
     UnequalRates,
@@ -243,7 +249,7 @@ pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
                     }),
                 }
             }
-            let not_offered = measured(&summary, test, size)
+            let not_offered: Vec<u32> = measured(&summary, test, size)
                 .into_iter()
                 .filter(|(_, measurement)| {
                     capacity(measurement, server_cpus).is_some_and(|(saturated, _)| saturated)
@@ -256,9 +262,16 @@ pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
                 })
                 .collect();
             let multiples: Vec<f64> = levels.iter().map(|level| level.multiple).collect();
+            let minimum = multiples.iter().copied().min_by(f64::total_cmp);
+            let holds = minimum.is_some_and(|minimum| minimum >= REQUIRED)
+                && not_offered.is_empty()
+                && !not_compared
+                    .iter()
+                    .any(|level| matches!(level.reason, Reason::Unmeasured | Reason::Behind));
             EqualLoad {
                 test: offered,
-                minimum: multiples.iter().copied().min_by(f64::total_cmp),
+                minimum,
+                holds,
                 geometric_mean: geometric_mean(&multiples),
                 levels,
                 not_compared,
@@ -345,9 +358,13 @@ fn load_level(
         .guests
         .iter()
         .find(|guest| guest.guest == name)
-        .ok_or(Reason::Incomplete)?;
-    let offered = median(ours, Metric::OfferedRequestsPerSecond).ok_or(Reason::Incomplete)?;
-    let ours = medians(ours).ok_or(Reason::Incomplete)?;
+        .ok_or(Reason::Unmeasured)?;
+    let offered = median(ours, Metric::OfferedRequestsPerSecond).ok_or(Reason::Unmeasured)?;
+    let ours = medians(ours).ok_or(Reason::Unmeasured)?;
+    // Whether it kept up depends on its own medians alone, so that what the Linux guests lack cannot hide it.
+    if ours.rate < KEPT_UP * offered {
+        return Err(Reason::Behind);
+    }
     let mut kept = Vec::new();
     let mut behind = Vec::new();
     for guest in measurement.guests.iter().filter(linux) {
@@ -361,9 +378,6 @@ fn load_level(
         } else {
             kept.push((guest.guest.as_str(), medians));
         }
-    }
-    if ours.rate < KEPT_UP * offered {
-        return Err(Reason::Behind);
     }
     if kept.is_empty() && behind.is_empty() {
         return Err(Reason::Incomplete);
@@ -526,7 +540,8 @@ impl fmt::Display for Sweep {
                     .iter()
                     .map(|level| {
                         let reason = match level.reason {
-                            Reason::Incomplete => "lacking a guest or a metric".to_owned(),
+                            Reason::Unmeasured => format!("{} not measured", self.guest),
+                            Reason::Incomplete => "lacking a Linux guest or a metric".to_owned(),
                             Reason::UnequalRates => "offered unequal rates".to_owned(),
                             Reason::Behind => {
                                 format!("{} fell behind the offered rate", self.guest)
@@ -549,6 +564,10 @@ impl fmt::Display for Sweep {
                     joined(&test.not_offered)
                 );
             }
+            text += &format!(
+                "  requirement, at least {REQUIRED:.0}x at every number of connections at which Linux is saturated: {}\n",
+                if test.holds { "met" } else { "not met" }
+            );
         }
         for test in &self.tests {
             text += &format!(

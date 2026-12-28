@@ -72,15 +72,14 @@ impl Metric {
         }
     }
 
-    /// Decimal places to show: none for rates, offered or measured, and latencies in whole microseconds, one for megabytes, two for CPUs.
+    /// Decimal places to show: none for rates, offered or measured, and latencies in whole microseconds, one for megabytes and send delays, two for CPUs.
     fn precision(self) -> usize {
         match self {
             Self::OfferedRequestsPerSecond
             | Self::RequestsPerSecond
             | Self::MedianLatency
-            | Self::TailLatency
-            | Self::SendDelay => 0,
-            Self::MegabytesPerSecond => 1,
+            | Self::TailLatency => 0,
+            Self::MegabytesPerSecond | Self::SendDelay => 1,
             Self::BusyCpus | Self::CpuPerRequest | Self::ClientBusyCpus => 2,
         }
     }

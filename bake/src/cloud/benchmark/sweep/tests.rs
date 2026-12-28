@@ -191,6 +191,7 @@ fn shows_each_level_and_both_aggregates() {
          \x20 connections   offered/s requests/s CPU µs  busy  least CPU   CPU µs  multiple  behind\n\
          \x20 at equal load: least none, geometric mean none, of CPU time per request over 0 levels\n\
          \x20 Linux saturated unpaced but not offered a rate, by number of connections: 64\n\
+         \x20 requirement, at least 2x at every number of connections at which Linux is saturated: not met\n\
          http, unpaced\n\
          \x20 connections  requests/s CPU µs  busy client  reference   requests/s  busy  least CPU   CPU µs  multiple by   counts CPU ×\n\
          \x20          64      900000   1.00  0.83   7.80  linux           450000  0.94  linux         2.00      2.00 CPU  yes     2.00\n\
@@ -252,9 +253,9 @@ fn compares_cpu_time_per_request_where_every_guest_was_offered_the_same_rate() {
         reasons,
         [
             // Without base-kernel, its offered rate, or a metric of it.
-            (1, Reason::Incomplete),
-            (2, Reason::Incomplete),
-            (4, Reason::Incomplete),
+            (1, Reason::Unmeasured),
+            (2, Reason::Unmeasured),
+            (4, Reason::Unmeasured),
             // base-kernel behind the offered rate, which the requirement counts as a violation.
             (8, Reason::Behind),
             // A Linux guest's offered rate missing, or unequal, or a metric of it missing.
@@ -268,6 +269,8 @@ fn compares_cpu_time_per_request_where_every_guest_was_offered_the_same_rate() {
         ]
     );
     assert!(http.not_offered.is_empty());
+    // base-kernel behind its offered rate fails the requirement, whatever the least multiple.
+    assert!(!http.holds);
     // A Linux guest behind the offered rate is named and left out; of those that kept up, the least CPU time per request is compared.
     let behind = &http.levels[0];
     assert_eq!(
@@ -302,7 +305,8 @@ fn shows_each_level_at_equal_load() {
          \x20          64      400000     399000   1.00  0.40  linux         2.10      2.10  linux-tuned\n\
          \x20         128      390000     390000   0.80  0.40  linux         2.00      2.50  -\n\
          \x20 at equal load: least 2.10x, geometric mean 2.29x, of CPU time per request over 2 levels\n\
-         \x20 not compared, by number of connections: 1, lacking a guest or a metric; 2, lacking a guest or a metric; 4, lacking a guest or a metric; 8, base-kernel fell behind the offered rate; 16, lacking a guest or a metric; 32, offered unequal rates; 256, lacking a guest or a metric; 512, every Linux guest fell behind the offered rate; 1024, lacking a guest or a metric\n"
+         \x20 not compared, by number of connections: 1, base-kernel not measured; 2, base-kernel not measured; 4, base-kernel not measured; 8, base-kernel fell behind the offered rate; 16, lacking a Linux guest or a metric; 32, offered unequal rates; 256, lacking a Linux guest or a metric; 512, every Linux guest fell behind the offered rate; 1024, lacking a Linux guest or a metric\n\
+         \x20 requirement, at least 2x at every number of connections at which Linux is saturated: not met\n"
     );
 }
 
@@ -313,9 +317,11 @@ fn lists_nothing_as_not_compared_when_every_level_at_equal_load_is() {
         .filter(|line| line.contains(r#""case": "128""#))
         .map(|line| line.trim().trim_end_matches(','))
         .collect();
-    let text = compare(&run(&rows.join(",")), "base-kernel", 64, 1).to_string();
+    let sweep = compare(&run(&rows.join(",")), "base-kernel", 64, 1);
+    assert!(sweep.equal_load[0].holds);
+    let text = sweep.to_string();
     assert!(
-        text.ends_with("of CPU time per request over 1 levels\n"),
+        text.ends_with("of CPU time per request over 1 levels\n  requirement, at least 2x at every number of connections at which Linux is saturated: met\n"),
         "{text}"
     );
 }
@@ -349,4 +355,20 @@ fn offers_a_share_of_the_slowest_linux_guest_where_linux_is_saturated() {
 fn names_each_saturated_number_of_connections_not_offered_a_rate() {
     let sweep = compare(&run(&format!("{ROWS},{OFFERED}")), "base-kernel", 64, 1);
     assert_eq!(sweep.equal_load[0].not_offered, [2048, 4096, 8192, 16384]);
+    assert!(!sweep.equal_load[0].holds);
+}
+
+#[test]
+fn says_base_kernel_fell_behind_whatever_the_linux_guests_lack() {
+    let rows = r#"
+        {"guest": "base-kernel", "test": "echo-offered", "case": "64x64", "offered_requests_per_second": 300000.0, "requests_per_second": 200000.0, "busy_cpus": 0.9, "cpu_us": 3.0},
+        {"guest": "linux", "test": "echo-offered", "case": "64x64", "requests_per_second": 300000.0},
+        {"guest": "base-kernel", "test": "echo-offered", "case": "128x64", "offered_requests_per_second": 300000.0, "requests_per_second": 300000.0, "busy_cpus": 0.3, "cpu_us": 1.5},
+        {"guest": "linux", "test": "echo-offered", "case": "128x64", "offered_requests_per_second": 300000.0, "requests_per_second": 300000.0, "busy_cpus": 0.8, "cpu_us": 2.4}
+    "#;
+    let echo = &compare(&run(rows), "base-kernel", 64, 1).equal_load[0];
+    assert_eq!(echo.not_compared[0].reason, Reason::Behind);
+    // A multiple below two fails the requirement too.
+    assert!((echo.minimum.unwrap() - 1.6).abs() < 1e-12);
+    assert!(!echo.holds);
 }
