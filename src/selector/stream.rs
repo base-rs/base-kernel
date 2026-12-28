@@ -5,7 +5,7 @@
 //!
 //! Reads wait for data, its end, or an error, then copy what is there. Borrowed writes copy what fits into the connection's send buffer, after any owned output; owned output (`submit`) is handed to the socket, which copies it as room appears, without the writer, and releases it when it is copied, or takes a long one whole, without copying it, and releases it once its bytes are acknowledged. Closing a writer abandons the owned output not yet copied.
 
-use super::socket::{Attempt, KernelSocket, Place, io_error, wait_for};
+use super::socket::{Attempt, KernelSocket, Place, Waiting, io_error, wait_for, wait_with};
 use super::{Core, KernelSelector, NameResolver};
 use base_kernel_net::{Error, tcp};
 use base_kernel_system::network;
@@ -37,6 +37,8 @@ pub struct KernelStreamReader<'scheduler> {
     place: Arc<Place>,
     pool: Option<HeapBufferPool>,
     closed: bool,
+    /// Its wait for its next read, kept between reads (`Waiting::keeping`), made by its first.
+    waiting: Option<Waiting>,
 }
 
 impl KernelStreamReader<'_> {
@@ -55,13 +57,24 @@ impl KernelStreamReader<'_> {
         if buffers.iter().all(|buffer| buffer.is_empty()) {
             return Ok(0);
         }
-        wait_for(
+        let place = &self.place;
+        let waiting = self
+            .waiting
+            .get_or_insert_with(|| Waiting::keeping(place.get()));
+        wait_with(
             self.selector,
-            &self.place,
+            place,
             cancellation,
+            waiting,
             |network, id| match network
                 .transmit(|stack, now, sink| stack.tcp_read(id, buffers, peek, now, sink))
             {
+                // Data read, and none left: the next read is likely to wait, so it registers now.
+                Ok(count)
+                    if count > 0 && !peek && network.stack().tcp_readable(id) == Ok(false) =>
+                {
+                    Attempt::DoneKeeping(Ok(count))
+                }
                 Ok(count) => Attempt::Done(Ok(count)),
                 Err(Error::WouldBlock) => Attempt::Readable,
                 Err(error) => Attempt::Done(Err(io_error(error).into())),
@@ -206,6 +219,8 @@ impl SocketStreamReader for KernelStreamReader<'_> {
 
     async fn close(&mut self) -> io::Result<()> {
         self.closed = true;
+        // Its kept wait, if any, forgotten.
+        self.waiting = None;
         Ok(())
     }
 }
@@ -391,6 +406,7 @@ impl<R: NameResolver> SocketStreamReading for KernelSelector<R> {
             place: socket.require_tcp()?.clone(),
             pool: None,
             closed: false,
+            waiting: None,
         })
     }
 
@@ -405,6 +421,7 @@ impl<R: NameResolver> SocketStreamReading for KernelSelector<R> {
             place: socket.require_tcp()?.clone(),
             pool: Some(pool),
             closed: false,
+            waiting: None,
         })
     }
 }

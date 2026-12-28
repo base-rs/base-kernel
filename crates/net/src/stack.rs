@@ -18,8 +18,10 @@ use crate::tcp::{self, Owner, TcpSockets};
 use crate::udp_sockets::{Datagram, SocketId, UdpSockets};
 use crate::{Interface, address, slaac, udp};
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::sync::atomic::AtomicU32;
 use core::task::Waker;
 #[cfg(feature = "ipv4")]
 use ipv4::address;
@@ -955,6 +957,11 @@ impl Stack {
         previous: Option<tcp::Registration>,
     ) -> Result<tcp::Registration, Error> {
         self.tcp.wait_writable(id, waker, previous)
+    }
+
+    /// The socket's reader epoch (`TcpSockets::reader_epoch`).
+    pub fn tcp_reader_epoch(&mut self, id: tcp::SocketId) -> Result<Arc<AtomicU32>, Error> {
+        self.tcp.reader_epoch(id)
     }
 
     pub fn tcp_forget_waiter(&mut self, id: tcp::SocketId, registration: tcp::Registration) {

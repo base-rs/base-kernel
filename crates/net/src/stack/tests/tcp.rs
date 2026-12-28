@@ -1762,3 +1762,81 @@ fn grows_buffers_for_fast_connections_within_a_budget() {
         assert_eq!(stack.tcp.granted(), (0, 0));
     }
 }
+
+#[test]
+fn advances_the_reader_epoch_whenever_readers_are_taken() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    let epoch = stack.tcp_reader_epoch(server).unwrap();
+    assert!(
+        Arc::ptr_eq(&epoch, &stack.tcp_reader_epoch(server).unwrap()),
+        "made once"
+    );
+    let advanced = || epoch.load(Ordering::SeqCst);
+    // Data with no reader waiting leaves it.
+    stack.tcp_write(client, &[b"a"], 0, &mut frames).unwrap();
+    effects(&mut stack);
+    assert_eq!(advanced(), 0);
+    assert_eq!(read(&mut stack, server, 8).unwrap(), b"a");
+    // A reader woken by data advances it.
+    let (woken, reader) = waker();
+    stack.tcp_wait_readable(server, &reader, None).unwrap();
+    stack.tcp_write(client, &[b"b"], 0, &mut frames).unwrap();
+    assert_eq!(advanced(), 1);
+    effects(&mut stack).0.into_iter().for_each(Waker::wake);
+    assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+    assert_eq!(read(&mut stack, server, 8).unwrap(), b"b");
+    // Forgetting a reader's registration does not, nor does moving it to the writers, nor waking a writer alone.
+    let registration = stack.tcp_wait_readable(server, &reader, None).unwrap();
+    stack.tcp_forget_waiter(server, registration);
+    let registration = stack.tcp_wait_readable(server, &reader, None).unwrap();
+    stack
+        .tcp_wait_writable(server, &reader, Some(registration))
+        .unwrap();
+    assert_eq!(stack.tcp_waiters(server), Ok(1));
+    assert_eq!(stack.take_all_waiters().len(), 1);
+    assert_eq!(advanced(), 1);
+    // Waking every waiter does, with a reader among them.
+    stack.tcp_wait_readable(server, &reader, None).unwrap();
+    assert_eq!(stack.take_all_waiters().len(), 1);
+    assert_eq!(advanced(), 2);
+    // So does closing the socket.
+    stack.tcp_wait_readable(server, &reader, None).unwrap();
+    stack.tcp_close(server, 0, &mut frames).unwrap();
+    assert_eq!(advanced(), 3);
+    assert_eq!(
+        stack.tcp_reader_epoch(server).map(drop),
+        Err(Error::InvalidSocket)
+    );
+}
+
+#[test]
+fn wakes_readers_when_reading_is_shut_down_before_owned_output_is_sent() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, _server) = connected(&mut stack);
+    // More than the send buffer can hold, so that some stays owned.
+    let output: Vec<u8> = vec![7; BUFFER_LIMIT + BUFFER];
+    stack
+        .tcp_submit(client, Box::new(output), 0, &mut frames)
+        .map_err(|(error, _)| error)
+        .unwrap();
+    effects(&mut stack);
+    let epoch = stack.tcp_reader_epoch(client).unwrap();
+    let (woken, reader) = waker();
+    stack.tcp_wait_readable(client, &reader, None).unwrap();
+    assert_eq!(
+        stack.tcp_shutdown(client, Shutdown::Both, 0, &mut frames),
+        Err(Error::WouldBlock),
+        "writing waits for the owned output"
+    );
+    assert_eq!(
+        epoch.load(Ordering::SeqCst),
+        1,
+        "reading is shut down at once"
+    );
+    effects(&mut stack).0.into_iter().for_each(Waker::wake);
+    assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+    assert_eq!(read(&mut stack, client, 8).unwrap(), b"");
+}
