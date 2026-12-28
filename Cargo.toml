@@ -16,9 +16,6 @@ members = [".", "crates/system", "crates/net", "crates/gvnic", "crates/devicetre
 [workspace.metadata.bake]
 manifest = "bake/Cargo.toml"
 
-[workspace.metadata.bake.release]
-reviewers = ["base-rs/maintainers"]
-
 [features]
 # IPv4, and every capability of the kernel's, so that an image runs on any platform; a platform's image builds only what it needs with `--no-default-features --features platform-…` (see `base-kernel-system`), and an image for any platform without IPv4 with `--no-default-features --features all-platforms`.
 default = ["ipv4", "all-platforms"]

@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
@@ -13,7 +15,8 @@ permissions:
 jobs:
   # The host: the protocols of `base-kernel-net` and the task package. The kernel compiles to nothing off its target, so the `kernel` job tests it.
   test:
-    runs-on: ubuntu-latest
+    # arm64: the host's protocol tests and the task package, on weakly ordered hardware.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -84,7 +87,8 @@ jobs:
         run: ./test.sh --release
 
   kernel-aarch64:
-    runs-on: ubuntu-latest
+    # arm64: the aarch64 kernel boots on an aarch64 host, under KVM where the runner offers it and under QEMU's TCG otherwise (crates/system/run.sh).
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -99,7 +103,7 @@ jobs:
             "https://github.com/hermit-os/rust-std-hermit/releases/download/$version/rust-std-$version-aarch64-unknown-hermit.tar.gz" | tar -xz -C "$RUNNER_TEMP"
           # The script takes no arguments: it installs the toolchain with rustup and the library into its sysroot.
           "$RUNNER_TEMP/rust-std-$version-aarch64-unknown-hermit/install.sh"
-      - name: Install QEMU for aarch64, which emulates it on the runner, and AAVMF, its UEFI firmware
+      - name: Install QEMU for aarch64 and AAVMF, its UEFI firmware
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-efi-aarch64
@@ -110,7 +114,7 @@ jobs:
         run: |
           cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features profiler -- -D warnings
           cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features platform-gce,profiler -- -D warnings
-      - name: Boot the examples and conformance suites built for aarch64, emulated
+      - name: Boot the examples and conformance suites built for aarch64
         run: ./test.sh --release --aarch64
 
   minimum-rust:
