@@ -331,7 +331,7 @@ linux_words=$(printf %q "$linux_parameters")
 cat >"$directory/linux.sh" <<EOF
 #!/bin/bash
 # Which Linux guest this is, from its instance's metadata: linux, linux-tokio or linux-tuned.
-variant=\$(curl -fs --retry 5 -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-variant)
+variant=\$(curl -fs --retry 5 --retry-all-errors -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/bench-variant)
 echo "bench-linux: guest \$variant"
 # Without it, nothing serves, so that the round fails rather than measure another guest under its name.
 case "\$variant" in
@@ -356,7 +356,9 @@ for vulnerability in /sys/devices/system/cpu/vulnerabilities/*; do
 done
 # With --profile, Linux's profiler, perf, from Debian, which this instance's external address reaches, and every symbol of the kernel's to be named.
 if [ -n "$profile" ]; then
-	DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q linux-perf >/dev/null 2>&1 || { apt-get -o DPkg::Lock::Timeout=300 update -q >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q linux-perf >/dev/null 2>&1; } || echo "bench-linux: perf could not be installed"
+	# Debian's package lists, which apt-daily may be refreshing at first boot, under a lock that apt-get update does not wait for: tried for up to 5 minutes; then perf, waiting for dpkg's locks.
+	timeout 300 sh -c 'until apt-get -q update >/dev/null 2>&1; do sleep 5; done'
+	DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q linux-perf >/dev/null 2>&1 || echo "bench-linux: perf could not be installed"
 	sysctl -q kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1
 	echo "bench-linux: \$(perf version 2>&1)"
 fi
@@ -504,17 +506,17 @@ if [ -n "$profile" ]; then
 			python3 -I bench/profile.py "$elf" "$file" >"${file%.profile}.profile.txt" 2>&1 || true
 		else
 			# With Rust's names demangled, where this host has llvm-cxxfilt, which perf 6.12 may leave in their v0 mangling.
-			if command -v llvm-cxxfilt >/dev/null; then
-				llvm-cxxfilt <"$file" >"${file%.profile}.profile.txt"
-			else
+			cxxfilt=$(llvm_tool cxxfilt BASE_KERNEL_CXXFILT)
+			if [ ! -x "$cxxfilt" ] || ! "$cxxfilt" <"$file" >"${file%.profile}.profile.txt"; then
 				cp "$file" "${file%.profile}.profile.txt"
 			fi
 		fi
 		echo "--- ${file##*/}"
 		if [ -n "$elf" ]; then
-			sed -n '1,/^By symbol/p' "${file%.profile}.profile.txt" | head -24
+			awk 'NR <= 24 { print } /^By symbol/ || NR >= 24 { exit }' "${file%.profile}.profile.txt"
 		else
-			grep -v '^#' "${file%.profile}.profile.txt" | grep -v '^ *$' | head -24
+			# In one process, which reads to the end, as a pipe into head would not, failing the script under pipefail.
+			awk '!/^#/ && !/^ *$/ && ++shown <= 24' "${file%.profile}.profile.txt"
 		fi
 	done
 	echo "cloud/gcp_bench.sh: profiles in $results/$name-*.profile.txt" >&2

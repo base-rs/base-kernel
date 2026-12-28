@@ -76,7 +76,9 @@ fn arguments() -> io::Result<Arguments> {
     Ok(Arguments {
         servers,
         address: arguments.get(start + 2).cloned(),
-        tokio: arguments[..start].iter().any(|argument| argument == "--tokio"),
+        tokio: arguments[..start]
+            .iter()
+            .any(|argument| argument == "--tokio"),
     })
 }
 
