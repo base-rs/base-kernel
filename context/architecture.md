@@ -519,9 +519,55 @@ The proposed order:
 
 The first release's order stands for now: IPv6, DNS, then the clouds. The clouds step needs working ENA and gVNIC drivers, which are this proposal's starting point. Their performance features, and the rest of the proposal, then go into the zero-copy step and later work, in the order measurements on the clouds' own VMs give.
 
+## Run to completion (proposed)
+
+A proposal, not yet scheduled: to reach the agreed target in [throughput against Linux](../design/throughput-against-linux.md), three times the Linux reference's requests per second, and then the proposed four to five times, by doing less work per request on the path both kernels share.
+
+A profile of HTTP over 64 connections on a c4a-standard-4 put base-kernel's 1.29 µs per request at:
+
+| Category | ns per request |
+|---|---|
+| TCP/IP (`crates/net`) | 411 |
+| base-scheduler's runtime: task polls, wakes and queues | 329 |
+| gVNIC driver | 131 |
+| Application | 107 |
+| Spin locks, almost all of them shards' | 94 |
+| Copies | 70 |
+| Clock reads | 51 |
+| Shard layer, scheduler and socket glue | 75 |
+| Other | 21 |
+
+Moving work between tasks and locks costs about 480 ns of that: the runtime, the locks, the shard layer and the scheduler. A request today:
+
+- takes its shard's lock about five times through `network::with` and `network::poll`: once for each read attempt (`stream::read_now`), each wait registration and each write (`tcp_submit`), and the owner's poll, which a turn's requests share;
+- is copied five times;
+- rings about four doorbells, since each `Shard::transmit` that sends rings its queue's transmit doorbell, one for each `write` rather than one for each turn;
+- updates Native's process-wide `outstanding` counter, which every CPU writes.
+
+It allocates nothing but a 4 KiB send chunk about every 52 responses.
+
+### Proposed, in order
+
+Each step is one change, measured against the main branch on a c4a-standard-1 server with `--baseline`.
+
+1. **Doorbells once a turn.** Defer each queue's transmit doorbell to the end of the driver's turn, or to the first wait, so that a turn's responses share one doorbell.
+2. **The clock once a turn.** Read the clock once per driver turn and per task poll, rather than in each `Shard::transmit`, as today. The TCP timers it arms tolerate a turn's staleness.
+3. **Per-worker accounting in Native.** Replace the process-wide `outstanding` counter with per-worker counts that the stall monitor and shutdown sum. This is base-scheduler work.
+4. **Fewer shard acquisitions.** Register a read's wait in the same hold of the lock as the read attempt that found nothing, so that a read takes its shard's lock once. Count acquisitions per request before and after, as the 32-connection investigation above did.
+5. **One fewer copy.** Receive small segments directly into the connection's buffer, under a copybreak, rather than gathering them first.
+6. **Run to completion.** The shard's owner polls its device, processes TCP, and runs the connection tasks the turn woke within the same turn, so that a request costs one device poll, the handler and one flush, without a wake through Native's queues for each request. This needs an executor hook in base-scheduler, so that a selector worker can run the tasks its own turn woke before it returns.
+
+Steps 1–5 are aimed at the agreed threefold target, about 0.75 µs per request. Step 6 is aimed at the proposed 0.5 µs.
+
+### Risks
+
+- **Stall rescue.** A worker must not hold its shard's lock while it polls application code. Otherwise, a task stuck in one poll would stop stall rescue from reaching that shard. Step 6 releases the shard before each handler runs, or it does not run handlers inline.
+- **Latency.** Batching doorbells must not hold a response past the turn that produced it. The p99 guardrail checks this.
+- **Fairness between connections.** Running woken tasks inline needs the same bound per turn that `BATCH` gives receiving, so that one busy connection cannot starve the rest.
+
 ## Open questions
 
-- Performance targets for milestones 5–7, relative to the Linux guest; the current baseline is in [the proof of concept's record](hermit.md#measurements).
+- Performance targets beyond those in [throughput against Linux](../design/throughput-against-linux.md): for x86 machine types, other clouds, and Firecracker and Cloud Hypervisor; the proof of concept's baseline is in [its record](hermit.md#measurements).
 - Receive steering beyond tap multiqueue: whether `VIRTIO_NET_F_RSS` or a device's own steering keeps flows on the queue that transmits on them, as a tap device does (milestone 6), which decides how often frames are forwarded between shards.
 - Whether the standard-library interface stays stable enough across Rust releases, given that Hermit publishes `rust-std-hermit` for specific releases.
 - Debugging support beyond the serial console: QEMU's GDB stub with symbols, per-shard counters, packet capture.
