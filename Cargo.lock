@@ -76,9 +76,9 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bake"
-version = "0.30.0"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6005c1dfc8b3d03b2b048591b79042f6c650753eab8f0e03847f83e059cdd7e5"
+checksum = "b4ad4161de4ed3bb8fa35872b0d0a9a74bbfcab1f0f935aeafc9373322fd7745"
 dependencies = [
  "bake-macros",
  "base-console",
@@ -104,9 +104,9 @@ dependencies = [
 
 [[package]]
 name = "bake-cargo"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a7ff4ad44fd5839e2fffeee616cb34227facd2384b1c80ea22124f41841cd74"
+checksum = "3e70d411f8bb4825ad035c2f1f9987942a9e23d380f511f13816e916a607ef92"
 dependencies = [
  "bake",
  "bake-license",
@@ -118,6 +118,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "ureq",
+ "yaml-rust2",
 ]
 
 [[package]]
@@ -135,9 +136,9 @@ dependencies = [
 
 [[package]]
 name = "bake-macros"
-version = "0.30.0"
+version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ec92435d58fd997559ad6748a00a248a0c039b273905f1c37345e6c18427590"
+checksum = "37f336696ca27ac4608cb467ab25c38e88aeefc016eb88342712b9978ddec330"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -180,11 +181,13 @@ dependencies = [
 
 [[package]]
 name = "bake-test"
-version = "0.3.12"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d2802150f6ba9de1308c21d02333dabde8c90b84c259dc3002b9c885ec32891"
+checksum = "a9d906304fff94069d48bb6e644e1d2a2d2c7ed0b8b6fc2af638a1a7ed1314b1"
 dependencies = [
  "bake",
+ "rustc-demangle",
+ "serde",
  "serde_json",
  "toml_edit",
 ]
@@ -290,9 +293,9 @@ dependencies = [
 
 [[package]]
 name = "base-project"
-version = "0.1.19"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5794b640186f212745f7d214d4b95aaba43a7ee667dbf294f90d04eb6e09465c"
+checksum = "b2541f2e5f3fe9d81891ba5c6bf069e3b5e28b9bdb79cfb39732fba0d20b482d"
 dependencies = [
  "bake",
  "bake-agent-context",
@@ -1109,6 +1112,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustix"
