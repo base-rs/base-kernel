@@ -27,6 +27,7 @@ pub struct Row {
     pub megabytes_per_second: Option<f64>,
     pub p50_us: Option<f64>,
     pub p99_us: Option<f64>,
+    pub send_delay_p99_us: Option<f64>,
     pub busy_cpus: Option<f64>,
     pub cpu_us: Option<f64>,
     pub client_busy_cpus: Option<f64>,

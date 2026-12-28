@@ -1,9 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! base-kernel's multiple against Linux at each number of connections of a concurrency sweep, as `design/throughput-against-linux.md` defines them: at equal load, by CPU time per request when every guest was offered the same rate, and by rate, unpaced, with both aggregates over the sweep; and the rates to offer.
+//! base-kernel's multiple against Linux at each number of connections of a concurrency sweep, as `design/throughput-against-linux.md` defines it: at equal load, by CPU time per request where every guest was offered the same rate; and unpaced, with both aggregates over the sweep. And the rates to offer.
 
-use super::medians::{Guest, Measurement, Metric, summarize};
+use super::medians::{Guest, Measurement, Metric, Summary, summarize};
 use super::run::Run;
 use bake::{Error, Result};
 use serde::Serialize;
@@ -11,33 +11,54 @@ use std::fmt;
 
 /// A server is saturated, and a client shown to be the limit, at a median of at least this share of its CPUs busy.
 pub const SATURATED: f64 = 0.95;
-/// A level counts towards the rate aggregate when the Linux reference's median busy CPUs are at least this share of the server's: on one vCPU, Linux shows at most about 95% busy however many connections it serves, and its busy CPUs jump from about 0.72 to 0.94 as its rate stops rising.
+/// Linux is saturated at a number of connections, which then counts toward the requirement and the unpaced aggregate, when its reference's median busy CPUs, unpaced, are at least this share of the server's: on one vCPU, Linux shows at most about 95% busy however many connections it serves, and its busy CPUs jump from about 0.72 to 0.94 as its rate stops rising.
 pub const REFERENCE_SATURATED: f64 = 0.90;
 /// A guest kept up with an offered rate when its median rate achieved is at least this share of it.
 pub const KEPT_UP: f64 = 0.99;
-/// The share of the rate of the Linux guest serving the least at a level, unpaced, that is offered there: so that every guest can serve it, below its limit.
+/// The share of the unpaced rate of the Linux guest serving the least at a number of connections that is offered there: so that every guest can serve it, below its limit.
 pub const OFFERED_SHARE: f64 = 0.90;
 
-/// A sweep's results: for each test, each number of connections compared, and both aggregates.
+/// A sweep's results: for each test, each number of connections compared at equal load and unpaced, and the aggregates.
 #[derive(Debug, Serialize)]
 pub struct Sweep {
     pub server: String,
     pub client: String,
     pub server_cpus: u32,
     pub guest: String,
-    pub tests: Vec<Test>,
     pub equal_load: Vec<EqualLoad>,
+    pub tests: Vec<Test>,
 }
 
-/// One test at equal load: each number of connections at which every guest was offered the same rate, with the least and the geometric mean of the multiples, each absent when it has no level.
+/// One test at equal load: each number of connections at which every guest was offered the same rate, with the least and the geometric mean of the multiples, each absent when it has no level; those not compared, and why; and those at which Linux is saturated unpaced but which were not offered a rate.
 #[derive(Debug, Serialize)]
 pub struct EqualLoad {
     pub test: String,
     pub levels: Vec<LoadLevel>,
     pub minimum: Option<f64>,
     pub geometric_mean: Option<f64>,
-    /// Numbers of connections measured but not compared: lacking a guest or a metric, offered unequal rates, or with the compared guest or every Linux guest behind the offered rate.
-    pub incomplete: Vec<u32>,
+    pub not_compared: Vec<NotCompared>,
+    pub not_offered: Vec<u32>,
+}
+
+/// A number of connections offered a rate but not compared.
+#[derive(Debug, Serialize)]
+pub struct NotCompared {
+    pub connections: u32,
+    pub reason: Reason,
+}
+
+/// Why a number of connections offered a rate was not compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// The compared guest, a Linux guest, or a metric of one, is missing.
+    Incomplete,
+    /// The guests were not all offered the same rate.
+    UnequalRates,
+    /// The compared guest fell behind the offered rate: a violation of the requirement where Linux is saturated.
+    Behind,
+    /// Every Linux guest fell behind the offered rate.
+    LinuxBehind,
 }
 
 /// One number of connections at an offered rate: base-kernel's medians, the Linux guest that kept up spending the least CPU time per request, those that fell behind, and the multiple of CPU time per request.
@@ -54,6 +75,49 @@ pub struct LoadLevel {
     pub multiple: f64,
 }
 
+/// One test unpaced: its levels; the unpaced aggregate, over the levels whose Linux reference is saturated, of the multiples, each by rate or, where the client is the limit, by CPU time; and the CPU aggregate over all of them; each absent when it has no level.
+#[derive(Debug, Serialize)]
+pub struct Test {
+    pub test: String,
+    pub levels: Vec<Level>,
+    pub unpaced_aggregate: Option<f64>,
+    pub unpaced_levels: usize,
+    pub cpu_aggregate: Option<f64>,
+    /// Numbers of connections measured but not compared, lacking a guest or a metric.
+    pub incomplete: Vec<u32>,
+}
+
+/// How an unpaced level's multiple was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    /// base-kernel's median requests per second divided by the Linux reference's.
+    Rate,
+    /// The least median CPU time per request of the Linux guests divided by base-kernel's, the client being shown to be the limit.
+    Cpu,
+}
+
+/// One number of connections, unpaced: base-kernel's medians, the Linux reference, the Linux guest spending the least CPU time per request, and the multiples.
+#[derive(Debug, Serialize)]
+pub struct Level {
+    pub connections: u32,
+    pub requests_per_second: f64,
+    pub cpu_us: f64,
+    pub busy_cpus: f64,
+    pub client_busy_cpus: Option<f64>,
+    pub client_cpus: Option<f64>,
+    pub reference: String,
+    pub reference_requests_per_second: f64,
+    pub reference_busy_cpus: f64,
+    pub least: String,
+    pub least_cpu_us: f64,
+    pub client_limited: bool,
+    pub reference_saturated: bool,
+    pub multiple: f64,
+    pub basis: Basis,
+    pub cpu_multiple: f64,
+}
+
 /// The rates to offer, as `cloud/gcp_bench.sh --offered` takes them.
 #[derive(Debug, Serialize)]
 pub struct Offered {
@@ -66,51 +130,6 @@ pub struct Offer {
     pub test: String,
     pub connections: u32,
     pub requests_per_second: u64,
-}
-
-/// One test's levels and aggregates: the rate aggregate over the levels whose Linux reference is saturated, and the CPU aggregate over all of them, each absent when it has no level.
-#[derive(Debug, Serialize)]
-pub struct Test {
-    pub test: String,
-    pub levels: Vec<Level>,
-    pub rate_aggregate: Option<f64>,
-    pub rate_levels: usize,
-    pub cpu_aggregate: Option<f64>,
-    /// Numbers of connections measured but not compared, lacking a guest or a metric.
-    pub incomplete: Vec<u32>,
-}
-
-/// How a level's multiple was taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Basis {
-    /// base-kernel's median requests per second divided by the Linux reference's.
-    Rate,
-    /// The least median CPU time per request of the Linux guests divided by base-kernel's, the client being shown to be the limit.
-    Cpu,
-}
-
-/// One number of connections: base-kernel's medians, the Linux reference, the Linux guest spending the least CPU time per request, and the multiples.
-#[derive(Debug, Serialize)]
-pub struct Level {
-    pub connections: u32,
-    pub requests_per_second: f64,
-    pub cpu_us: f64,
-    pub busy_cpus: f64,
-    pub client_busy_cpus: Option<f64>,
-    pub client_cpus: Option<f64>,
-    pub reference: String,
-    pub reference_requests_per_second: f64,
-    pub reference_busy_cpus: f64,
-    pub slowest: String,
-    pub slowest_requests_per_second: f64,
-    pub least: String,
-    pub least_cpu_us: f64,
-    pub client_limited: bool,
-    pub reference_saturated: bool,
-    pub multiple: f64,
-    pub basis: Basis,
-    pub cpu_multiple: f64,
 }
 
 /// What a guest's level needs: its median requests per second, CPU time per request and busy CPUs.
@@ -136,6 +155,10 @@ fn medians(guest: &Guest) -> Option<Medians> {
     })
 }
 
+fn linux(guest: &&Guest) -> bool {
+    guest.guest.starts_with("linux")
+}
+
 /// The number of connections of a measurement: its case is `N` for HTTP, and `NxSIZE` for echo, whose `SIZE` must be `size`, unpaced or offered a rate alike.
 fn connections(measurement: &Measurement, size: u32) -> Option<u32> {
     if measurement.test.starts_with("http") {
@@ -148,43 +171,117 @@ fn connections(measurement: &Measurement, size: u32) -> Option<u32> {
     connections.parse().ok()
 }
 
-/// The server's CPUs: `given`, or else the number its machine type's name ends in, as `c4a-standard-1` ends in one.
+/// `summary`'s measurements of `test`, by number of connections.
+fn measured<'a>(summary: &'a Summary, test: &str, size: u32) -> Vec<(u32, &'a Measurement)> {
+    let mut measured: Vec<(u32, &Measurement)> = summary
+        .measurements
+        .iter()
+        .filter(|measurement| measurement.test == test)
+        .filter_map(|measurement| Some((connections(measurement, size)?, measurement)))
+        .collect();
+    measured.sort_by_key(|(connections, _)| *connections);
+    measured
+}
+
+/// Whether Linux is saturated at an unpaced measurement, and the rate of the Linux guest serving the least there, from the Linux guests' median rates and busy CPUs alone; none when one lacks either.
+fn capacity(measurement: &Measurement, server_cpus: u32) -> Option<(bool, f64)> {
+    let linux: Vec<(f64, f64)> = measurement
+        .guests
+        .iter()
+        .filter(linux)
+        .map(|guest| {
+            Some((
+                median(guest, Metric::RequestsPerSecond)?,
+                median(guest, Metric::BusyCpus)?,
+            ))
+        })
+        .collect::<Option<_>>()?;
+    let reference = linux.iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let slowest = linux
+        .iter()
+        .map(|guest| guest.0)
+        .min_by(f64::total_cmp)
+        .unwrap_or(reference.0);
+    Some((
+        reference.1 >= REFERENCE_SATURATED * f64::from(server_cpus),
+        slowest,
+    ))
+}
+
+/// The server's CPUs: `given`, or else those its machine type's name gives, as `c4a-standard-1` ends in one, and `n2-custom-4-16384` names four after `custom`.
 pub fn server_cpus(machine: &str, given: Option<u32>) -> Result<u32> {
+    let words: Vec<&str> = machine.split('-').collect();
+    let named = match words.iter().position(|word| *word == "custom") {
+        Some(custom) => words.get(custom + 1),
+        None => words.last(),
+    };
     given
-        .or_else(|| machine.rsplit('-').next().unwrap_or(machine).parse().ok())
+        .or_else(|| named.and_then(|word| word.parse().ok()))
         .ok_or_else(|| {
             Error::new(format!(
-                "the server's machine type, {machine}, does not end in its CPUs; give them with --server-cpus"
+                "the server's machine type, {machine}, does not name its CPUs; give them with --server-cpus"
             ))
         })
 }
 
-/// Compare `guest` with the guests whose names begin with `linux`, at each number of connections of `run`'s HTTP and echo of `size`-byte messages, on a server of `server_cpus` CPUs.
+/// Compare `guest` with the guests whose names begin with `linux`, at each number of connections of `run`'s HTTP and echo of `size`-byte messages, at equal load and unpaced, on a server of `server_cpus` CPUs.
 pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
     let summary = summarize(run, &[], &[]);
-    let measured = |test: &str| {
-        let mut measured: Vec<(u32, &Measurement)> = summary
-            .measurements
-            .iter()
-            .filter(|measurement| measurement.test == test)
-            .filter_map(|measurement| Some((connections(measurement, size)?, measurement)))
-            .collect();
-        measured.sort_by_key(|(connections, _)| *connections);
-        measured
-    };
+    let equal_load = ["http", "echo"]
+        .into_iter()
+        .map(|test| {
+            let offered = format!("{test}-offered");
+            let mut levels = Vec::new();
+            let mut not_compared = Vec::new();
+            let offered_levels = measured(&summary, &offered, size);
+            for (connections, measurement) in &offered_levels {
+                match load_level(measurement, *connections, guest) {
+                    Ok(level) => levels.push(level),
+                    Err(reason) => not_compared.push(NotCompared {
+                        connections: *connections,
+                        reason,
+                    }),
+                }
+            }
+            let not_offered = measured(&summary, test, size)
+                .into_iter()
+                .filter(|(_, measurement)| {
+                    capacity(measurement, server_cpus).is_some_and(|(saturated, _)| saturated)
+                })
+                .map(|(connections, _)| connections)
+                .filter(|connections| {
+                    !offered_levels
+                        .iter()
+                        .any(|(offered, _)| offered == connections)
+                })
+                .collect();
+            let multiples: Vec<f64> = levels.iter().map(|level| level.multiple).collect();
+            EqualLoad {
+                test: offered,
+                minimum: multiples.iter().copied().min_by(f64::total_cmp),
+                geometric_mean: geometric_mean(&multiples),
+                levels,
+                not_compared,
+                not_offered,
+            }
+        })
+        .filter(|test| {
+            !(test.levels.is_empty() && test.not_compared.is_empty() && test.not_offered.is_empty())
+        })
+        .collect();
     let tests = ["http", "echo"]
         .into_iter()
         .map(|test| {
             let mut levels = Vec::new();
             let mut incomplete = Vec::new();
-            for (connections, measurement) in measured(test) {
+            for (connections, measurement) in measured(&summary, test, size) {
                 let client_cpus = client_cpus(run, measurement, guest);
                 match level(measurement, connections, guest, server_cpus, client_cpus) {
                     Some(level) => levels.push(level),
                     None => incomplete.push(connections),
                 }
             }
-            let rated: Vec<f64> = levels
+            let unpaced: Vec<f64> = levels
                 .iter()
                 .filter(|level| level.reference_saturated)
                 .map(|level| level.multiple)
@@ -192,8 +289,8 @@ pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
             let costed: Vec<f64> = levels.iter().map(|level| level.cpu_multiple).collect();
             Test {
                 test: test.to_owned(),
-                rate_aggregate: geometric_mean(&rated),
-                rate_levels: rated.len(),
+                unpaced_aggregate: geometric_mean(&unpaced),
+                unpaced_levels: unpaced.len(),
                 cpu_aggregate: geometric_mean(&costed),
                 levels,
                 incomplete,
@@ -201,88 +298,81 @@ pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
         })
         .filter(|test| !(test.levels.is_empty() && test.incomplete.is_empty()))
         .collect();
-    let equal_load = ["http-offered", "echo-offered"]
-        .into_iter()
-        .map(|test| {
-            let mut levels = Vec::new();
-            let mut incomplete = Vec::new();
-            for (connections, measurement) in measured(test) {
-                match load_level(measurement, connections, guest) {
-                    Some(level) => levels.push(level),
-                    None => incomplete.push(connections),
-                }
-            }
-            let multiples: Vec<f64> = levels.iter().map(|level| level.multiple).collect();
-            EqualLoad {
-                test: test.to_owned(),
-                minimum: multiples.iter().copied().min_by(f64::total_cmp),
-                geometric_mean: geometric_mean(&multiples),
-                levels,
-                incomplete,
-            }
-        })
-        .filter(|test| !(test.levels.is_empty() && test.incomplete.is_empty()))
-        .collect();
     Sweep {
-        server: summary.server.clone(),
-        client: summary.client.clone(),
+        server: summary.server,
+        client: summary.client,
         server_cpus,
         guest: guest.to_owned(),
-        tests,
         equal_load,
+        tests,
     }
 }
 
-/// The rates to offer at each number of connections of `sweep`'s unpaced tests whose Linux reference is saturated: `OFFERED_SHARE` of the rate of the Linux guest serving the least there.
-pub fn offered(sweep: &Sweep) -> Offered {
-    let offers = sweep
-        .tests
-        .iter()
+/// The rates to offer at each number of connections of `run`'s unpaced HTTP and echo of `size`-byte messages at which Linux is saturated, on a server of `server_cpus` CPUs: `OFFERED_SHARE` of the rate of the Linux guest serving the least there. It fails when there are none, as an empty file would offer nothing.
+pub fn offered(run: &Run, size: u32, server_cpus: u32) -> Result<Offered> {
+    let summary = summarize(run, &[], &[]);
+    let offers: Vec<Offer> = ["http", "echo"]
+        .into_iter()
         .flat_map(|test| {
-            test.levels
-                .iter()
-                .filter(|level| level.reference_saturated)
-                .map(|level| Offer {
-                    test: test.test.clone(),
-                    connections: level.connections,
-                    requests_per_second: (OFFERED_SHARE * level.slowest_requests_per_second).round()
-                        as u64,
-                })
+            measured(&summary, test, size).into_iter().filter_map(
+                move |(connections, measurement)| {
+                    let (saturated, slowest) = capacity(measurement, server_cpus)?;
+                    saturated.then(|| Offer {
+                        test: test.to_owned(),
+                        connections,
+                        requests_per_second: (OFFERED_SHARE * slowest).round() as u64,
+                    })
+                },
+            )
         })
         .collect();
-    Offered { offers }
+    if offers.is_empty() {
+        return Err(Error::new(format!(
+            "Linux is not saturated, its reference at least {:.0}% busy, at any number of connections of the run, so there is no rate to offer",
+            REFERENCE_SATURATED * 100.0
+        )));
+    }
+    Ok(Offered { offers })
 }
 
 /// A level at an offered rate: compared only where `name` and every Linux guest were offered the same rate, `name` kept up with it, and a Linux guest did.
-fn load_level(measurement: &Measurement, connections: u32, name: &str) -> Option<LoadLevel> {
+fn load_level(
+    measurement: &Measurement,
+    connections: u32,
+    name: &str,
+) -> std::result::Result<LoadLevel, Reason> {
     let ours = measurement
         .guests
         .iter()
-        .find(|guest| guest.guest == name)?;
-    let offered = median(ours, Metric::OfferedRequestsPerSecond)?;
-    let ours = medians(ours)?;
-    if ours.rate < KEPT_UP * offered {
-        return None;
-    }
+        .find(|guest| guest.guest == name)
+        .ok_or(Reason::Incomplete)?;
+    let offered = median(ours, Metric::OfferedRequestsPerSecond).ok_or(Reason::Incomplete)?;
+    let ours = medians(ours).ok_or(Reason::Incomplete)?;
     let mut kept = Vec::new();
     let mut behind = Vec::new();
-    for guest in measurement
-        .guests
-        .iter()
-        .filter(|guest| guest.guest.starts_with("linux"))
-    {
-        if median(guest, Metric::OfferedRequestsPerSecond)? != offered {
-            return None;
+    for guest in measurement.guests.iter().filter(linux) {
+        let rate = median(guest, Metric::OfferedRequestsPerSecond).ok_or(Reason::Incomplete)?;
+        if rate != offered {
+            return Err(Reason::UnequalRates);
         }
-        let medians = medians(guest)?;
+        let medians = medians(guest).ok_or(Reason::Incomplete)?;
         if medians.rate < KEPT_UP * offered {
             behind.push(guest.guest.clone());
         } else {
             kept.push((guest.guest.as_str(), medians));
         }
     }
-    let least = kept.iter().min_by(|a, b| a.1.cpu.total_cmp(&b.1.cpu))?;
-    Some(LoadLevel {
+    if ours.rate < KEPT_UP * offered {
+        return Err(Reason::Behind);
+    }
+    if kept.is_empty() && behind.is_empty() {
+        return Err(Reason::Incomplete);
+    }
+    let least = kept
+        .iter()
+        .min_by(|a, b| a.1.cpu.total_cmp(&b.1.cpu))
+        .ok_or(Reason::LinuxBehind)?;
+    Ok(LoadLevel {
         connections,
         offered_requests_per_second: offered,
         requests_per_second: ours.rate,
@@ -295,7 +385,7 @@ fn load_level(measurement: &Measurement, connections: u32, name: &str) -> Option
     })
 }
 
-/// The median of the client's CPUs over `guest`'s rounds of `measurement` that sampled it.
+/// The median of the client's CPUs over `guest`'s rounds of `measurement` that sampled it, the mean of the middle two for an even number, as the medians are.
 fn client_cpus(run: &Run, measurement: &Measurement, guest: &str) -> Option<f64> {
     let mut cpus: Vec<f64> = run
         .rows
@@ -305,8 +395,11 @@ fn client_cpus(run: &Run, measurement: &Measurement, guest: &str) -> Option<f64>
         })
         .filter_map(|row| row.client_cpus)
         .collect();
+    if cpus.is_empty() {
+        return None;
+    }
     cpus.sort_by(f64::total_cmp);
-    cpus.get(cpus.len() / 2).copied()
+    Some((cpus[(cpus.len() - 1) / 2] + cpus[cpus.len() / 2]) / 2.0)
 }
 
 fn level(
@@ -325,15 +418,10 @@ fn level(
     let linux: Vec<(&str, Medians)> = measurement
         .guests
         .iter()
-        .filter(|guest| guest.guest.starts_with("linux"))
+        .filter(linux)
         .map(|guest| Some((guest.guest.as_str(), medians(guest)?)))
         .collect::<Option<_>>()?;
     let reference = linux.iter().max_by(|a, b| a.1.rate.total_cmp(&b.1.rate))?;
-    // Never empty, as the reference was found in it.
-    let slowest = linux
-        .iter()
-        .min_by(|a, b| a.1.rate.total_cmp(&b.1.rate))
-        .unwrap_or(reference);
     // Never empty, as the reference was found in it.
     let least = linux
         .iter()
@@ -358,8 +446,6 @@ fn level(
         reference: reference.0.to_owned(),
         reference_requests_per_second: reference.1.rate,
         reference_busy_cpus: reference.1.busy,
-        slowest: slowest.0.to_owned(),
-        slowest_requests_per_second: slowest.1.rate,
         least: least.0.to_owned(),
         least_cpu_us: least.1.cpu,
         client_limited,
@@ -373,6 +459,15 @@ fn level(
 fn geometric_mean(values: &[f64]) -> Option<f64> {
     (!values.is_empty())
         .then(|| (values.iter().map(|value| value.ln()).sum::<f64>() / values.len() as f64).exp())
+}
+
+fn aggregate(value: Option<f64>) -> String {
+    value.map_or_else(|| "none".to_owned(), |value| format!("{value:.2}x"))
+}
+
+fn joined(values: &[u32]) -> String {
+    let values: Vec<String> = values.iter().map(u32::to_string).collect();
+    values.join(", ")
 }
 
 impl fmt::Display for Sweep {
@@ -419,20 +514,39 @@ impl fmt::Display for Sweep {
                     behind
                 );
             }
-            let aggregate = |value: Option<f64>| {
-                value.map_or_else(|| "none".to_owned(), |value| format!("{value:.2}x"))
-            };
             text += &format!(
                 "  at equal load: least {}, geometric mean {}, of CPU time per request over {} levels\n",
                 aggregate(test.minimum),
                 aggregate(test.geometric_mean),
                 test.levels.len()
             );
-            if !test.incomplete.is_empty() {
-                let incomplete: Vec<String> = test.incomplete.iter().map(u32::to_string).collect();
+            if !test.not_compared.is_empty() {
+                let reasons: Vec<String> = test
+                    .not_compared
+                    .iter()
+                    .map(|level| {
+                        let reason = match level.reason {
+                            Reason::Incomplete => "lacking a guest or a metric".to_owned(),
+                            Reason::UnequalRates => "offered unequal rates".to_owned(),
+                            Reason::Behind => {
+                                format!("{} fell behind the offered rate", self.guest)
+                            }
+                            Reason::LinuxBehind => {
+                                "every Linux guest fell behind the offered rate".to_owned()
+                            }
+                        };
+                        format!("{}, {reason}", level.connections)
+                    })
+                    .collect();
                 text += &format!(
-                    "  not compared, lacking a guest or a metric, offered unequal rates, or behind them: {} connections\n",
-                    incomplete.join(", ")
+                    "  not compared, by number of connections: {}\n",
+                    reasons.join("; ")
+                );
+            }
+            if !test.not_offered.is_empty() {
+                text += &format!(
+                    "  Linux saturated unpaced but not offered a rate, by number of connections: {}\n",
+                    joined(&test.not_offered)
                 );
             }
         }
@@ -486,23 +600,19 @@ impl fmt::Display for Sweep {
                     level.cpu_multiple
                 );
             }
-            let aggregate = |value: Option<f64>| {
-                value.map_or_else(|| "none".to_owned(), |value| format!("{value:.2}x"))
-            };
             text += &format!(
-                "  rate aggregate: {}, the geometric mean over the {} of {} levels whose Linux reference is at least {:.0}% busy\n  CPU aggregate: {}, the geometric mean over all {} levels\n",
-                aggregate(test.rate_aggregate),
-                test.rate_levels,
+                "  unpaced aggregate: {}, the geometric mean of the multiples, by rate or, where the client is the limit, by CPU time, over the {} of {} levels whose Linux reference is at least {:.0}% busy\n  CPU aggregate: {}, the geometric mean over all {} levels\n",
+                aggregate(test.unpaced_aggregate),
+                test.unpaced_levels,
                 test.levels.len(),
                 REFERENCE_SATURATED * 100.0,
                 aggregate(test.cpu_aggregate),
                 test.levels.len()
             );
             if !test.incomplete.is_empty() {
-                let incomplete: Vec<String> = test.incomplete.iter().map(u32::to_string).collect();
                 text += &format!(
-                    "  not compared, lacking a guest or a metric: {} connections\n",
-                    incomplete.join(", ")
+                    "  not compared, lacking a guest or a metric, by number of connections: {}\n",
+                    joined(&test.incomplete)
                 );
             }
         }

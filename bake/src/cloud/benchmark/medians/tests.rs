@@ -122,7 +122,7 @@ fn marks_what_a_guest_lacks_that_another_has() {
 fn shows_the_offered_rate_before_the_rate_achieved() {
     let text = summarize(
         &run(r#"
-            {"guest": "base-kernel", "test": "http-offered", "case": "64", "offered_requests_per_second": 375000.0, "requests_per_second": 374990.0, "p50_us": 40.0, "p99_us": 60.0}
+            {"guest": "base-kernel", "test": "http-offered", "case": "64", "offered_requests_per_second": 375000.0, "requests_per_second": 374990.0, "p50_us": 40.0, "p99_us": 60.0, "send_delay_p99_us": 2.4}
         "#),
         &[],
         &[],
@@ -130,8 +130,8 @@ fn shows_the_offered_rate_before_the_rate_achieved() {
     .to_string();
     assert!(
         text.ends_with(
-            "http-offered 64: offered/s | requests/s | p50 µs | p99 µs\n\
-             \x20 base-kernel  1 round  375000 [375000, 375000] | 374990 [374990, 374990] | 40 [40, 40] | 60 [60, 60]\n"
+            "http-offered 64: offered/s | requests/s | p50 µs | p99 µs | send delay p99 µs\n\
+             \x20 base-kernel  1 round  375000 [375000, 375000] | 374990 [374990, 374990] | 40 [40, 40] | 60 [60, 60] | 2 [2, 2]\n"
         ),
         "{text}"
     );

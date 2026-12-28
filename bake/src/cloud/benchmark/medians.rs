@@ -20,6 +20,8 @@ pub enum Metric {
     MedianLatency,
     #[serde(rename = "p99_us")]
     TailLatency,
+    #[serde(rename = "send_delay_p99_us")]
+    SendDelay,
     #[serde(rename = "busy_cpus")]
     BusyCpus,
     #[serde(rename = "cpu_us")]
@@ -29,12 +31,13 @@ pub enum Metric {
 }
 
 impl Metric {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::OfferedRequestsPerSecond,
         Self::RequestsPerSecond,
         Self::MegabytesPerSecond,
         Self::MedianLatency,
         Self::TailLatency,
+        Self::SendDelay,
         Self::BusyCpus,
         Self::CpuPerRequest,
         Self::ClientBusyCpus,
@@ -48,6 +51,7 @@ impl Metric {
             Self::MegabytesPerSecond => row.megabytes_per_second,
             Self::MedianLatency => row.p50_us,
             Self::TailLatency => row.p99_us,
+            Self::SendDelay => row.send_delay_p99_us,
             Self::BusyCpus => row.busy_cpus,
             Self::CpuPerRequest => row.cpu_us,
             Self::ClientBusyCpus => row.client_busy_cpus,
@@ -61,6 +65,7 @@ impl Metric {
             Self::MegabytesPerSecond => "MB/s",
             Self::MedianLatency => "p50 µs",
             Self::TailLatency => "p99 µs",
+            Self::SendDelay => "send delay p99 µs",
             Self::BusyCpus => "busy CPUs",
             Self::CpuPerRequest => "CPU µs/request",
             Self::ClientBusyCpus => "client busy CPUs",
@@ -73,7 +78,8 @@ impl Metric {
             Self::OfferedRequestsPerSecond
             | Self::RequestsPerSecond
             | Self::MedianLatency
-            | Self::TailLatency => 0,
+            | Self::TailLatency
+            | Self::SendDelay => 0,
             Self::MegabytesPerSecond => 1,
             Self::BusyCpus | Self::CpuPerRequest | Self::ClientBusyCpus => 2,
         }

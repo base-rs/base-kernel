@@ -59,9 +59,19 @@ done
 offered=""
 if [ -n "$offered_file" ]; then
 	[ -f "$offered_file" ] || { echo "cloud/gcp_bench.sh: no offered rates at $offered_file (--offered FILE)" >&2; exit 2; }
-	offered=$(grep -v '^[[:space:]]*$' "$offered_file" | tr '\n' ';')
-	[[ "$offered" =~ ^((http|echo)\ [1-9][0-9]*\ [1-9][0-9]*\;)+$ ]] || { echo "cloud/gcp_bench.sh: each line of $offered_file says TEST CONNECTIONS RATE, TEST http or echo, and both numbers positive (--offered FILE)" >&2; exit 2; }
+	# Its lines without carriage returns, the spaces and tabs between their words made one space, and blank lines left out.
+	lines=$(tr -d '\r' <"$offered_file" | awk 'NF { $1 = $1; print }')
+	[ -n "$lines" ] || { echo "cloud/gcp_bench.sh: $offered_file offers no rate (--offered FILE)" >&2; exit 2; }
+	malformed=$(grep -Evx '(http|echo) [1-9][0-9]* [1-9][0-9]*' <<<"$lines" || true)
+	[ -z "$malformed" ] || { echo "cloud/gcp_bench.sh: each line of $offered_file says TEST CONNECTIONS RATE, TEST http or echo, and both numbers positive, not: $(head -1 <<<"$malformed") (--offered FILE)" >&2; exit 2; }
+	repeated=$(cut -d' ' -f1,2 <<<"$lines" | sort | uniq -d | head -1)
+	[ -z "$repeated" ] || { echo "cloud/gcp_bench.sh: $offered_file offers $repeated connections more than one rate (--offered FILE)" >&2; exit 2; }
+	offered=$(tr '\n' ';' <<<"$lines")
 fi
+# How long a round may take: its 24 unpaced measurements and one for each offer, each warmed up for 3 s, measured for its seconds and sampled for about 5 s more, and 468 s besides, for a server to start, as linux-tuned's reboot takes; 900 s with the defaults and no offers. A server may last as long and 15 minutes more, and the client 10 minutes and a minute more than each round.
+offers=$(tr -cd ';' <<<"$offered" | wc -c)
+round_seconds=$((468 + (24 + offers) * (seconds + 8)))
+server_minutes=$((round_seconds / 60 + 15))
 [ -d "$scheduler" ] || { echo "cloud/gcp_bench.sh: no base-scheduler checkout at $scheduler (--scheduler PATH)" >&2; exit 2; }
 # The server's architecture, aarch64 for Arm's machine types (Axion's C4A and N4A, Ampere's T2A), which both servers are built for: our kernel as a Linux arm64 Image the loader starts, and the Linux program, run by Debian's arm64 image.
 arch=x86_64 architecture=X86_64 debian=debian-13
@@ -235,7 +245,7 @@ cloud gcloud compute networks create "$name" --subnet-mode=custom
 cloud gcloud compute networks subnets create "$name" --network="$name" --region="$region" --range="$range" --enable-private-ip-google-access
 cloud gcloud compute firewall-rules create "$name" --network="$name" --direction=INGRESS --allow=icmp,tcp:7-8 --source-ranges="$range"
 common=(--zone="$zone" --network-interface="nic-type=GVNIC,subnet=$name,no-address" --labels="$label"
-	--max-run-duration=30m --instance-termination-action=DELETE)
+	--max-run-duration=${server_minutes}m --instance-termination-action=DELETE)
 # A compact placement policy, unless `--placement none`, so that the client and each server are near each other, and their round trips, which decide a lone connection's figures, alike from round to round.
 if [ "$placement" = compact ]; then
 	cloud gcloud compute resource-policies create group-placement "$name" --collocation=collocated --region="$region"
@@ -303,7 +313,7 @@ tcp_counters() {
 result() {
 	local fields
 	fields=\$(python3 -c "\$5" "\${6:-}" "\${7:-}" "\${8:-}" "\${9:-}" "\${10:-}" 2>&1) || fields="failed: \$(tail -1 <<<"\$fields") \${6:0:100}"
-	echo "bench-result \$1 \$2 \$3 \$4 \$(tr -d '\n' <<<"\${fields:0:300}")"
+	echo "bench-result \$1 \$2 \$3 \$4 \$(tr -d '\n' <<<"\${fields:0:500}")"
 }
 # A measurement of echo, TEST CONNECTIONS BYTES [RATE], unpaced, or at RATE requests a second offered across the connections. Warmed up first, and then measured alone, so that the warming up is outside the CPUs' sample, as for HTTP; the measuring client's own starting and connecting are in it, a little of it, for either kernel.
 measure_echo() {
@@ -320,7 +330,7 @@ measure_echo() {
 	tcp_counters "\$round" "\$guest" "\$test" "\${connections}x\${bytes}"
 	result "\$round" "\$guest" "\$test" "\${connections}x\${bytes}" "import json, sys; samples = sys.argv[4:6]; pair = [json.loads(x) for x in samples] if all(x.startswith('{') for x in samples) else None; client = {'client_cpus': pair[1]['cpus'], 'client_busy_cpus': pair[1]['cpus'] - (pair[1]['idle_ns'] - pair[0]['idle_ns']) / (pair[1]['now_ns'] - pair[0]['now_ns'])} if pair else {'client_sampled': False} if any(samples) else {}; r = json.loads(sys.argv[1]); c = [json.loads(a) for a in sys.argv[2:4]]; wall = c[1]['now_ns'] - c[0]['now_ns']; busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall; stolen = (c[1]['steal_ns'] - c[0]['steal_ns']) / wall; print(json.dumps({'requests_per_second': r['requests_per_second'], 'p50_us': r['rtt_p50_us'], 'p99_us': r['rtt_p99_us'], 'busy_cpus': busy, 'stolen_cpus': stolen, 'cpu_us': busy * 1e6 / r['requests_per_second'], **client, **({'offered_requests_per_second': r['offered_requests_per_second'], 'send_delay_p99_us': r['paced_send_delay_p99_us']} if r.get('offered_requests_per_second') else {})}))" "\$output" "\$before" "\$after" "\$client_before" "\$client_after"
 }
-# A measurement of HTTP, TEST CONNECTIONS [RATE], unpaced, or at RATE requests a second, which oha offers across the connections, its latencies corrected to start at each request's scheduled send. Warmed up first, likewise.
+# A measurement of HTTP, TEST CONNECTIONS [RATE], unpaced, or at RATE requests a second, which oha offers across the connections, its latencies corrected to start when its rate limiter releases each request, which leaves out the limiter's own lateness, unlike the echo client's, which start at each request's scheduled send. Warmed up first, likewise.
 measure_http() {
 	local test=\$1 connections=\$2 rate=\${3:-} limit=()
 	[ -z "\$rate" ] || limit=(-q "\$rate" --latency-correction)
@@ -365,7 +375,7 @@ while true; do
 	for connections in 1 2 4 8 16 32 64 128 256 512 1024; do
 		measure_http http "\$connections"
 	done
-	# With --offered, each of its numbers of connections again at its offered rate, the same for every guest, so that each serves the same load at the same concurrency, and their CPU time per request is compared at equal load; their latency is from each request's scheduled send.
+	# With --offered, each of its numbers of connections again at its offered rate, the same for every guest, so that each serves the same load at the same concurrency, and their CPU time per request is compared at equal load; their latency is from each request's scheduled send for echo, and from its release by oha's rate limiter for HTTP.
 	IFS=';' read -ra offers <<<"\$offered"
 	for offer in "\${offers[@]}"; do
 		set -- \$offer
@@ -430,10 +440,10 @@ scheduler=""
 echo "bench-linux: serving with bench \${scheduler:+\$scheduler }both 7"
 nohup /usr/local/bin/bench \$scheduler both 7 >"\$serial" 2>&1 &
 EOF
-# The client lasts the run: 10 minutes, and 16 a round at most.
+# The client lasts the run: 10 minutes, and each round's longest.
 rounds=$(wc -w <<<"$order")
 instances+=("$name-client")
-cloud gcloud compute instances create "$name-client" "${common[@]/--max-run-duration=30m/--max-run-duration=$((10 + 16 * rounds))m}" --machine-type="$client" \
+cloud gcloud compute instances create "$name-client" "${common[@]/--max-run-duration=${server_minutes}m/--max-run-duration=$((10 + rounds * (round_seconds / 60 + 1)))m}" --machine-type="$client" \
 	"${client_disk[@]}" --image-family="$client_debian" --image-project=debian-cloud --metadata-from-file=startup-script="$directory/client.sh"
 
 # Read the client's serial output, until `pattern` appears in it, for up to `seconds`: `wait_for PATTERN SECONDS`. Read on from where the last read ended, as gcloud says, and kept whole here, since GCE keeps only the last megabyte, which profiles may outgrow.
@@ -483,7 +493,7 @@ for guest in $order; do
 		done >>"$results/$name.hosts"
 	fi
 	cloud gcloud compute instances add-metadata "$name-client" --zone="$zone" --metadata=bench-server="$round $guest $address"
-	if [ -z "$dry" ] && ! wait_for "^bench-round-done $round\b" 900; then
+	if [ -z "$dry" ] && ! wait_for "^bench-round-done $round\b" "$round_seconds"; then
 		echo "cloud/gcp_bench.sh: the client did not finish round $round; its serial output is kept" >&2
 		exit 1
 	fi
@@ -517,7 +527,7 @@ for line in open(sys.argv[1]):
                "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us"),
                "client_cpus": result.get("client_cpus"), "client_busy_cpus": result.get("client_busy_cpus"), "client_sampled": result.get("client_sampled"),
                "slowest": result.get("slowest")}
-        if test == "echo":
+        if test in ("echo", "echo-offered"):
             row["megabytes_per_second"] = row["requests_per_second"] * int(case.split("x")[1]) / 1e6
     except (ValueError, KeyError, TypeError, IndexError):
         fields = line.rstrip("\n").split(" ", 5)

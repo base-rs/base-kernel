@@ -14,6 +14,15 @@ use sweep::{Offered, Sweep};
 use bake::{Context, Result};
 use std::path::PathBuf;
 
+/// The server a run's results were measured on, where its machine type does not say.
+#[derive(bake::Options)]
+pub struct Server {
+    #[bake(
+        help = "The server's CPUs, where its machine type's name does not name them, as `c4a-standard-1` ends in one and `n2-custom-4-16384` names four."
+    )]
+    server_cpus: Option<u32>,
+}
+
 /// Summarize a run of `cloud/gcp_bench.sh`: each guest's median, minimum and maximum of every measurement over its rounds, as pull requests report them.
 #[bake::task(text)]
 pub fn medians(
@@ -41,17 +50,14 @@ pub fn sweep(
         help = "The run's results, `cloud/gcp-bench/NAME.json` in the target directory it was built with, relative to the project root, as `cloud/gcp_bench.sh` names it when it finishes."
     )]
     results: PathBuf,
-    #[bake(
-        help = "The server's CPUs, where its machine type's name does not end in them, as `c4a-standard-1` ends in one."
-    )]
-    server_cpus: Option<u32>,
+    #[bake(flatten)] server: Server,
 ) -> Result<Sweep> {
     let run = Run::read(&context.root().join(results))?;
-    let server_cpus = sweep::server_cpus(&run.server, server_cpus)?;
+    let server_cpus = sweep::server_cpus(&run.server, server.server_cpus)?;
     Ok(sweep::compare(&run, "base-kernel", 64, server_cpus))
 }
 
-/// The rates for `cloud/gcp_bench.sh --offered FILE`, from a sweep's unpaced measurements: at each number of connections whose Linux reference was at least 90% busy, 90% of the rate of the Linux guest serving the least there, so that every guest can serve it below its limit.
+/// The rates for `cloud/gcp_bench.sh --offered FILE`, from a sweep's unpaced measurements of the Linux guests: at each number of connections whose Linux reference was at least 90% busy, 90% of the rate of the Linux guest serving the least there, so that every guest can serve it below its limit. It fails where there is none.
 #[bake::task(text)]
 pub fn offered(
     context: &mut Context,
@@ -59,19 +65,11 @@ pub fn offered(
         help = "The sweep's results, `cloud/gcp-bench/NAME.json` in the target directory it was built with, relative to the project root, as `cloud/gcp_bench.sh` names it when it finishes."
     )]
     results: PathBuf,
-    #[bake(
-        help = "The server's CPUs, where its machine type's name does not end in them, as `c4a-standard-1` ends in one."
-    )]
-    server_cpus: Option<u32>,
+    #[bake(flatten)] server: Server,
 ) -> Result<Offered> {
     let run = Run::read(&context.root().join(results))?;
-    let server_cpus = sweep::server_cpus(&run.server, server_cpus)?;
-    Ok(sweep::offered(&sweep::compare(
-        &run,
-        "base-kernel",
-        64,
-        server_cpus,
-    )))
+    let server_cpus = sweep::server_cpus(&run.server, server.server_cpus)?;
+    sweep::offered(&run, 64, server_cpus)
 }
 
 #[cfg(test)]
@@ -133,7 +131,7 @@ mod tests {
             .unwrap();
         assert_eq!(sweep["server_cpus"], 1);
         assert_eq!(sweep["tests"][0]["levels"][0]["multiple"], 2.0);
-        assert_eq!(sweep["tests"][0]["rate_levels"], 1);
+        assert_eq!(sweep["tests"][0]["unpaced_levels"], 1);
         let given = context
             .call(
                 "cloud:benchmark:sweep",
@@ -141,7 +139,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(given["server_cpus"], 2);
-        assert_eq!(given["tests"][0]["rate_levels"], 0);
+        assert_eq!(given["tests"][0]["unpaced_levels"], 0);
         let unknown = context
             .call("cloud:benchmark:sweep", &["custom.json"])
             .unwrap_err();
