@@ -431,7 +431,7 @@ where
     scheduler
         .socket_bind(&listener, ([0, 0, 0, 0], port).into(), &never)
         .await?;
-    // Room for every connection a measurement opens at once, 256 of them, so that none waits for its SYN to be sent again.
+    // Room for every connection a measurement opens at once, 256 of them, waiting to be accepted, so that none need wait for its SYN to be sent again. Our kernel also holds at most `HALF_OPEN_LIMIT`, 256, being established at once, whatever the backlog.
     scheduler.socket_listen(&listener, 1024, &never).await?;
     println!("bench: serving {mode:?} on port {port}");
 

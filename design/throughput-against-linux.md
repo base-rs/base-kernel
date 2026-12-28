@@ -9,13 +9,16 @@ The goal is **three times**. It is agreed as a target, not yet a requirement. It
 Both multiples are of requests per second, with one exception, for a run whose client limits base-kernel:
 
 - **When the client is the limit,** the multiple is instead the ratio of CPU time per request: the Linux reference's divided by base-kernel's, from the same run, as both kernels' CPU time per request is measured alike, and both at the same workload and number of connections.
-- **The client is shown to be the limit** when base-kernel is below saturation (decision 1), as a saturated server, or the network, flattens the rate too, and, over base-kernel's rounds of the workload, either:
+- **The client is shown to be the limit** when base-kernel is below saturation (decision 1), as a saturated server flattens the rate too, and, over base-kernel's rounds of the workload at 64 connections, either:
   - the median of the client's busy CPUs is at least 95% of its CPUs; or
   - base-kernel's median requests per second at 256 connections is at or below its highest round at 64.
-- **More connections decide** when they help: if base-kernel's median at 256 connections is above its highest round at 64, the 64 connections were the limit rather than the client, whatever its CPUs, and the multiple is taken at 256, for both kernels, by whichever ratio applies there.
-- **Base-kernel's measured rate must not fall.** A change assessed by the ratio fails if its median requests per second at the workload is below the main branch's lowest round, measured in the same run with `--baseline`.
+- **More connections decide** when they help: if base-kernel's median at 256 connections is above its highest round at 64, the 64 connections were the limit rather than the client, whatever its CPUs, and the multiple is taken at 256, for both kernels. There, as no more connections are measured, the client is shown to be the limit by its busy CPUs alone, with base-kernel below saturation at 256.
+- **The network is not told apart.** A limit of the network's, such as the virtual NIC's packet rate, would also flatten the rate at 256, and these tests would count it as the client's.
+- **Base-kernel's measured rate must not fall.** A change assessed by the ratio fails if its median requests per second at the workload, at the number of connections the multiple is taken at, is below the main branch's lowest round there, measured in the same run with `--baseline`.
 
-The client's CPUs are sampled from 1 s into each measurement to 1 s before its end, so that its starting and summing up, which leave CPUs idle, do not dilute them.
+The client's CPUs are sampled from 1 s into each measurement to 1 s before its end, so that its starting and summing up, which leave CPUs idle, do not dilute them. They count as busy all but its idle and I/O-waiting time, its stolen time among them, which is negligible on GCE. A result whose client sample failed says `"client_sampled": false`, and cannot show the client to be the limit.
+
+Until decision 1 is made, no run can show base-kernel to be below saturation, so the exception does not apply, and measured requests per second decide.
 
 CPU time per request is reported beside every multiple. In the configuration measured, about 0.7 µs per HTTP request on base-kernel would correspond to three times today's Linux reference, but that figure is a guide, not the target.
 
@@ -43,15 +46,16 @@ In December 2026, on a c4a-standard-1 server driven from a c4a-standard-8 client
 - **HTTP 64:** 881,000 requests per second against 457,000, a measured 1.93 times. base-kernel's CPUs were 88% busy and Linux's 94%.
 - **Echo 64x64:** 739,000 against 473,000, a measured 1.56 times. base-kernel was 72% busy and Linux 99%.
 
-base-kernel did not saturate, so something else limited it: probably the client, which delivers about 900,000 HTTP requests and 740,000 echoes a second, or the 64 connections themselves. With 64 closed-loop connections, each request waits about 70 µs for HTTP and 87 µs for echo, against a ping of 20 to 34 µs, and which side that time is spent on is not known. By CPU time per request (0.99 µs against 2.07 for HTTP, and 0.97 against 2.10 for echo), the ratio is 2.1 and 2.2 times.
+base-kernel did not saturate, so something else limited it: probably the client, which delivers about 900,000 HTTP requests and 740,000 echoes a second, or the 64 connections themselves. With 64 closed-loop connections, each request waits about 70 µs for HTTP and 87 µs for echo, against base-kernel's ping of 20 µs (p99 24) in the same run, and which side that time is spent on is not known. By CPU time per request (0.99 µs against 2.07 for HTTP, and 0.97 against 2.10 for echo), the ratio is 2.1 and 2.2 times.
 
-So the twofold requirement is unmet today, at 1.93 and 1.56 times, and a review reports it as violated. That run could not show the client to be the limit, as the harness recorded neither the client's busy CPUs nor more connections then. It records both now, at 256 connections, and the next comparison decides.
+So the twofold requirement is unmet today, at 1.93 and 1.56 times, and a review reports it as violated. That run could not show the client to be the limit, as the harness recorded neither the client's busy CPUs nor more connections then. It records both now, at 256 connections, and the next comparison decides, once decision 1 is made.
 
 ## Scope
 
 - **Reference workloads:**
   - `http 64`: HTTP/1.1 "Hello, world!" responses over 64 kept-alive connections, from oha.
   - `echo 64x64`: 64-byte messages echoed over 64 connections, from base-scheduler's echo benchmark client.
+  - `http 256` and `echo 256x64`, the same over 256 connections, which carry the multiple in place of the two above when more connections raise base-kernel's rate, as under [requirement](#requirement).
 - **Machine:** Google Cloud Axion. The server is a c4a-standard-1, where Linux comes close to saturating, and the client is a c4a-standard-8, in one compact placement. It is the only configuration measured in which Linux does; whether the requirement applies to others is decision 6.
 - **Linux guests**, the same program on the same Debian 13 image:
   - `linux`: Native over io_uring.
@@ -81,8 +85,8 @@ So the twofold requirement is unmet today, at 1.93 and 1.56 times, and a review 
    - the client's busy CPUs.
 
    These come from the run's `NAME.json`, which also records how many CPUs the client has. The reference workloads also run at 256 connections (`http 256`, `echo 256x64`), which show whether 64 were a limit.
-3. **Multiple:** divide base-kernel's median requests per second by the Linux reference's, per workload. If the client is shown to be the limit, as under [requirement](#requirement), divide the reference's median CPU time per request by base-kernel's instead, at the same number of connections, and say so. Report both ratios, both kernels' busy CPUs and the client's, so that a reader can see which side limited the run.
-4. **Violation:** a multiple below two, by whichever of the two ratios the requirement applies; or, for a change assessed by CPU time per request, base-kernel's median requests per second below the main branch's lowest round.
+3. **Multiple:** divide base-kernel's median requests per second by the Linux reference's, per workload. If the client is shown to be the limit, as under [requirement](#requirement), divide the reference's median CPU time per request by base-kernel's instead, at the same number of connections, and say so. Take both at 256 connections where those raise base-kernel's rate, and say that too. Report both ratios, both kernels' busy CPUs and the client's, so that a reader can see which side limited the run.
+4. **Violation:** a multiple below two, by whichever of the two ratios the requirement applies; or, for a change assessed by CPU time per request, base-kernel's median requests per second below the main branch's lowest round, at the number of connections the multiple is taken at.
 5. **Explaining a result:** profile both kernels with `--profile 1000`, and group the samples into the same categories, scaled to the unprofiled CPU time per request. Profiles explain a result; they do not replace the unprofiled measurement.
 
 ## Decisions needed
