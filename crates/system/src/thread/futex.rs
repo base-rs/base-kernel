@@ -30,7 +30,7 @@ fn bucket(address: usize) -> &'static Mutex<Vec<Waiter>> {
     &TABLE[hash as usize % BUCKETS]
 }
 
-/// Wait while `*address == expected`, until woken or until the monotonic clock reaches `deadline`. Returns 0 when woken (possibly spuriously), `-EAGAIN` if the value differed, or `-ETIMEDOUT`.
+/// Wait while `*address == expected`, until woken or until the monotonic clock reaches `deadline`. Returns 0 when woken, `-EAGAIN` if the value differed, or `-ETIMEDOUT`; an unpark is given back as it returns, as one of its parks may have taken an unpark that was not the futex's wake.
 ///
 /// # Safety
 /// `address` must be a valid, aligned futex word.
@@ -48,22 +48,24 @@ pub unsafe fn wait(address: *mut u32, expected: u32, deadline: Option<u64>) -> i
             thread: thread.clone(),
         });
     }
-    scheduler::park(deadline);
-    let mut waiters = bucket(key).lock();
-    match waiters
-        .iter()
-        .position(|waiter| Arc::ptr_eq(&waiter.thread, &thread))
-    {
-        // Still waiting: the deadline passed, or the wake-up was spurious.
-        Some(index) => {
+    // The thread's one unpark token is shared with whatever else unparks it, such as a network shard's interrupt, or the waker of the driver a worker's turn parks in: a park that returns with the thread still waiting, before its deadline, took a token meant for one of those, which is given back once the wait ends, so that their next park returns at once rather than sleep to its deadline, the wake lost. The wait parks again meanwhile, as giving the token back at once would make each of the caller's waits again return at once, spinning until the futex's wake.
+    let result = loop {
+        scheduler::park(deadline);
+        let mut waiters = bucket(key).lock();
+        let Some(index) = waiters
+            .iter()
+            .position(|waiter| Arc::ptr_eq(&waiter.thread, &thread))
+        else {
+            break 0;
+        };
+        if deadline.is_some_and(|deadline| time::monotonic_nanoseconds() >= deadline) {
             waiters.remove(index);
-            match deadline {
-                Some(deadline) if time::monotonic_nanoseconds() >= deadline => -errno::ETIMEDOUT,
-                _ => 0,
-            }
+            break -errno::ETIMEDOUT;
         }
-        None => 0,
-    }
+    };
+    // Given back whether or not a park was seen to take another's: an unpark pending as the wait began and the futex's wake before its first park make one token, which that park takes with the thread woken, as if the futex's alone, the other wake otherwise lost. Giving it back always costs at most one extra pass of the thread's next park.
+    scheduler::unpark(&thread);
+    result
 }
 
 /// Wake up to `count` threads waiting on `address`, in the order they began waiting. Returns how many were woken.

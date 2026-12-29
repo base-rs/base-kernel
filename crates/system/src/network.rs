@@ -461,19 +461,7 @@ pub fn wake(wakers: &mut Vec<Waker>) {
 /// Run `operation` on locked shard `index`; then, with the lock released, wake the tasks it made ready, and drop the owned output TCP has finished with.
 pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
     let (result, change) = with_lent(|wakers, released| {
-        let (result, change) = {
-            let mut shard = lock(index);
-            let result = operation(&mut shard);
-            wakers.append(&mut shard.woken);
-            shard.stack.take_effects(wakers, released);
-            // Rarely any: taken, boxed, out of line, so that the common call carries no more than a pointer.
-            let change = if shard.stack.has_configuration_change() {
-                take_changes(&mut shard.stack)
-            } else {
-                None
-            };
-            (result, change)
-        };
+        let (result, change) = locked(index, wakers, released, |shard, _| operation(shard));
         wake(wakers);
         released.clear();
         (result, change)
@@ -482,6 +470,43 @@ pub fn with<T>(index: usize, operation: impl FnOnce(&mut Shard) -> T) -> T {
         hand_on_changes(index, *change);
     }
     result
+}
+
+/// As `with`, but the tasks `operation` made ready, and those it adds itself, added to `wakers`, for the caller to wake once it has released every lock, and to count as its work: an owner's poll's, whose wakes are work its turn returns to rather than park (see `poll`).
+fn with_adding<T>(
+    index: usize,
+    wakers: &mut Vec<Waker>,
+    operation: impl FnOnce(&mut Shard, &mut Vec<Waker>) -> T,
+) -> T {
+    let (result, change) = with_lent(|_, released| {
+        let result = locked(index, wakers, released, operation);
+        released.clear();
+        result
+    });
+    if let Some(change) = change {
+        hand_on_changes(index, *change);
+    }
+    result
+}
+
+/// Run `operation` on locked shard `index`, adding the tasks it made ready to `wakers` and the owned output TCP has finished with to `released`, and taking the configuration's changes it made, if any, all before the lock is released.
+fn locked<T>(
+    index: usize,
+    wakers: &mut Vec<Waker>,
+    released: &mut Vec<Owner>,
+    operation: impl FnOnce(&mut Shard, &mut Vec<Waker>) -> T,
+) -> (T, Option<Box<Changes>>) {
+    let mut shard = lock(index);
+    let result = operation(&mut shard, wakers);
+    wakers.append(&mut shard.woken);
+    shard.stack.take_effects(wakers, released);
+    // Rarely any: taken, boxed, out of line, so that the common call carries no more than a pointer.
+    let change = if shard.stack.has_configuration_change() {
+        take_changes(&mut shard.stack)
+    } else {
+        None
+    };
+    (result, change)
 }
 
 /// The changes to the interface's configuration that a shard made, to hand to the others.
@@ -728,7 +753,7 @@ pub enum Polled {
     Prepared(Option<u64>),
 }
 
-/// For shard `index`'s owner: poll it (see `Shard::poll`), dealing with its interrupts as `wait` says in the same hold of its lock, then hand the frames it received for other shards to them, adding the readers they woke to `wakers`; shard 0's first resets the device, if it has asked.
+/// For shard `index`'s owner: poll it (see `Shard::poll`), dealing with its interrupts as `wait` says in the same hold of its lock, then hand the frames it received for other shards to them, adding every task the poll and they made ready to `wakers`, for the owner to wake, and to count as work, which `Polled` alone does not say: those a stack's timer, transmit room or a frame handed on woke, as well as the readers of frames received; shard 0's first resets the device, if it has asked.
 pub fn poll(index: usize, wakers: &mut Vec<Waker>, wait: Wait) -> Polled {
     // Read before it is taken, so that polls do not take its cache line from the CPUs that read it while it is clear, as it nearly always is.
     if index == 0
@@ -739,7 +764,7 @@ pub fn poll(index: usize, wakers: &mut Vec<Waker>, wait: Wait) -> Polled {
         let _ = reset_device("the device asked");
     }
     let mut forwards = Vec::new();
-    let polled = with(index, |shard| {
+    let polled = with_adding(index, wakers, |shard, wakers| {
         if wait == Wait::Finish {
             shard.finish_wait();
         }
@@ -783,18 +808,22 @@ fn receive(shard: &mut Shard, frame: &[u8], verified: bool, wakers: &mut Vec<Wak
     shard.transmit(|stack, now, sink| receive_into(stack, frame, verified, now, sink, wakers));
 }
 
-/// Hand `frame`, which shard `from` received, to the shards `steering` names.
+/// Hand `frame`, which shard `from` received, to the shards `steering` names, adding the tasks they made ready to `wakers`.
 fn forward(from: usize, steering: Steering, frame: &[u8], verified: bool, wakers: &mut Vec<Waker>) {
     match steering {
-        Steering::Here => with(from, |shard| receive(shard, frame, verified, wakers)),
+        Steering::Here => with_adding(from, wakers, |shard, wakers| {
+            receive(shard, frame, verified, wakers)
+        }),
         Steering::Everywhere => {
             for index in (0..count()).filter(|&index| index != from) {
-                with(index, |shard| {
+                with_adding(index, wakers, |shard, _| {
                     shard.transmit(|stack, now, sink| stack.learn(frame, now, sink))
                 });
             }
         }
-        Steering::Shard(index) => with(index, |shard| receive(shard, frame, verified, wakers)),
+        Steering::Shard(index) => with_adding(index, wakers, |shard, wakers| {
+            receive(shard, frame, verified, wakers)
+        }),
         Steering::Connection {
             local,
             remote,
@@ -803,7 +832,7 @@ fn forward(from: usize, steering: Steering, frame: &[u8], verified: bool, wakers
             let candidates =
                 core::iter::once(first).chain((0..count()).filter(|&index| index != first));
             for index in candidates.filter(|&index| index != from) {
-                let delivered = with(index, |shard| {
+                let delivered = with_adding(index, wakers, |shard, wakers| {
                     let owns = shard.stack.has_tcp_connection(local, remote);
                     if owns {
                         receive(shard, frame, verified, wakers);
@@ -814,7 +843,9 @@ fn forward(from: usize, steering: Steering, frame: &[u8], verified: bool, wakers
                     return;
                 }
             }
-            with(from, |shard| receive(shard, frame, verified, wakers));
+            with_adding(from, wakers, |shard, wakers| {
+                receive(shard, frame, verified, wakers)
+            });
         }
     }
 }

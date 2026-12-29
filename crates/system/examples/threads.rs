@@ -37,6 +37,75 @@ fn spawn_small<T: Send + 'static>(
         .unwrap()
 }
 
+/// A futex wait keeps an unpark meant for something else, as a network shard's owner's driver waker or interrupt leaves it: the thread unparked, as they do it, then waiting on a futex, until its deadline, or until another thread wakes it, must return only at its deadline or after the wake, and still find the token as it next parks, which, with no deadline of its own, returns only for it, so that a token lost hangs the example until its boot's timeout, with no bound on the time here.
+#[cfg(target_os = "hermit")]
+fn unpark_kept() -> bool {
+    use base_kernel_system::thread::{current, futex, scheduler};
+    use base_kernel_system::time::monotonic_nanoseconds;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+    const MILLISECOND: u64 = 1_000_000;
+    let word = Arc::new(AtomicU32::new(0));
+    // When this thread last tried to wake the waiter, the try that woke it being the last.
+    let sent = Arc::new(AtomicU64::new(u64::MAX));
+    // Waiting until the deadline, or for a wake from this thread, `wake`, after 20 ms: the futex's result, how long it waited, when it returned, and how long the park after it took.
+    let wait = |wake: bool| {
+        let waiting = word.clone();
+        let waiter = spawn_small(move || {
+            scheduler::unpark(&current());
+            let start = monotonic_nanoseconds();
+            // SAFETY: An aligned word that outlives the wait.
+            let result = unsafe {
+                futex::wait(
+                    waiting.as_ptr(),
+                    0,
+                    (!wake).then_some(start + 20 * MILLISECOND),
+                )
+            };
+            let returned = monotonic_nanoseconds();
+            scheduler::park(None);
+            (
+                result,
+                returned - start,
+                returned,
+                monotonic_nanoseconds() - returned,
+            )
+        });
+        // Until it wakes the waiter, or for 2 s, as a waiter whose wait returned early is no longer there to wake.
+        if wake {
+            thread::sleep(Duration::from_millis(20));
+            let start = Instant::now();
+            loop {
+                sent.store(monotonic_nanoseconds(), Ordering::SeqCst);
+                if futex::wake(word.as_ptr(), 1) != 0 || start.elapsed() >= Duration::from_secs(2) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        waiter.join().unwrap()
+    };
+    let (timed_out, timed_out_waited, _, timed_out_parked) = wait(false);
+    let (woken, _, woken_returned, woken_parked) = wait(true);
+    let woken_after = woken_returned.checked_sub(sent.load(Ordering::SeqCst));
+    check(
+        "futex wait keeps an unpark",
+        timed_out < 0
+            && timed_out_waited >= 20 * MILLISECOND
+            && woken == 0
+            && woken_after.is_some(),
+        format!(
+            "timed out with {timed_out} after {} µs, then parked {} µs; woken with {woken} {}, then parked {} µs",
+            timed_out_waited / 1000,
+            timed_out_parked / 1000,
+            woken_after.map_or("before the wake was sent".to_string(), |after| format!(
+                "{} µs after the wake was sent",
+                after / 1000
+            )),
+            woken_parked / 1000
+        ),
+    )
+}
+
 fn check(name: &str, passed: bool, detail: String) -> bool {
     println!("{} {name}: {detail}", if passed { "ok  " } else { "FAIL" });
     passed
@@ -294,6 +363,11 @@ fn main() {
         deep == 3_000,
         format!("recursed {deep} levels"),
     );
+
+    #[cfg(target_os = "hermit")]
+    {
+        passed &= unpark_kept();
+    }
 
     println!(
         "{}",

@@ -221,7 +221,7 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
                     network::Polled::Prepared(_) => armed[index] = true,
                 }
             }
-            wakers.clear();
+            network::wake(&mut wakers);
             core::hint::spin_loop();
         }
         if network::lease().is_none() {
