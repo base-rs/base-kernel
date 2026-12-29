@@ -4,7 +4,7 @@
 use super::*;
 
 /// The placement the whitespace-separated `line` asks for.
-fn parsed(line: &str) -> Result<Option<TaskPlacement>, String> {
+fn parsed(line: &str) -> Result<Option<(TaskPlacement, &'static str)>, String> {
     parse(line.split_ascii_whitespace().map(str::as_bytes))
 }
 
@@ -18,11 +18,11 @@ fn without_placement_the_options_choose() {
 fn each_placement_parses() {
     assert_eq!(
         parsed("placement=work-stealing"),
-        Ok(Some(TaskPlacement::WorkStealing))
+        Ok(Some((TaskPlacement::WorkStealing, "work-stealing")))
     );
     assert_eq!(
         parsed("ip=dhcp placement=exclusive idle=halt"),
-        Ok(Some(TaskPlacement::Exclusive))
+        Ok(Some((TaskPlacement::Exclusive, "exclusive")))
     );
 }
 
@@ -30,11 +30,11 @@ fn each_placement_parses() {
 fn the_last_placement_counts() {
     assert_eq!(
         parsed("placement=exclusive placement=work-stealing"),
-        Ok(Some(TaskPlacement::WorkStealing))
+        Ok(Some((TaskPlacement::WorkStealing, "work-stealing")))
     );
     assert_eq!(
         parsed("placement=work-stealing placement=exclusive"),
-        Ok(Some(TaskPlacement::Exclusive))
+        Ok(Some((TaskPlacement::Exclusive, "exclusive")))
     );
 }
 

@@ -5,15 +5,15 @@
 
 use base_scheduler_native::TaskPlacement;
 
-/// The placement that the last `placement=` of the kernel parameters `words` names, if any of them is one; or, if a value is neither `work-stealing` nor `exclusive`, the message to fail with.
+/// The placement that the last `placement=` of the kernel parameters `words` names, with its name, if any of them is one; or, if a value is neither `work-stealing` nor `exclusive`, the message to fail with.
 pub(crate) fn parse<'a>(
     words: impl Iterator<Item = &'a [u8]>,
-) -> Result<Option<TaskPlacement>, String> {
+) -> Result<Option<(TaskPlacement, &'static str)>, String> {
     let mut placement = None;
     for value in words.filter_map(|word| word.strip_prefix(b"placement=")) {
         placement = Some(match value {
-            b"work-stealing" => TaskPlacement::WorkStealing,
-            b"exclusive" => TaskPlacement::Exclusive,
+            b"work-stealing" => (TaskPlacement::WorkStealing, "work-stealing"),
+            b"exclusive" => (TaskPlacement::Exclusive, "exclusive"),
             _ => {
                 return Err(format!(
                     "cannot parse placement={}",
