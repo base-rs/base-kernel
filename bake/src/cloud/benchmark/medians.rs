@@ -10,6 +10,8 @@ use std::fmt;
 /// What a row measures, in the order a summary shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Metric {
+    #[serde(rename = "offered_requests_per_second")]
+    OfferedRequestsPerSecond,
     #[serde(rename = "requests_per_second")]
     RequestsPerSecond,
     #[serde(rename = "megabytes_per_second")]
@@ -18,56 +20,89 @@ pub enum Metric {
     MedianLatency,
     #[serde(rename = "p99_us")]
     TailLatency,
+    #[serde(rename = "send_delay_p99_us")]
+    SendDelay,
     #[serde(rename = "busy_cpus")]
     BusyCpus,
     #[serde(rename = "cpu_us")]
     CpuPerRequest,
     #[serde(rename = "client_busy_cpus")]
     ClientBusyCpus,
+    #[serde(rename = "achieved_ratio")]
+    AchievedRatio,
+    #[serde(rename = "in_flight")]
+    InFlight,
+    #[serde(rename = "oha_processes")]
+    OhaProcesses,
+    #[serde(rename = "min_process_achieved_ratio")]
+    MinProcessAchievedRatio,
 }
 
 impl Metric {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 13] = [
+        Self::OfferedRequestsPerSecond,
         Self::RequestsPerSecond,
         Self::MegabytesPerSecond,
         Self::MedianLatency,
         Self::TailLatency,
+        Self::SendDelay,
         Self::BusyCpus,
         Self::CpuPerRequest,
         Self::ClientBusyCpus,
+        Self::AchievedRatio,
+        Self::InFlight,
+        Self::OhaProcesses,
+        Self::MinProcessAchievedRatio,
     ];
 
     /// The row's value of this metric, where it has one.
     pub fn of(self, row: &Row) -> Option<f64> {
         match self {
+            Self::OfferedRequestsPerSecond => row.offered_requests_per_second,
             Self::RequestsPerSecond => row.requests_per_second,
             Self::MegabytesPerSecond => row.megabytes_per_second,
             Self::MedianLatency => row.p50_us,
             Self::TailLatency => row.p99_us,
+            Self::SendDelay => row.send_delay_p99_us,
             Self::BusyCpus => row.busy_cpus,
             Self::CpuPerRequest => row.cpu_us,
             Self::ClientBusyCpus => row.client_busy_cpus,
+            Self::AchievedRatio => row.achieved_ratio,
+            Self::InFlight => row.in_flight,
+            Self::OhaProcesses => row.oha_processes,
+            Self::MinProcessAchievedRatio => row.min_process_achieved_ratio,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::OfferedRequestsPerSecond => "offered/s",
             Self::RequestsPerSecond => "requests/s",
             Self::MegabytesPerSecond => "MB/s",
             Self::MedianLatency => "p50 µs",
             Self::TailLatency => "p99 µs",
+            Self::SendDelay => "send delay p99 µs",
             Self::BusyCpus => "busy CPUs",
             Self::CpuPerRequest => "CPU µs/request",
             Self::ClientBusyCpus => "client busy CPUs",
+            Self::AchievedRatio => "achieved/offered",
+            Self::InFlight => "in flight",
+            Self::OhaProcesses => "oha processes",
+            Self::MinProcessAchievedRatio => "least process achieved/offered",
         }
     }
 
-    /// Decimal places to show: none for rates and latencies in whole microseconds, one for megabytes, two for CPUs.
+    /// Decimal places to show: none for rates, offered or measured, latencies in whole microseconds and oha's processes, one for megabytes, send delays and requests in flight, two for CPUs, and three for shares of an offered rate achieved.
     fn precision(self) -> usize {
         match self {
-            Self::RequestsPerSecond | Self::MedianLatency | Self::TailLatency => 0,
-            Self::MegabytesPerSecond => 1,
+            Self::OfferedRequestsPerSecond
+            | Self::RequestsPerSecond
+            | Self::MedianLatency
+            | Self::TailLatency
+            | Self::OhaProcesses => 0,
+            Self::MegabytesPerSecond | Self::SendDelay | Self::InFlight => 1,
             Self::BusyCpus | Self::CpuPerRequest | Self::ClientBusyCpus => 2,
+            Self::AchievedRatio | Self::MinProcessAchievedRatio => 3,
         }
     }
 }
