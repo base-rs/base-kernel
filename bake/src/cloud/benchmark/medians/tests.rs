@@ -119,10 +119,10 @@ fn marks_what_a_guest_lacks_that_another_has() {
 }
 
 #[test]
-fn shows_the_offered_rate_before_the_rate_achieved() {
+fn shows_the_offered_rate_before_the_rate_achieved_and_the_share_of_it_achieved_after() {
     let text = summarize(
         &run(r#"
-            {"guest": "base-kernel", "test": "http-offered", "case": "64", "offered_requests_per_second": 375000.0, "requests_per_second": 374990.0, "p50_us": 40.0, "p99_us": 60.0, "send_delay_p99_us": 2.4}
+            {"guest": "base-kernel", "test": "http-offered", "case": "64", "offered_requests_per_second": 375000.0, "requests_per_second": 374990.0, "p50_us": 40.0, "p99_us": 60.0, "send_delay_p99_us": 2.4, "achieved_ratio": 0.99997, "client_behind": false, "oha_processes": 4, "min_process_achieved_ratio": 0.9999}
         "#),
         &[],
         &[],
@@ -130,8 +130,8 @@ fn shows_the_offered_rate_before_the_rate_achieved() {
     .to_string();
     assert!(
         text.ends_with(
-            "http-offered 64: offered/s | requests/s | p50 µs | p99 µs | send delay p99 µs\n\
-             \x20 base-kernel  1 round  375000 [375000, 375000] | 374990 [374990, 374990] | 40 [40, 40] | 60 [60, 60] | 2.4 [2.4, 2.4]\n"
+            "http-offered 64: offered/s | requests/s | p50 µs | p99 µs | send delay p99 µs | achieved/offered | oha processes | least process achieved/offered\n\
+             \x20 base-kernel  1 round  375000 [375000, 375000] | 374990 [374990, 374990] | 40 [40, 40] | 60 [60, 60] | 2.4 [2.4, 2.4] | 1.000 [1.000, 1.000] | 4 [4, 4] | 1.000 [1.000, 1.000]\n"
         ),
         "{text}"
     );

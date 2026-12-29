@@ -372,3 +372,61 @@ fn says_base_kernel_fell_behind_whatever_the_linux_guests_lack() {
     assert!((echo.minimum.unwrap() - 1.6).abs() < 1e-12);
     assert!(!echo.holds);
 }
+
+#[test]
+fn says_the_client_fell_behind_where_a_majority_of_the_rounds_say_so() {
+    let rows = r#"
+        {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 290000.0, "busy_cpus": 0.3, "cpu_us": 1.03, "client_behind": true},
+        {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 291000.0, "busy_cpus": 0.3, "cpu_us": 1.04, "client_behind": true},
+        {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 292000.0, "busy_cpus": 0.3, "cpu_us": 1.05, "client_behind": false},
+        {"guest": "base-kernel", "test": "http-offered", "case": "128", "error": "garbled"},
+        {"guest": "linux", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 365000.0, "busy_cpus": 0.8, "cpu_us": 2.2},
+        {"guest": "base-kernel", "test": "http-offered", "case": "256", "offered_requests_per_second": 333192.0, "requests_per_second": 290000.0, "busy_cpus": 0.3, "cpu_us": 1.03, "client_behind": true},
+        {"guest": "base-kernel", "test": "http-offered", "case": "256", "offered_requests_per_second": 333192.0, "requests_per_second": 290000.0, "busy_cpus": 0.3, "cpu_us": 1.03},
+        {"guest": "linux", "test": "http-offered", "case": "256", "offered_requests_per_second": 333192.0, "requests_per_second": 333000.0, "busy_cpus": 0.8, "cpu_us": 2.4},
+        {"guest": "base-kernel", "test": "http-offered", "case": "512", "offered_requests_per_second": 306560.0, "requests_per_second": 306500.0, "busy_cpus": 0.3, "cpu_us": 1.0, "client_behind": false},
+        {"guest": "linux", "test": "http-offered", "case": "512", "offered_requests_per_second": 306560.0, "requests_per_second": 306500.0, "busy_cpus": 0.8, "cpu_us": 2.6}
+    "#;
+    let sweep = compare(&run(rows), "base-kernel", 64, 1);
+    let http = &sweep.equal_load[0];
+    let reasons: Vec<(u32, Reason)> = http
+        .not_compared
+        .iter()
+        .map(|level| (level.connections, level.reason))
+        .collect();
+    // Two of the three measured rounds say the client fell behind, the failed one left out; one of two is no majority.
+    assert_eq!(
+        reasons,
+        [(128, Reason::ClientBehind), (256, Reason::Behind)]
+    );
+    // The requirement is still not shown to hold, whatever the multiple where compared.
+    assert_eq!(http.minimum, Some(2.6));
+    assert!(!http.holds);
+    let only: Vec<&str> = rows
+        .lines()
+        .filter(|line| line.contains(r#""case": "128""#) || line.contains(r#""case": "512""#))
+        .map(|line| line.trim().trim_end_matches(','))
+        .collect();
+    let client = compare(&run(&only.join(",")), "base-kernel", 64, 1);
+    assert!(!client.equal_load[0].holds);
+    // A level lacking a Linux guest does not count against the requirement, as the client's falling behind does.
+    let unopposed = only
+        .iter()
+        .filter(|line| line.contains(r#""case": "512""#))
+        .map(|line| line.replace(r#""case": "512""#, r#""case": "1024""#))
+        .filter(|line| line.contains("base-kernel"));
+    let lines: Vec<String> = only
+        .iter()
+        .filter(|line| line.contains(r#""case": "512""#))
+        .map(|line| (*line).to_owned())
+        .chain(unopposed)
+        .collect();
+    let incomplete = &compare(&run(&lines.join(",")), "base-kernel", 64, 1).equal_load[0];
+    assert_eq!(incomplete.not_compared[0].reason, Reason::Incomplete);
+    assert!(incomplete.holds);
+    let text = sweep.to_string();
+    assert!(
+        text.contains("  not compared, by number of connections: 128, the client fell behind the offered rate; 256, base-kernel fell behind the offered rate\n"),
+        "{text}"
+    );
+}

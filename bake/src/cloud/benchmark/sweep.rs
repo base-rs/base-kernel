@@ -40,7 +40,7 @@ pub struct EqualLoad {
     pub geometric_mean: Option<f64>,
     pub not_compared: Vec<NotCompared>,
     pub not_offered: Vec<u32>,
-    /// Whether the requirement holds for the test: a level compared, each multiple at least `REQUIRED`, the compared guest measured and keeping up at every level offered a rate, and every level at which Linux is saturated offered one.
+    /// Whether the requirement holds for the test: a level compared, each multiple at least `REQUIRED`, the compared guest measured and keeping up at every level offered a rate, its client too, and every level at which Linux is saturated offered one.
     pub holds: bool,
 }
 
@@ -63,6 +63,8 @@ pub enum Reason {
     UnequalRates,
     /// The compared guest fell behind the offered rate: a violation of the requirement where Linux is saturated.
     Behind,
+    /// The compared guest fell behind the offered rate, but in a majority of its rounds there the client fell behind it, short of 98% of it while the server's busy CPUs were below 90% of its CPUs: the shortfall is likely the client's, but the requirement is still not shown to hold, as with `Unmeasured`.
+    ClientBehind,
     /// Every Linux guest fell behind the offered rate.
     LinuxBehind,
 }
@@ -241,7 +243,7 @@ pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
             let mut not_compared = Vec::new();
             let offered_levels = measured(&summary, &offered, size);
             for (connections, measurement) in &offered_levels {
-                match load_level(measurement, *connections, guest) {
+                match load_level(run, measurement, *connections, guest) {
                     Ok(level) => levels.push(level),
                     Err(reason) => not_compared.push(NotCompared {
                         connections: *connections,
@@ -265,9 +267,12 @@ pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
             let minimum = multiples.iter().copied().min_by(f64::total_cmp);
             let holds = minimum.is_some_and(|minimum| minimum >= REQUIRED)
                 && not_offered.is_empty()
-                && !not_compared
-                    .iter()
-                    .any(|level| matches!(level.reason, Reason::Unmeasured | Reason::Behind));
+                && !not_compared.iter().any(|level| {
+                    matches!(
+                        level.reason,
+                        Reason::Unmeasured | Reason::Behind | Reason::ClientBehind
+                    )
+                });
             EqualLoad {
                 test: offered,
                 minimum,
@@ -350,6 +355,7 @@ pub fn offered(run: &Run, size: u32, server_cpus: u32) -> Result<Offered> {
 
 /// A level at an offered rate: compared only where `name` and every Linux guest were offered the same rate, `name` kept up with it, and a Linux guest did.
 fn load_level(
+    run: &Run,
     measurement: &Measurement,
     connections: u32,
     name: &str,
@@ -363,7 +369,11 @@ fn load_level(
     let ours = medians(ours).ok_or(Reason::Unmeasured)?;
     // Whether it kept up depends on its own medians alone, so that what the Linux guests lack cannot hide it.
     if ours.rate < KEPT_UP * offered {
-        return Err(Reason::Behind);
+        return Err(if client_behind(run, measurement, name) {
+            Reason::ClientBehind
+        } else {
+            Reason::Behind
+        });
     }
     let mut kept = Vec::new();
     let mut behind = Vec::new();
@@ -397,6 +407,26 @@ fn load_level(
         behind,
         multiple: least.1.cpu / ours.cpu,
     })
+}
+
+/// Whether a majority of `guest`'s measured rounds of `measurement` say the client fell behind its offered rate.
+fn client_behind(run: &Run, measurement: &Measurement, guest: &str) -> bool {
+    let rounds: Vec<Option<bool>> = run
+        .rows
+        .iter()
+        .filter(|row| {
+            row.guest == guest
+                && row.test == measurement.test
+                && row.case == measurement.case
+                && row.error.is_none()
+        })
+        .map(|row| row.client_behind)
+        .collect();
+    let behind = rounds
+        .iter()
+        .filter(|behind| **behind == Some(true))
+        .count();
+    2 * behind > rounds.len()
 }
 
 /// The median of the client's CPUs over `guest`'s rounds of `measurement` that sampled it, the mean of the middle two for an even number, as the medians are.
@@ -545,6 +575,9 @@ impl fmt::Display for Sweep {
                             Reason::UnequalRates => "offered unequal rates".to_owned(),
                             Reason::Behind => {
                                 format!("{} fell behind the offered rate", self.guest)
+                            }
+                            Reason::ClientBehind => {
+                                "the client fell behind the offered rate".to_owned()
                             }
                             Reason::LinuxBehind => {
                                 "every Linux guest fell behind the offered rate".to_owned()

@@ -32,6 +32,12 @@ pub struct Row {
     pub cpu_us: Option<f64>,
     pub client_busy_cpus: Option<f64>,
     pub client_cpus: Option<f64>,
+    /// A paced measurement's rate achieved over its offered rate, and whether the client fell behind: short of 98% of it while the server's busy CPUs were below 90% of its CPUs.
+    pub achieved_ratio: Option<f64>,
+    pub client_behind: Option<bool>,
+    /// A paced HTTP measurement's oha processes, over which its offered rate was split, and the least share of its own offered rate any of them achieved.
+    pub oha_processes: Option<f64>,
+    pub min_process_achieved_ratio: Option<f64>,
 }
 
 impl Run {
@@ -57,13 +63,28 @@ mod tests {
         let run = Run::parse(
             r#"{"server": "c4a-standard-1", "client": "c4a-standard-8", "rows": [
                 {"round": 1, "guest": "base-kernel", "test": "ping", "case": "200", "requests_per_second": null, "p50_us": 33.0, "p99_us": 55.0},
-                {"round": "?", "guest": "linux", "test": "http", "case": "64", "error": "bench-result 2 linux http 64 garbled"}
+                {"round": "?", "guest": "linux", "test": "http", "case": "64", "error": "bench-result 2 linux http 64 garbled"},
+                {"round": 3, "guest": "base-kernel", "test": "http-offered", "case": "256", "offered_requests_per_second": 333192.0, "requests_per_second": 290000.0, "p50_us": 380.0, "p99_us": 900.0, "achieved_ratio": 0.87, "client_behind": true, "oha_processes": 4, "min_process_achieved_ratio": 0.85}
             ]}"#,
         )
         .unwrap();
+        let paced = &run.rows[2];
+        assert_eq!(
+            (
+                paced.achieved_ratio,
+                paced.client_behind,
+                paced.oha_processes,
+                paced.min_process_achieved_ratio
+            ),
+            (Some(0.87), Some(true), Some(4.0), Some(0.85))
+        );
+        assert_eq!(
+            (run.rows[0].achieved_ratio, run.rows[0].client_behind),
+            (None, None)
+        );
         assert_eq!(
             (run.server.as_str(), run.client.as_str(), run.rows.len()),
-            ("c4a-standard-1", "c4a-standard-8", 2)
+            ("c4a-standard-1", "c4a-standard-8", 3)
         );
         let ping = &run.rows[0];
         assert_eq!(

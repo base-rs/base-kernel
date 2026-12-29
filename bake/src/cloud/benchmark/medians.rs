@@ -28,10 +28,16 @@ pub enum Metric {
     CpuPerRequest,
     #[serde(rename = "client_busy_cpus")]
     ClientBusyCpus,
+    #[serde(rename = "achieved_ratio")]
+    AchievedRatio,
+    #[serde(rename = "oha_processes")]
+    OhaProcesses,
+    #[serde(rename = "min_process_achieved_ratio")]
+    MinProcessAchievedRatio,
 }
 
 impl Metric {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::OfferedRequestsPerSecond,
         Self::RequestsPerSecond,
         Self::MegabytesPerSecond,
@@ -41,6 +47,9 @@ impl Metric {
         Self::BusyCpus,
         Self::CpuPerRequest,
         Self::ClientBusyCpus,
+        Self::AchievedRatio,
+        Self::OhaProcesses,
+        Self::MinProcessAchievedRatio,
     ];
 
     /// The row's value of this metric, where it has one.
@@ -55,6 +64,9 @@ impl Metric {
             Self::BusyCpus => row.busy_cpus,
             Self::CpuPerRequest => row.cpu_us,
             Self::ClientBusyCpus => row.client_busy_cpus,
+            Self::AchievedRatio => row.achieved_ratio,
+            Self::OhaProcesses => row.oha_processes,
+            Self::MinProcessAchievedRatio => row.min_process_achieved_ratio,
         }
     }
 
@@ -69,18 +81,23 @@ impl Metric {
             Self::BusyCpus => "busy CPUs",
             Self::CpuPerRequest => "CPU µs/request",
             Self::ClientBusyCpus => "client busy CPUs",
+            Self::AchievedRatio => "achieved/offered",
+            Self::OhaProcesses => "oha processes",
+            Self::MinProcessAchievedRatio => "least process achieved/offered",
         }
     }
 
-    /// Decimal places to show: none for rates, offered or measured, and latencies in whole microseconds, one for megabytes and send delays, two for CPUs.
+    /// Decimal places to show: none for rates, offered or measured, latencies in whole microseconds and oha's processes, one for megabytes and send delays, two for CPUs, and three for shares of an offered rate achieved.
     fn precision(self) -> usize {
         match self {
             Self::OfferedRequestsPerSecond
             | Self::RequestsPerSecond
             | Self::MedianLatency
-            | Self::TailLatency => 0,
+            | Self::TailLatency
+            | Self::OhaProcesses => 0,
             Self::MegabytesPerSecond | Self::SendDelay => 1,
             Self::BusyCpus | Self::CpuPerRequest | Self::ClientBusyCpus => 2,
+            Self::AchievedRatio | Self::MinProcessAchievedRatio => 3,
         }
     }
 }
