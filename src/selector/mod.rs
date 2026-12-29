@@ -256,7 +256,7 @@ impl KernelWorker {
     fn poll_network(&mut self, wait: network::Wait) -> (bool, Option<u64>) {
         let mut worked = false;
         let mut deadline = None;
-        // The shards before the one with frames, whose interrupts were asked for.
+        // The shards before the one with work, whose interrupts were asked for.
         let mut prepared = 0;
         for &shard in &self.shards {
             // Once one has work, the others need no interrupts asked for.
