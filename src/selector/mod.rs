@@ -7,6 +7,8 @@
 //!
 //! The drivers own the network's shards between them, driver `i` of `n` those whose index divided by `n` leaves `i`: its turn polls each shard's queue pair for frames and the shard's timers, and before parking asks the queue pairs to interrupt, so that a frame arriving meanwhile unparks it. A worker that owns shards declares itself affine to Native, which then leaves the tasks its turns wake on it, unless it stalls: those tasks' connections are in its shards, and run elsewhere they would contend for the shards' locks.
 //!
+//! Under Native's exclusive placement (`TaskPlacement::Exclusive`, which `KernelSelector::with_placement` is told of), a task never leaves the worker it is queued on, and one woken in a worker's turn moves to that worker for good: so each turn fires only its own worker's selector timers (`resolving`) and those that threads other than workers registered, and a worker's timers wait for it while it is held. Under work stealing, the default, every turn fires every due timer, as whichever worker is free first should.
+//!
 //! Names resolve through a `NameResolver` chosen as the selector's type parameter (`resolver`), `Literals` by default.
 //!
 //! Sockets (`socket`) and their packet and stream handles (`packet`, `stream`) operate on the kernel's network directly, from any worker: an operation runs as far as it can under its socket's shard's lock, and otherwise waits for its socket's waker. TCP over loopback is delivered within the operation that sends it. Owned stream output belongs to its socket once submitted, which releases it when it is copied for sending, or acknowledged if it was taken whole, abandoned by its writer, or closed with the socket; a stream reader keeps its registration for its next read between reads, a clone of its task's waker that wakes the task once if data comes first, and is forgotten when the reader is closed or dropped; other operations retain no storage beyond their own futures, so closing the selector retires everything at once.
@@ -28,6 +30,7 @@ use base_kernel_system::network;
 use base_kernel_system::thread::{self, Thread, scheduler};
 use base_scheduler::HeapBufferPool;
 use base_scheduler_native::{Selector, SelectorDriver, SelectorWorker};
+use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
@@ -43,8 +46,21 @@ struct DriverShared {
     /// The worker's kernel thread, once it has entered the driver.
     thread: OnceLock<Arc<Thread>>,
     closed: Arc<AtomicBool>,
-    /// The selector's timers, which every driver's turn fires.
+    /// The selector's timers, which every driver's turn fires, or, under exclusive placement, its own worker's and those of threads that are not workers.
     timers: Arc<resolving::Timers>,
+}
+
+thread_local! {
+    /// The worker that has entered a driver on this thread: its selector's timers, by address, and its index.
+    static ENTERED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// The index of the worker on this thread among the drivers of the selector whose timers are `timers`, if it is one of them.
+fn worker_of(timers: &resolving::Timers) -> Option<usize> {
+    let timers = std::ptr::from_ref(timers) as usize;
+    ENTERED
+        .get()
+        .and_then(|(entered, index)| (entered == timers).then_some(index))
 }
 
 impl Wake for DriverShared {
@@ -87,10 +103,19 @@ impl KernelSelector {
 }
 
 impl<R: NameResolver> KernelSelector<R> {
-    /// A selector as `with_workers` makes, resolving names with `resolver`.
+    /// A selector as `with_workers` makes, resolving names with `resolver`, for Native's work-stealing placement.
     pub fn with_resolver(workers: usize, resolver: R) -> (Self, Vec<KernelDriver>) {
+        Self::with_placement(workers, resolver, false)
+    }
+
+    /// A selector as `with_resolver` makes, for Native's exclusive placement if `exclusive`, under which each driver's turn fires only its own worker's selector timers and those that threads other than workers registered: fired in another worker's turn, a timer's task would move to that worker for good.
+    pub fn with_placement(
+        workers: usize,
+        resolver: R,
+        exclusive: bool,
+    ) -> (Self, Vec<KernelDriver>) {
         let closed = Arc::new(AtomicBool::new(false));
-        let timers = Arc::new(resolving::Timers::default());
+        let timers = Arc::new(resolving::Timers::new(exclusive));
         let drivers: Vec<Arc<DriverShared>> = (0..workers)
             .map(|_| {
                 Arc::new(DriverShared {
@@ -106,6 +131,7 @@ impl<R: NameResolver> KernelSelector<R> {
             .enumerate()
             .map(|(index, shared)| KernelDriver {
                 shared: shared.clone(),
+                index,
                 shards: (index..network::count()).step_by(workers.max(1)).collect(),
             })
             .collect();
@@ -203,6 +229,8 @@ impl<R> Drop for KernelSelector<R> {
 /// A movable driver, entered by one Native worker.
 pub struct KernelDriver {
     shared: Arc<DriverShared>,
+    /// Its worker's index, as Native gives worker `i` driver `i`.
+    index: usize,
     /// The network shards this driver owns.
     shards: Vec<usize>,
 }
@@ -225,8 +253,13 @@ impl SelectorDriver for KernelDriver {
                 entered.is_ok()
             })
             .collect();
+        ENTERED.set(Some((
+            Arc::as_ptr(&self.shared.timers) as usize,
+            self.index,
+        )));
         KernelWorker {
             shared: self.shared,
+            index: self.index,
             shards,
             wakers: Vec::new(),
             _thread_bound: PhantomData,
@@ -242,11 +275,23 @@ impl SelectorDriver for KernelDriver {
 /// An entered driver, on its worker's thread.
 pub struct KernelWorker {
     shared: Arc<DriverShared>,
+    /// Its worker's index, whose selector timers its turns fire under exclusive placement.
+    index: usize,
     /// The network shards whose queue pairs this worker polls.
     shards: Vec<usize>,
     /// Readers to wake once a shard's lock is released.
     wakers: Vec<Waker>,
     _thread_bound: PhantomData<*const ()>,
+}
+
+/// The thread is a worker no more: its timers are no worker's, and their selector's address may be another's later.
+impl Drop for KernelWorker {
+    fn drop(&mut self) {
+        let timers = Arc::as_ptr(&self.shared.timers) as usize;
+        if ENTERED.get().is_some_and(|(entered, _)| entered == timers) {
+            ENTERED.set(None);
+        }
+    }
 }
 
 impl KernelWorker {
@@ -311,7 +356,7 @@ impl SelectorWorker for KernelWorker {
         let shared = self.shared.clone();
         let now = base_kernel_system::time::monotonic_nanoseconds();
         // The selector's timers that are due: their tasks are work, which the turn returns to.
-        let (fired, timer) = shared.timers.fire(now);
+        let (fired, timer) = shared.timers.fire(now, self.index);
         // A wake after this, as the shards are polled, unparks the worker too, which makes `park` return at once.
         let woken = shared.woken.swap(false, Ordering::SeqCst);
         let waiting = !(fired || woken || timeout == Some(Duration::ZERO));
