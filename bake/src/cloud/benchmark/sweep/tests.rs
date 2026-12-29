@@ -375,16 +375,20 @@ fn says_base_kernel_fell_behind_whatever_the_linux_guests_lack() {
 
 #[test]
 fn says_the_client_fell_behind_where_a_majority_of_the_rounds_say_so() {
+    // Each round's client_behind, as gcp_bench.sh records it: short of 98% of the offered rate, the server's busy CPUs below 90% of its CPUs, and fewer than half the connections with a request in flight, its rate achieved times its median latency.
     let rows = r#"
-        {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 290000.0, "busy_cpus": 0.3, "cpu_us": 1.03, "client_behind": true},
-        {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 291000.0, "busy_cpus": 0.3, "cpu_us": 1.04, "client_behind": true},
-        {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 292000.0, "busy_cpus": 0.3, "cpu_us": 1.05, "client_behind": false},
+        {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 290000.0, "p50_us": 100.0, "busy_cpus": 0.3, "cpu_us": 1.03, "in_flight": 29.0, "client_behind": true},
+        {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 291000.0, "p50_us": 100.0, "busy_cpus": 0.3, "cpu_us": 1.04, "in_flight": 29.1, "client_behind": true},
+        {"guest": "base-kernel", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 292000.0, "p50_us": 380.0, "busy_cpus": 0.3, "cpu_us": 1.05, "in_flight": 111.0, "client_behind": false},
         {"guest": "base-kernel", "test": "http-offered", "case": "128", "error": "garbled"},
         {"guest": "linux", "test": "http-offered", "case": "128", "offered_requests_per_second": 365503.0, "requests_per_second": 365000.0, "busy_cpus": 0.8, "cpu_us": 2.2},
-        {"guest": "base-kernel", "test": "http-offered", "case": "256", "offered_requests_per_second": 333192.0, "requests_per_second": 290000.0, "busy_cpus": 0.3, "cpu_us": 1.03, "client_behind": true},
-        {"guest": "base-kernel", "test": "http-offered", "case": "256", "offered_requests_per_second": 333192.0, "requests_per_second": 290000.0, "busy_cpus": 0.3, "cpu_us": 1.03},
+        {"guest": "base-kernel", "test": "http-offered", "case": "256", "offered_requests_per_second": 333192.0, "requests_per_second": 290000.0, "p50_us": 100.0, "busy_cpus": 0.3, "cpu_us": 1.03, "in_flight": 29.0, "client_behind": true},
+        {"guest": "base-kernel", "test": "http-offered", "case": "256", "offered_requests_per_second": 333192.0, "requests_per_second": 290000.0, "p50_us": 500.0, "busy_cpus": 0.3, "cpu_us": 1.03, "in_flight": 145.0, "client_behind": false},
         {"guest": "linux", "test": "http-offered", "case": "256", "offered_requests_per_second": 333192.0, "requests_per_second": 333000.0, "busy_cpus": 0.8, "cpu_us": 2.4},
-        {"guest": "base-kernel", "test": "http-offered", "case": "512", "offered_requests_per_second": 306560.0, "requests_per_second": 306500.0, "busy_cpus": 0.3, "cpu_us": 1.0, "client_behind": false},
+        {"guest": "base-kernel", "test": "http-offered", "case": "32", "offered_requests_per_second": 369501.0, "requests_per_second": 351000.0, "p50_us": 195.0, "busy_cpus": 0.85, "cpu_us": 2.4, "in_flight": 68.4, "client_behind": false},
+        {"guest": "base-kernel", "test": "http-offered", "case": "32", "offered_requests_per_second": 369501.0, "requests_per_second": 352000.0, "p50_us": 268.0, "busy_cpus": 0.87, "cpu_us": 2.4, "in_flight": 94.3, "client_behind": false},
+        {"guest": "linux", "test": "http-offered", "case": "32", "offered_requests_per_second": 369501.0, "requests_per_second": 369000.0, "busy_cpus": 0.9, "cpu_us": 2.5},
+        {"guest": "base-kernel", "test": "http-offered", "case": "512", "offered_requests_per_second": 306560.0, "requests_per_second": 306500.0, "p50_us": 60.0, "busy_cpus": 0.3, "cpu_us": 1.0, "in_flight": 18.4, "client_behind": false},
         {"guest": "linux", "test": "http-offered", "case": "512", "offered_requests_per_second": 306560.0, "requests_per_second": 306500.0, "busy_cpus": 0.8, "cpu_us": 2.6}
     "#;
     let sweep = compare(&run(rows), "base-kernel", 64, 1);
@@ -394,10 +398,14 @@ fn says_the_client_fell_behind_where_a_majority_of_the_rounds_say_so() {
         .iter()
         .map(|level| (level.connections, level.reason))
         .collect();
-    // Two of the three measured rounds say the client fell behind, the failed one left out; one of two is no majority.
+    // Two of the three measured rounds say the client fell behind, the failed one left out; one of two is no majority; and where every connection was busy, the server limited by each connection's latency rather than idle under a slow client, none do.
     assert_eq!(
         reasons,
-        [(128, Reason::ClientBehind), (256, Reason::Behind)]
+        [
+            (32, Reason::Behind),
+            (128, Reason::ClientBehind),
+            (256, Reason::Behind)
+        ]
     );
     // The requirement is still not shown to hold, whatever the multiple where compared.
     assert_eq!(http.minimum, Some(2.6));
@@ -426,7 +434,7 @@ fn says_the_client_fell_behind_where_a_majority_of_the_rounds_say_so() {
     assert!(incomplete.holds);
     let text = sweep.to_string();
     assert!(
-        text.contains("  not compared, by number of connections: 128, the client fell behind the offered rate; 256, base-kernel fell behind the offered rate\n"),
+        text.contains("  not compared, by number of connections: 32, base-kernel fell behind the offered rate; 128, the client fell behind the offered rate; 256, base-kernel fell behind the offered rate\n"),
         "{text}"
     );
 }
