@@ -3,7 +3,7 @@
 #
 # With `gcloud` signed in, and a project and zone set, as for cloud/gcp.sh: build `examples/bench.rs` for our kernel, as a disk image for GCP (`platform-gce`), serving echo on port 7 and HTTP on port 8 (`both 7`), and for Linux, which a Debian instance runs as a program over io_uring, the same server; base-scheduler's echo client, from a checkout beside this one (`--scheduler`); and fetch oha, the HTTP load generator, a release of a known checksum. Upload them to the project's bucket, as cloud/gcp.sh does; make a network of the run's own, whose subnet reaches Google's APIs without external addresses, and a rule admitting its own addresses alone; and start a client, a Debian instance, n2-standard-8 by default (`--client-type`). All are placed near each other, by a compact placement policy of the run's own, unless `--placement none`. Then, for each guest of `--order` in turn, by default our kernel, Linux and our kernel again, so that a drift between the first and the last shows, start a server on gVNIC, c3-standard-4 by default (`--machine-type`), have the client measure it, and delete it: so that one client, on one host, measures every server, within a new project's quotas of 12 vCPUs in all and 8 of C3's a region. The client is told each server in its `bench-server` metadata, and measures, from its startup script: the network's round trip, by 200 pings 10 ms apart, and 100 more 50 ms apart; echo's requests per second and round trips, for every power of two from 1 to 1024 connections of 64 bytes, and for 1 and 8 of 64 KiB, in bulk; and HTTP's, for every power of two from 1 to 1024 connections, by oha, the sweep showing each kernel's rate as concurrency grows, and where it peaks; and, beside each, how many of the server's CPUs were busy through it, by its idle time before and after (`GET /cpu`), and so its CPU time a request, and how many of the client's were, by its own `/proc/stat`, sampled from 1 s into the measurement to 1 s before its end, and left out with `--seconds` under 3, so that a measurement shows which side limited it; each for `--seconds`, 10 by default, after 3 s of warming up. Its results come back through its serial output, a short line each, and are printed as a table and kept, with each instance's serial output, and the client's TCP counters that changed over each echo measurement (`NAME.tcp`), in the target directory's `cloud/gcp-bench/NAME.*` (`target/`, unless CARGO_TARGET_DIR moves it); a measurement that failed fails the run. Everything made, but the bucket, is deleted at the end, unless `--keep`, which keeps the client, the image and the network, though each server goes at its round's end, within the quotas; and each instance deletes itself, a server after 30 minutes and the client after 16 a round, whatever becomes of this script. With `--profile RATE`, our kernel is built with its profiler, and line tables, and its servers given the machine's performance counters, which GCE offers on C4 machines and others, not on C3 ones (so `--machine-type c4-standard-4`, say): each of its measurements is profiled, RATE samples a second of each CPU's cycles, from just before its CPUs' first sample to just after their last, its 1,500 most sampled addresses, and the rest's count, said on the client's serial port, and each named with the program's ELF by bench/profile.py into the target directory's `cloud/gcp-bench/NAME-ROUND-TEST-CASE.profile.txt`, beside the raw `.profile`; and Linux's are profiled by `perf`, which Debian gives them through an external address of their own for the run, every CPU, kernel and program alike, RATE samples a second, its flat profile, already named, kept as `NAME-ROUND-TEST-CASE.profile.txt` too. Besides `linux`, Native over io_uring, the order may name two more Linux guests, the same program on the same image: `linux-tokio`, over Tokio's multi-threaded runtime instead (`bench --tokio`), and `linux-tuned`, Native over io_uring on a Linux tuned as one might for a server: its CPU vulnerabilities' mitigations off (`mitigations=off`, besides any `--linux-parameters`, so that it too reboots once) and busy polling on (`net.core.busy_poll` and `busy_read`, 50 µs), of which io_uring's reads, which do not wait in the socket, take only a poll of the device's queue when they find nothing. On an Arm machine type (Axion's c4a and n4a, Ampere's t2a), for the server, the client or both, what runs there is built for aarch64: our kernel as the arm64 Image its loader starts, and the Linux programs, which Debian's arm64 image runs, linked by the linker the environment names (CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER), or else by Zig, through cloud/zig-cc-aarch64-linux-gnu, against glibc 2.36, with rustup's aarch64-unknown-linux-gnu target installed for this checkout's toolchain, and Large System Extensions' atomics and RCpc loads inline in what they compile, as our kernel's are (`-C target-feature=+lse,+rcpc`, unless CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS is set, even empty); oha is its arm64 release; and of them, `--profile` is for c4a alone, whose servers GCE gives performance counters (`--performance-monitoring-unit`), as it does not n4a's or t2a's. As machines of different architectures may not be placed together (an x86 client and an Arm server could not be), measure an Arm server from an Arm client (`--client-type c4a-standard-8`, say), or else with `--placement none`, whose round trips, about 780 µs between them, cap both kernels' requests alike. With `--linux-parameters WORDS`, Linux's servers boot with those kernel parameters too, added to GRUB's command line by their startup script, which reboots them into it once, and says the command line it then has: `nohlt` on aarch64, or `idle=poll` on x86_64, for Linux's idle CPUs to poll rather than halt, say. `--sweep` is cloud/gcp.sh's, which finds what any run left, by its names and labels. With `--dry-run`, print the commands that make and delete things, making nothing.
 #
-# With `--offered FILE`, each guest is measured again at the rates it offers, the same for every guest, so that their CPU time per request is compared at equal load: echo at the echo client's paced sends (`echo-offered`), and HTTP at oha's rate limit (`http-offered`). One oha process cannot offer a high rate: its single rate-limiting task sleeps until each request's release, falls behind, and, with `--latency-correction`, stamps each request's start at its own late wake, so that its lag shows only as a lower rate achieved. So a paced HTTP measurement splits its rate over K oha processes, K being the least of 4, the rate over 100,000 rounded up, and the connections, 3 made 4 (or 2 where the connections or the client's CPUs are fewer than 4), and at most the client's CPUs: each pinned with `taskset` to an even block of its own of the client's CPUs, the last taking any remainder, with as many of oha's worker threads, its share of the connections and of the rate, and all started together. Their rates and errors are summed, and their latencies are the worst process's, each percentile the highest any had. Every paced measurement records the share of its offered rate it achieved (`achieved_ratio`), and whether the client fell behind (`client_behind`): short of 98% of it while the server's busy CPUs were below 90% of its CPUs, so that the shortfall is the client's, not the server's; and paced HTTP records its oha processes (`oha_processes`), and the least share of its own rate any of them achieved (`min_process_achieved_ratio`). Unpaced HTTP stays a single oha process, unpinned. With `--tests WORDS`, only those tests are measured, of `ping` (both runs of pings), `connect`, `echo`, `http`, `echo-offered` and `http-offered`, all by default: `--tests http-offered --offered FILE`, say, measures HTTP at FILE's rates alone, and each round's budget, and so each instance's lifetime, is reckoned from the measurements it makes.
+# With `--offered FILE`, each guest is measured again at the rates it offers, the same for every guest, so that their CPU time per request is compared at equal load: echo at the echo client's paced sends (`echo-offered`), and HTTP at oha's rate limit (`http-offered`). One oha process cannot offer a high rate: its single rate-limiting task sleeps until each request's release, falls behind, and, with `--latency-correction`, stamps each request's start at its own late wake, so that its lag shows only as a lower rate achieved. So a paced HTTP measurement splits its rate over K oha processes, K being the least of 4, the rate over 100,000 rounded up, and the connections, 3 made 4 (or 2 where the connections or the client's CPUs are fewer than 4), and at most the client's CPUs: each pinned with `taskset` to an even block of its own of the client's CPUs, the last taking any remainder, with as many of oha's worker threads, its share of the connections and of the rate, and all started together. Their rates of successes and their errors are summed, oha's own rate counting its errors as requests, and more errors than connections fail the measurement, as a request cut short at the deadline is one a connection at most; their latencies are the worst process's, each percentile the highest any had, and so a paced HTTP tail is the worst of K, not comparable with a single process's, though fair across guests at a level, as K depends only on the rate, the connections and the client's CPUs. Every paced measurement records the share of its offered rate it achieved (`achieved_ratio`), its requests in flight, its rate achieved times its median latency (`in_flight`), and whether the client fell behind (`client_behind`): short of 98% of the rate while the server's busy CPUs were below 90% of its CPUs and fewer than half the connections had a request in flight, so that most connections sat idle waiting for the client to send, and the shortfall is the client's, not the server's, nor that of a server limited by each connection's latency; and paced HTTP records its oha processes (`oha_processes`), and the least share of its own rate any of them achieved (`min_process_achieved_ratio`). Unpaced HTTP stays a single oha process, unpinned. With `--tests WORDS`, only those tests are measured, of `ping` (both runs of pings), `connect`, `echo`, `http`, `echo-offered` and `http-offered`, all by default: `--tests http-offered --offered FILE`, say, measures HTTP at FILE's rates alone, and each round's budget, and so each instance's lifetime, is reckoned from the measurements it makes.
 #
 # A run of three rounds takes about 40 minutes, about US$0.40.
 set -euo pipefail
@@ -73,9 +73,11 @@ if [ -n "$offered_file" ]; then
 fi
 # The tests measured, with --tests, each named once at most: `testing TEST` says whether TEST is one.
 [[ "$tests" =~ ^[a-z\ -]*$ ]] || { echo "$usage" >&2; exit 2; }
-tests=$(echo $tests)
+# Its words, one space between them, by printf, which takes none of them as an option, as echo would `-n` or `-e`.
+tests=$(printf '%s ' $tests) tests=${tests% }
 for test in $tests; do
 	case "$test" in
+	-*) echo "cloud/gcp_bench.sh: no test's name starts with -, as $test does (--tests)" >&2; exit 2 ;;
 	ping | connect | echo | http | echo-offered | http-offered) ;;
 	*) echo "cloud/gcp_bench.sh: no such test: $test, of ping, connect, echo, http, echo-offered and http-offered (--tests)" >&2; exit 2 ;;
 	esac
@@ -339,7 +341,7 @@ result() {
 	fields=\$(python3 -c "\$5" "\${@:6}" 2>&1) || fields="failed: \$(tail -1 <<<"\$fields") \${given:0:100}"
 	echo "bench-result \$1 \$2 \$3 \$4 \$(tr -d '\n' <<<"\${fields:0:1000}")"
 }
-# A measurement's fields, which \`result\` takes as the program "\$measured_fields", given KIND and what it is given: \`echo OUTPUT BEFORE AFTER CLIENT_BEFORE CLIENT_AFTER\`, the echo client's report; or \`http RATE PROCESSES BEFORE AFTER CLIENT_BEFORE CLIENT_AFTER\`, from oha's processes' reports, as \`ohas\` leaves them, RATE empty if unpaced. Its rate and latencies; the server's busy and stolen CPUs, from its idle time before and after, and so its CPU time a request; the client's busy CPUs, sampled within the measurement; and, paced, its offered rate, the share of it achieved, and whether the client fell behind, short of 98% of it while the server's busy CPUs were below 90% of its CPUs, so that the shortfall is the client's, not the server's.
+# A measurement's fields, which \`result\` takes as the program "\$measured_fields", given KIND, the CONNECTIONS, and what it is given: \`echo CONNECTIONS OUTPUT BEFORE AFTER CLIENT_BEFORE CLIENT_AFTER\`, the echo client's report; or \`http CONNECTIONS RATE PROCESSES BEFORE AFTER CLIENT_BEFORE CLIENT_AFTER\`, from oha's processes' reports, as \`ohas\` leaves them, RATE empty if unpaced. Its rate and latencies; the server's busy and stolen CPUs, from its idle time before and after, and so its CPU time a request; the client's busy CPUs, sampled within the measurement; and, paced, its offered rate, the share of it achieved, its requests in flight, by Little's law its rate achieved times its median latency, and whether the client fell behind: short of 98% of the rate while the server's busy CPUs were below 90% of its CPUs and fewer than half the connections had a request in flight, so that most connections sat idle, waiting for the client to send, and the shortfall is the client's, not the server's, nor that of a server limited by each connection's latency, every connection busy.
 cat >/tmp/fields.py <<'FIELDS'
 import json, sys
 
@@ -355,10 +357,11 @@ def server(before, after, rate):
     busy = c[0]['cpus'] - (c[1]['idle_ns'] - c[0]['idle_ns']) / wall
     return {'server_cpus': c[0]['cpus'], 'busy_cpus': busy, 'stolen_cpus': (c[1]['steal_ns'] - c[0]['steal_ns']) / wall, 'cpu_us': busy * 1e6 / rate}
 
-def paced(fields):
+def paced(fields, connections):
     if fields.get('offered_requests_per_second'):
         fields['achieved_ratio'] = fields['requests_per_second'] / fields['offered_requests_per_second']
-        fields['client_behind'] = fields['achieved_ratio'] < 0.98 and fields['busy_cpus'] < 0.9 * fields['server_cpus']
+        fields['in_flight'] = fields['requests_per_second'] * fields['p50_us'] / 1e6
+        fields['client_behind'] = fields['achieved_ratio'] < 0.98 and fields['busy_cpus'] < 0.9 * fields['server_cpus'] and fields['in_flight'] < connections / 2
 
 def echo(output):
     r = json.loads(output)
@@ -372,24 +375,28 @@ def oha(index):
     statuses = r.get('statusCodeDistribution', {})
     assert set(statuses) == {'200'}, statuses
     p = r['latencyPercentiles']
-    return {'requests_per_second': r['summary']['requestsPerSec'], 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'errors': sum(r.get('errorDistribution', {}).values())}
+    errors = sum(r.get('errorDistribution', {}).values())
+    # oha's rate counts its errors as requests: its successes' alone.
+    return {'requests_per_second': r['summary']['requestsPerSec'] - errors / r['summary']['total'], 'p50_us': p['p50'] * 1e6, 'p99_us': p['p99'] * 1e6, 'errors': errors}
 
-# oha's processes, /tmp/oha-0.json and on, each offered /tmp/oha-INDEX.rate if paced: their rates and errors summed, and their latencies the worst process's, each percentile the highest any process had, as their reports cannot give the percentiles of all their requests together; and, paced, how many there were, and the least share of its own offered rate any of them achieved.
-def http(rate, processes):
+# oha's processes, /tmp/oha-0.json and on, over CONNECTIONS, each offered /tmp/oha-INDEX.rate if paced: their rates of successes and their errors summed, more errors than connections failing the measurement, as a request cut short at the deadline is one a connection at most, and their latencies the worst process's, each percentile the highest any process had, as their reports cannot give the percentiles of all their requests together; and, paced, how many there were, and the least share of its own offered rate any of them achieved.
+def http(connections, rate, processes):
     parts = [oha(index) for index in range(int(processes))]
     fields = {key: sum(part[key] for part in parts) for key in ('requests_per_second', 'errors')}
+    assert fields['errors'] <= connections, 'oha had %d errors over %d connections' % (fields['errors'], connections)
     fields.update({key: max(part[key] for part in parts) for key in ('p50_us', 'p99_us')})
     if rate:
         fields.update(offered_requests_per_second=float(rate), oha_processes=len(parts))
         fields['min_process_achieved_ratio'] = min(part['requests_per_second'] / float(open('/tmp/oha-%d.rate' % index).read()) for index, part in enumerate(parts))
     return fields
 
-def main(kind, *given):
-    fields = echo(given[0]) if kind == 'echo' else http(given[0], given[1])
+def main(kind, connections, *given):
+    connections = int(connections)
+    fields = echo(given[0]) if kind == 'echo' else http(connections, given[0], given[1])
     given = given[1:] if kind == 'echo' else given[2:]
     fields.update(server(given[0], given[1], fields['requests_per_second']))
     fields.update(sampled(given[2], given[3]))
-    paced(fields)
+    paced(fields, connections)
     print(json.dumps(fields))
 
 main(*sys.argv[1:])
@@ -408,7 +415,7 @@ measure_echo() {
 	client_sampled
 	profile_stop "\$address" "\$guest" "\$round" "\$test-\${connections}x\${bytes}"
 	tcp_counters "\$round" "\$guest" "\$test" "\${connections}x\${bytes}"
-	result "\$round" "\$guest" "\$test" "\${connections}x\${bytes}" "\$measured_fields" echo "\$output" "\$before" "\$after" "\$client_before" "\$client_after"
+	result "\$round" "\$guest" "\$test" "\${connections}x\${bytes}" "\$measured_fields" echo "\$connections" "\$output" "\$before" "\$after" "\$client_before" "\$client_after"
 }
 # HTTP from oha, \`ohas CONNECTIONS RATE DURATION\`, each process's report in /tmp/oha-INDEX.json and, paced, its own rate in /tmp/oha-INDEX.rate; how many processes on its output. Unpaced, one process, unpinned. At RATE requests a second, as one process's rate-limiting task falls behind at high rates, sleeping until each request's release, and with --latency-correction stamps each request's start at its own late wake, so that its lag shows only as a lower rate achieved: ceil(RATE / 100000) processes, at most 4 and the connections, 3 made 4 (or 2 where the connections or the client's CPUs are fewer than 4), so that the CPUs divide evenly, and at most the client's CPUs; each with its share of the connections and of the rate, all started together, each pinned with taskset to an even block of its own of the client's CPUs, the last taking any remainder, with as many of oha's worker threads.
 ohas() {
@@ -452,7 +459,7 @@ measure_http() {
 	after=\$(cpu "\$address")
 	client_sampled
 	profile_stop "\$address" "\$guest" "\$round" "\$test-\$connections"
-	result "\$round" "\$guest" "\$test" "\$connections" "\$measured_fields" http "\$rate" "\$processes" "\$before" "\$after" "\$client_before" "\$client_after"
+	result "\$round" "\$guest" "\$test" "\$connections" "\$measured_fields" http "\$connections" "\$rate" "\$processes" "\$before" "\$after" "\$client_before" "\$client_after"
 }
 measured=""
 echo bench-client-ready
@@ -644,7 +651,7 @@ for line in open(sys.argv[1]):
                "offered_requests_per_second": result.get("offered_requests_per_second"), "send_delay_p99_us": result.get("send_delay_p99_us"),
                "busy_cpus": result.get("busy_cpus"), "stolen_cpus": result.get("stolen_cpus"), "cpu_us": result.get("cpu_us"),
                "client_cpus": result.get("client_cpus"), "client_busy_cpus": result.get("client_busy_cpus"), "client_sampled": result.get("client_sampled"),
-               "achieved_ratio": result.get("achieved_ratio"), "client_behind": result.get("client_behind"),
+               "achieved_ratio": result.get("achieved_ratio"), "in_flight": result.get("in_flight"), "client_behind": result.get("client_behind"),
                "oha_processes": result.get("oha_processes"), "min_process_achieved_ratio": result.get("min_process_achieved_ratio"), "errors": result.get("errors"),
                "slowest": result.get("slowest")}
         if test in ("echo", "echo-offered"):
@@ -656,7 +663,7 @@ for line in open(sys.argv[1]):
                "error": line.strip()[:200]}
     rows.append(row)
 json.dump({"server": sys.argv[3], "client": sys.argv[4], "rows": rows}, open(sys.argv[2], "w"), indent=2)
-print(f"{'round':5} {'guest':12} {'test':12} {'case':10} {'requests/s':>12} {'MB/s':>9} {'p50 µs':>9} {'p99 µs':>9} {'busy CPUs':>9} {'CPU µs/req':>10} {'client CPUs':>11} {'achieved':>8} {'oha':>3}")
+print(f"{'round':5} {'guest':12} {'test':12} {'case':10} {'requests/s':>12} {'MB/s':>9} {'p50 µs':>9} {'p99 µs':>9} {'busy CPUs':>9} {'CPU µs/req':>10} {'client CPUs':>11} {'achieved':>8} {'oha':>3} {'in flight':>9}")
 for row in rows:
     head = f"{row['round']!s:5} {row['guest']:12} {row['test']:12} {row['case']:10}"
     if "error" in row:
@@ -671,10 +678,11 @@ for row in rows:
         cpu += f" {'failed':>11}"
     elif row.get("achieved_ratio") is not None:
         cpu += f" {'':11}"
-    # A paced measurement's share of its offered rate achieved, its oha processes, and whether the client fell behind.
+    # A paced measurement's share of its offered rate achieved, its oha processes, its requests in flight, and whether the client fell behind.
     if row.get("achieved_ratio") is not None:
         processes = f"{row['oha_processes']:3d}" if row.get("oha_processes") is not None else f"{'':3}"
-        cpu += f" {row['achieved_ratio']:8.3f} {processes}" + (" client behind" if row.get("client_behind") else "")
+        in_flight = f"{row['in_flight']:9.1f}" if row.get("in_flight") is not None else f"{'':9}"
+        cpu += f" {row['achieved_ratio']:8.3f} {processes} {in_flight}" + (" client behind" if row.get("client_behind") else "")
     print(f"{head} {rate} {megabytes} {row['p50_us']:9.0f} {row['p99_us']:9.0f}{cpu}")
 sys.exit(1 if not rows or any("error" in row for row in rows) else 0)
 EOF
