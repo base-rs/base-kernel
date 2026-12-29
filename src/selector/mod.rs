@@ -250,14 +250,16 @@ pub struct KernelWorker {
 }
 
 impl KernelWorker {
-    /// Poll the shards' queue pairs, waking readers whose datagrams arrived, dealing with their interrupts as `wait` says (see `network::Wait`). Returns whether frames arrived, and with `Wait::Prepare`, the earliest of the stacks' next timers. With it, every shard's interrupts are asked for unless frames arrived, when those asked for are stopped again, since the owner polls again rather than park.
+    /// Poll the shards' queue pairs, waking readers whose datagrams arrived, dealing with their interrupts as `wait` says (see `network::Wait`). Returns whether there was work, frames arrived or tasks woken, and with `Wait::Prepare`, the earliest of the stacks' next timers. With it, every shard's interrupts are asked for unless there was work, when those asked for are stopped again, since the owner polls again rather than park.
+    ///
+    /// A wake is work even without frames, as transmit room, a stack's timer or a frame another shard handed on makes: Native takes a wake of a task of the worker's own, during its turn, as a task queued and the worker's `sleeping` cleared, with no unpark, so that a turn that parked after it would leave the task until the next interrupt or deadline.
     fn poll_network(&mut self, wait: network::Wait) -> (bool, Option<u64>) {
         let mut worked = false;
         let mut deadline = None;
         // The shards before the one with frames, whose interrupts were asked for.
         let mut prepared = 0;
         for &shard in &self.shards {
-            // Once one has frames, the others need no interrupts asked for.
+            // Once one has work, the others need no interrupts asked for.
             let wait = if worked && wait == network::Wait::Prepare {
                 network::Wait::Neither
             } else {
@@ -271,6 +273,7 @@ impl KernelWorker {
                     deadline = earlier(deadline, next);
                 }
             }
+            worked |= !self.wakers.is_empty();
             network::wake(&mut self.wakers);
         }
         if worked {
