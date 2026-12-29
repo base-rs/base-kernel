@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Per-CPU data, addressed through a register of each CPU's own (`arch::cpu_base`): x86_64's GS base, aarch64's `TPIDR_EL1`.
@@ -32,6 +33,8 @@ pub struct Cpu {
     /// The time the idle loop has spent waiting for work, polling or halted, in nanoseconds, to the end of its last wait: what of the CPU no thread or device used; and when the wait it is in began, or 0 while it is not waiting. Written by this CPU alone.
     pub(crate) idle_nanoseconds: AtomicU64,
     pub(crate) idle_since: AtomicU64,
+    /// Memory this CPU freed and can allocate again without the heap's lock. Use it through `memory::with_cache`.
+    pub(crate) free_blocks: UnsafeCell<base_kernel_heap::Cache<crate::memory::HeapSource>>,
     /// The thread to wake, or handler to run, for each device vector.
     pub(crate) interrupt_threads:
         Mutex<[Option<crate::interrupt::Target>; crate::interrupt::DEVICE_VECTORS]>,
@@ -48,7 +51,7 @@ pub(crate) struct Wake {
     pub(crate) idle: AtomicU8,
 }
 
-// SAFETY: `idle_stack_pointer` and `current` are accessed only by their own CPU; everything else is synchronized.
+// SAFETY: `idle_stack_pointer`, `current` and `free_blocks` are accessed only by their own CPU; everything else is synchronized.
 unsafe impl Sync for Cpu {}
 
 // SAFETY: As for `Sync`: the table is built on the boot CPU, and each CPU uses its own cells.
@@ -77,6 +80,9 @@ pub fn init(hardware_ids: Vec<u32>) {
                 late_eoi: AtomicU64::new(0),
                 idle_nanoseconds: AtomicU64::new(0),
                 idle_since: AtomicU64::new(0),
+                free_blocks: UnsafeCell::new(base_kernel_heap::Cache::new(
+                    crate::memory::HeapSource,
+                )),
                 interrupt_threads: Mutex::new([const { None }; crate::interrupt::DEVICE_VECTORS]),
             })
             .collect()

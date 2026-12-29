@@ -2,11 +2,12 @@
 
 A unikernel for Base's explicit scheduler capabilities: a Rust program built as a bootable image, running `base-scheduler-native`'s executor and timers over a selector supplied by this crate, on our own kernel.
 
-The workspace is released as three crates at one shared version, once base-scheduler releases the selector split it depends on (crates.io rejects its current Git dependency):
+The workspace is released as four crates at one shared version, once base-scheduler releases the selector split it depends on (crates.io rejects its current Git dependency):
 
 - `base-kernel`: the selector and `scheduler()`, which applications use.
 - `base-kernel-system` (`crates/system`): the `no_std` kernel, compiled into the application.
 - `base-kernel-net` (`crates/net`): the network protocols, independent of the kernel and tested on the host.
+- `base-kernel-heap` (`crates/heap`): a per-CPU cache of free memory blocks in front of the kernel's heap, tested on the host.
 
 `base_kernel::scheduler(options)` returns `NativeScheduler<KernelSelector>`, with one Native worker per CPU, each driving one `KernelDriver`. It supports UDP and TCP over IPv4 and IPv6, through the scheduler's packet and stream handles, over loopback and a multiqueue virtio-net device, with the network divided into a shard per CPU, each with its own queue pair, and configured by DHCP unless given an address. It resolves names through a resolver chosen at compile time: `base_kernel::scheduler_with_resolver(options, resolver)` takes any `NameResolver`, or a tuple of them tried in turn; the default, `Literals`, takes IP literals, the absent name and `localhost`, and finds no other names; `(Literals, Dns::default())` looks the rest up by DNS, with the servers given at boot, leased by DHCP or advertised by routers, and caches the answers. With `address_configured`, only the families the interface has an address of are kept, IPv4's or a global IPv6 one, besides loopback and unspecified addresses: so, before DHCP has leased an address, IPv4's are left out. The [architecture](context/architecture.md) records the milestones and what comes next. A proof of concept on the [Hermit](https://github.com/hermit-os/kernel) kernel preceded it; [its findings](context/hermit.md) motivated the architecture.
 

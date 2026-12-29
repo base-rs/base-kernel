@@ -260,6 +260,10 @@ name = "base-kernel-gvnic"
 version = "0.1.0"
 
 [[package]]
+name = "base-kernel-heap"
+version = "0.1.0"
+
+[[package]]
 name = "base-kernel-image"
 version = "0.1.0"
 dependencies = [
@@ -279,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "base-kernel-devicetree",
  "base-kernel-gvnic",
+ "base-kernel-heap",
  "base-kernel-net",
  "hermit-abi",
  "spin",

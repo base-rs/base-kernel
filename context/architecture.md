@@ -81,7 +81,7 @@ The image is the application's static PIE ELF with a PVH note, booted directly b
 ### Memory (`base_kernel_system::memory`)
 
 - All RAM is identity-mapped with 1 GiB pages (2 MiB where needed), with code read-only and executable and everything else non-executable, built before any other CPU starts. Device registers are mapped uncached during device discovery, also before other CPUs start. A virtual address is therefore the physical address the device uses: any heap buffer is DMA-capable and physically contiguous, and no translation or bounce buffer is needed.
-- The heap is the remaining RAM, one Talc allocator under one spin lock; `sys_malloc` and Rust's global allocator share it.
+- The heap is the remaining RAM, one Talc allocator under one spin lock; `sys_malloc` and Rust's global allocator share it. Each CPU keeps the common block sizes it frees in a cache of its own (`base-kernel-heap`), and allocates from there without the lock. See [Per-CPU Heap Cache](../design/per-cpu-heap-cache.md).
 - Thread stacks come from a reserved region of fixed slots separated by unmapped guard pages, mapped with 4 KiB pages. A slot's pages are mapped as its stack is created, as far as the stack's size, and kept for reuse, so slots are never unmapped and need no TLB shootdowns.
 
 ### CPUs, interrupts and time (`base_kernel_system::arch`, `base_kernel_system::time`)
@@ -189,6 +189,7 @@ base-kernel/
   crates/net/           base-kernel-net: no_std: ethernet.rs, arp.rs, ipv4.rs, icmp.rs, udp.rs,
                         dhcp.rs, neighbors.rs, udp_sockets.rs, stack.rs, tcp/ (header.rs,
                         connection.rs, sockets.rs), siphash.rs
+  crates/heap/          base-kernel-heap: no_std: a per-CPU cache of free memory blocks
   crates/devicetree/    base-kernel-devicetree: no_std: flattened device trees, for the aarch64
                         port: memory, CPUs, PSCI, the GIC, the timer, PCI hosts, the console
   examples/             bench, smoke, network (ping and UDP echo), udp_send, stop (signals)
@@ -500,6 +501,7 @@ A closed port's refusal reaches a connected socket as on Linux, from either of t
 ## Testing
 
 - `base-kernel-net` on the host: unit tests per protocol, recorded packet traces replayed through the TCP state machine, and fuzzing of every parser.
+- `base-kernel-heap` on the host, against an allocator that checks how every block is used, and under Miri.
 - `base-kernel-gvnic` on the host, against a model of the device, and on GCE with `cloud/gcp.sh --gvnic`.
 - `base-kernel-devicetree` on the host, against trees written by its tests: approximations of those QEMU's `virt` machine and Firecracker give an arm64 guest, and malformed trees, which it refuses without reading beyond them. For the aarch64 port, which QEMU, Firecracker and Cloud Hypervisor boot through Linux's arm64 Image protocol with a device tree's address in `x0`, it finds what the kernel needs in the tree, independent of the kernel: memory and its reservations, the command line, the CPUs and PSCI, the GIC, the timer's interrupts, PCI hosts with an ECAM, and the console's UART.
 - Kernel and selector in QEMU: the examples through `test.sh`; from milestone 4, the `base-scheduler-conformance` suites, one boot per case since the target aborts on panic (the proof of concept's harness, `conformance.sh` and `tests/conformance.rs` in commit `89185e5`, is the starting point); and TCP interoperability against Linux peers on the tap network, and through loss on a tap device in a user and network namespace (`bench/lossy.sh`), where IPv6 autoconfiguration is also checked against a router advertisement and Linux's pings (`bench/ipv6.sh`), and DNS against a server of its own (`bench/dns.sh`).

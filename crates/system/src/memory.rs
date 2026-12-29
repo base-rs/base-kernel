@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Physical memory: one identity map, built once on the boot CPU, and the heap.
@@ -11,7 +12,9 @@
 
 use crate::arch::paging::{self, Memory};
 use crate::boot_info::{BootInfo, MemoryRegion};
+use crate::cpu::Cpu;
 use crate::padded::Padded;
+use base_kernel_heap::{Cache, SizeClass, Source};
 use core::alloc::Layout;
 use core::ptr::{self, NonNull};
 use spin::Mutex;
@@ -300,19 +303,100 @@ pub fn map_device(physical: u64, size: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Allocate from the heap; null when it is exhausted.
+/// The heap, as the source of each CPU's cache.
+pub(crate) struct HeapSource;
+
+// SAFETY: A block from the heap has the size and alignment it was allocated with, and belongs to its user alone until it is freed.
+unsafe impl Source for HeapSource {
+    fn allocate(&self, class: SizeClass, count: usize, mut take: impl FnMut(NonNull<u8>)) {
+        let mut heap = HEAP.lock();
+        for _ in 0..count {
+            // SAFETY: The size of a class's layout is never zero.
+            let Some(block) = (unsafe { heap.0.allocate(class.layout()) }) else {
+                return;
+            };
+            take(block);
+        }
+    }
+
+    unsafe fn deallocate(&self, class: SizeClass, blocks: impl Iterator<Item = NonNull<u8>>) {
+        let mut heap = HEAP.lock();
+        for block in blocks {
+            // SAFETY: The caller guarantees that the block came from the heap with this layout.
+            unsafe { heap.0.deallocate(block.as_ptr(), class.layout()) };
+        }
+    }
+}
+
+/// Run `operation` on this CPU's cache of free blocks. Returns `None` early in boot, before the CPU has one.
+///
+/// `operation` must not allocate, free or switch threads.
+#[inline]
+fn with_cache<T>(operation: impl FnOnce(&mut Cache<HeapSource>) -> T) -> Option<T> {
+    let cpu = crate::arch::cpu_base() as *const Cpu;
+    if cpu.is_null() {
+        return None;
+    }
+    // SAFETY: `cpu::enter` set the base to this CPU's entry, which is never freed. Nothing else can use the cache at the same time. Only this function reaches it, on its own CPU, where a thread runs with interrupts disabled until it blocks, which `operation` does not do. The profiler's interrupt can still arrive, but it does not allocate.
+    Some(operation(unsafe { &mut *(*cpu).free_blocks.get() }))
+}
+
+/// Allocate memory. Returns null when there is none left.
+///
+/// Common sizes come from this CPU's cache (`base_kernel_heap`). The rest come from the heap, under its lock.
+#[inline]
 pub fn allocate(layout: Layout) -> *mut u8 {
+    let Some(class) = SizeClass::of(layout) else {
+        return allocate_from_heap(layout);
+    };
+    match with_cache(|cache| cache.allocate(class)) {
+        Some(Some(block)) => block.as_ptr(),
+        // The block may be freed into a cache later, so it needs the class's layout even when it does not come from one.
+        _ => allocate_from_heap(class.layout()),
+    }
+}
+
+/// Allocate from the heap itself. If it is exhausted, return this CPU's cached blocks to it and try again.
+#[cold]
+#[inline(never)]
+fn allocate_from_heap(layout: Layout) -> *mut u8 {
     if layout.size() == 0 {
         return ptr::without_provenance_mut(layout.align());
     }
     // SAFETY: The size is nonzero.
-    unsafe { HEAP.lock().0.allocate(layout) }.map_or(ptr::null_mut(), NonNull::as_ptr)
+    let allocate = || unsafe { HEAP.lock().0.allocate(layout) };
+    allocate()
+        .or_else(|| {
+            with_cache(Cache::clear);
+            allocate()
+        })
+        .map_or(ptr::null_mut(), NonNull::as_ptr)
 }
 
 /// # Safety
 /// `pointer` must have been allocated with `layout` and not freed.
+#[inline]
 pub unsafe fn deallocate(pointer: *mut u8, layout: Layout) {
-    if layout.size() != 0 && !pointer.is_null() {
+    let Some(block) = NonNull::new(pointer) else {
+        return;
+    };
+    let class = SizeClass::of(layout);
+    if let Some(class) = class
+        // SAFETY: The caller guarantees the block, and `allocate` gives every layout of a class the class's own.
+        && with_cache(|cache| unsafe { cache.deallocate(class, block) }).is_some()
+    {
+        return;
+    }
+    // SAFETY: As above.
+    unsafe { deallocate_to_heap(pointer, class.map_or(layout, SizeClass::layout)) };
+}
+
+/// # Safety
+/// `pointer` must have been allocated from the heap with `layout`, and not freed.
+#[cold]
+#[inline(never)]
+unsafe fn deallocate_to_heap(pointer: *mut u8, layout: Layout) {
+    if layout.size() != 0 {
         // SAFETY: Upheld by the caller.
         unsafe { HEAP.lock().0.deallocate(pointer, layout) };
     }
@@ -321,19 +405,23 @@ pub unsafe fn deallocate(pointer: *mut u8, layout: Layout) {
 /// # Safety
 /// As for `deallocate`; `new_size` must be nonzero.
 pub unsafe fn reallocate(pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    if layout.size() != 0 {
-        // SAFETY: Upheld by the caller.
-        if unsafe {
-            HEAP.lock()
-                .0
-                .try_realloc_in_place(pointer, layout, new_size)
-        } {
-            return pointer;
-        }
-    }
     let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
         return ptr::null_mut();
     };
+    let in_place = match (SizeClass::of(layout), SizeClass::of(new_layout)) {
+        // A block of the class already fits both.
+        (Some(old), Some(new)) => old == new,
+        // SAFETY: The caller guarantees the allocation. It has no class, so it has its own layout in the heap.
+        (None, None) if layout.size() != 0 => unsafe {
+            HEAP.lock()
+                .0
+                .try_realloc_in_place(pointer, layout, new_size)
+        },
+        _ => false,
+    };
+    if in_place {
+        return pointer;
+    }
     let new = allocate(new_layout);
     if !new.is_null() {
         // SAFETY: Both allocations are valid for the smaller size and do not overlap.
