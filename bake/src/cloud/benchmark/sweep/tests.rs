@@ -306,8 +306,34 @@ fn shows_each_level_at_equal_load() {
          \x20         128      390000     390000   0.80  0.40  linux         2.00      2.50  -\n\
          \x20 at equal load: least 2.10x, geometric mean 2.29x, of CPU time per request over 2 levels\n\
          \x20 not compared, by number of connections: 1, base-kernel not measured; 2, base-kernel not measured; 4, base-kernel not measured; 8, base-kernel fell behind the offered rate; 16, lacking a Linux guest or a metric; 32, offered unequal rates; 256, lacking a Linux guest or a metric; 512, every Linux guest fell behind the offered rate; 1024, lacking a Linux guest or a metric\n\
-         \x20 requirement, at least 2x at every number of connections at which Linux is saturated: not met\n"
+         \x20 requirement, at least 2x at every number of connections at which Linux is saturated: not assessed: this run has no unpaced measurement of http, so which numbers of connections Linux saturates is unknown\n"
     );
+}
+
+/// An unpaced measurement of HTTP at which Linux is not saturated: so that a run of offered rates alone is assessed, adding no number of connections that should have been offered one.
+const UNPACED: &str = r#"{"guest": "linux", "test": "http", "case": "1", "requests_per_second": 39000.0, "busy_cpus": 0.2, "cpu_us": 5.0}"#;
+
+#[test]
+fn does_not_assess_the_requirement_without_an_unpaced_measurement_of_the_workload() {
+    // The levels at equal load are compared and shown, but which of them Linux saturates, and which it saturates that were not offered a rate, is unknown.
+    let rows: Vec<&str> = OFFERED
+        .lines()
+        .filter(|line| line.contains(r#""case": "128""#))
+        .map(|line| line.trim().trim_end_matches(','))
+        .collect();
+    let offered = compare(&run(&rows.join(",")), "base-kernel", 64, 1);
+    let http = &offered.equal_load[0];
+    assert_eq!((http.levels.len(), http.minimum), (1, Some(2.5)));
+    assert!(!http.assessed && !http.holds);
+    // Unpaced echo does not assess HTTP.
+    let echo = r#"{"guest": "linux", "test": "echo", "case": "1x64", "requests_per_second": 46000.0, "busy_cpus": 0.24, "cpu_us": 4.8}"#;
+    let mut rows = rows;
+    rows.push(echo);
+    let http = &compare(&run(&rows.join(",")), "base-kernel", 64, 1).equal_load[0];
+    assert!(!http.assessed && !http.holds);
+    rows.push(UNPACED);
+    let http = &compare(&run(&rows.join(",")), "base-kernel", 64, 1).equal_load[0];
+    assert!(http.assessed && http.holds);
 }
 
 #[test]
@@ -316,12 +342,13 @@ fn lists_nothing_as_not_compared_when_every_level_at_equal_load_is() {
         .lines()
         .filter(|line| line.contains(r#""case": "128""#))
         .map(|line| line.trim().trim_end_matches(','))
+        .chain([UNPACED])
         .collect();
     let sweep = compare(&run(&rows.join(",")), "base-kernel", 64, 1);
     assert!(sweep.equal_load[0].holds);
     let text = sweep.to_string();
     assert!(
-        text.ends_with("of CPU time per request over 1 levels\n  requirement, at least 2x at every number of connections at which Linux is saturated: met\n"),
+        text.contains("of CPU time per request over 1 levels\n  requirement, at least 2x at every number of connections at which Linux is saturated: met\n"),
         "{text}"
     );
 }
@@ -428,6 +455,7 @@ fn says_the_client_fell_behind_where_a_majority_of_the_rounds_say_so() {
         .filter(|line| line.contains(r#""case": "512""#))
         .map(|line| (*line).to_owned())
         .chain(unopposed)
+        .chain([UNPACED.to_owned()])
         .collect();
     let incomplete = &compare(&run(&lines.join(",")), "base-kernel", 64, 1).equal_load[0];
     assert_eq!(incomplete.not_compared[0].reason, Reason::Incomplete);

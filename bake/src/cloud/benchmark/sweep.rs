@@ -40,7 +40,9 @@ pub struct EqualLoad {
     pub geometric_mean: Option<f64>,
     pub not_compared: Vec<NotCompared>,
     pub not_offered: Vec<u32>,
-    /// Whether the requirement holds for the test: a level compared, each multiple at least `REQUIRED`, the compared guest measured and keeping up at every level offered a rate, its client too, and every level at which Linux is saturated offered one.
+    /// Whether the run measured the workload unpaced, without which which numbers of connections Linux saturates is unknown, and so the requirement is not assessed.
+    pub assessed: bool,
+    /// Whether the requirement holds for the test: assessed, a level compared, each multiple at least `REQUIRED`, the compared guest measured and keeping up at every level offered a rate, its client too, and every level at which Linux is saturated offered one.
     pub holds: bool,
 }
 
@@ -251,7 +253,9 @@ pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
                     }),
                 }
             }
-            let not_offered: Vec<u32> = measured(&summary, test, size)
+            let unpaced = measured(&summary, test, size);
+            let assessed = !unpaced.is_empty();
+            let not_offered: Vec<u32> = unpaced
                 .into_iter()
                 .filter(|(_, measurement)| {
                     capacity(measurement, server_cpus).is_some_and(|(saturated, _)| saturated)
@@ -265,7 +269,8 @@ pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
                 .collect();
             let multiples: Vec<f64> = levels.iter().map(|level| level.multiple).collect();
             let minimum = multiples.iter().copied().min_by(f64::total_cmp);
-            let holds = minimum.is_some_and(|minimum| minimum >= REQUIRED)
+            let holds = assessed
+                && minimum.is_some_and(|minimum| minimum >= REQUIRED)
                 && not_offered.is_empty()
                 && !not_compared.iter().any(|level| {
                     matches!(
@@ -276,6 +281,7 @@ pub fn compare(run: &Run, guest: &str, size: u32, server_cpus: u32) -> Sweep {
             EqualLoad {
                 test: offered,
                 minimum,
+                assessed,
                 holds,
                 geometric_mean: geometric_mean(&multiples),
                 levels,
@@ -597,9 +603,18 @@ impl fmt::Display for Sweep {
                     joined(&test.not_offered)
                 );
             }
+            let verdict = if !test.assessed {
+                format!(
+                    "not assessed: this run has no unpaced measurement of {}, so which numbers of connections Linux saturates is unknown",
+                    test.test.trim_end_matches("-offered")
+                )
+            } else if test.holds {
+                "met".to_owned()
+            } else {
+                "not met".to_owned()
+            };
             text += &format!(
-                "  requirement, at least {REQUIRED:.0}x at every number of connections at which Linux is saturated: {}\n",
-                if test.holds { "met" } else { "not met" }
+                "  requirement, at least {REQUIRED:.0}x at every number of connections at which Linux is saturated: {verdict}\n"
             );
         }
         for test in &self.tests {
