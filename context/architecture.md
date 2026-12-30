@@ -665,7 +665,7 @@ Nothing prevents offering the second shape later, beside the first.
 The choice is settled by measuring both shapes in ideal and pathological cases, after the probe and before either track's real implementation (step 1 below). The branches are thrown away, never merged:
 
 - base-scheduler's, from eeb2f24, with an `exclusive` option as B describes: the steal search skips other workers, stuck marks move no task, and a wake wakes only the preferred worker. It also has `NativeScheduler::spawn_on(worker, future)`, and a p99.9 in the echo client, which reports p50, p95, p99 and the maximum.
-- base-kernel's, with step 2's sockets opened in their worker's own shard; turns that fire only their own worker's selector timers, as step 4 describes; the bench example's `--shape default|rescue-off|exclusive|per-core`, named apart from `cloud/gcp_bench.sh`'s `--placement`, which is GCE's placement policy; server modes for the cases below; a boot parameter limiting the queue pairs, which the kernel lacks, since `drivers::net::probe` asks for one a CPU and no parameter changes that; and `cloud/gcp_bench.sh` passing a shape and an offered rate, neither of which it passes yet.
+- base-kernel's, with step 2's sockets opened in their worker's own shard; turns that fire only their own worker's selector timers, as step 4 describes; the bench example's `--shape default|rescue-off|exclusive|per-core`, named apart from `cloud/gcp_bench.sh`'s `--placement`, which is GCE's placement policy; server modes for the cases below; the boot parameter that limits the queue pairs (`queues=`); and `cloud/gcp_bench.sh` passing a shape and an offered rate, neither of which it passes yet.
 
 The shards keep their locks throughout. Under each configuration they are taken almost only on their owners' CPUs, and what they cost there is the probe's to measure.
 
@@ -686,7 +686,7 @@ The pathological cases are:
 - **a slow handler:** one request in 1,000 of a stream on the HTTP port, which `bench both` serves beside echo, holds its worker for 1 ms, measured by the echo connections' p99 and p99.9 at a fixed offered rate. So the slow requests are not among those measured: mixed into one stream, 1 in 1,000 would put the slow requests themselves at the p99.9, which the client could not tell apart;
 - **a stuck handler:** one connection spins for 100 ms at a time, measured by its worker's other connections and by how late root futures' timers fire;
 - **an uneven spread:** 2 or 4 connections on 4 CPUs, where the device's flow hashing leaves queues empty; and one stream of 64 KiB requests beside many small connections;
-- **fewer queue pairs than CPUs:** a c4-standard-4 has 2 for its 4 vCPUs, which are two cores' hyperthreads (above). How many a c4a-standard-4 has has not been checked; if it has 4, the case does not arise there by default, and the boot parameter above produces it;
+- **fewer queue pairs than CPUs:** a c4-standard-4 has 2 for its 4 vCPUs, which are two cores' hyperthreads (above). A c4a-standard-4 has 4, so the case does not arise there by default, and `queues=2` produces it;
 - **callers off the workers:** an accept loop in `block_on`, under configurations 1 to 3 only, since the per-core shape forbids it.
 
 Each is measured on a c4a-standard-4 server from a c4a-standard-8 client, in 10 interleaved rounds of each configuration in varied order, and reported as median [min, max]. The measurements are:
