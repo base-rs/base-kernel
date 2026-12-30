@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! A model of the device, for tests, there being no emulator of gVNIC: its registers, its admin queue's commands, its doorbells, and its queues' rings, as Linux's driver expects of the device, at bus addresses of its own, which it reaches the driver's memory through, so that an address the driver gives the device that is not one is caught.
@@ -121,6 +122,8 @@ pub struct State {
     pub page_sizes: Vec<u64>,
     pub transmit: Vec<TransmitQueue>,
     pub receive: Vec<ReceiveQueue>,
+    /// What `CONFIGURE_RSS` set: the packet types, the hash function, the key and the indirection table.
+    pub rss: Option<(u16, u8, Vec<u8>, Vec<u32>)>,
     /// Each doorbell's last value, as a number.
     pub doorbells: BTreeMap<u32, u32>,
     /// Interrupt doorbells' writes, in order.
@@ -205,6 +208,7 @@ impl State {
         self.finished = 0;
         self.transmit.clear();
         self.receive.clear();
+        self.rss = None;
     }
 
     /// Finish the commands the driver made, until one hangs or must wait.
@@ -344,6 +348,25 @@ impl State {
                     &self.name(RECEIVE_DOORBELLS + index).to_be_bytes(),
                 );
                 self.receive.push(queue);
+            }
+            admin::CONFIGURE_RSS => {
+                let key = self.read(self.be64(payload + 8), usize::from(self.be16(payload + 4)));
+                let table = self.be64(payload + 16);
+                let entries: Vec<u32> = (0..u64::from(self.be16(payload + 6)))
+                    .map(|entry| self.be32(table + entry * 4))
+                    .collect();
+                // Every entry must be a receive queue that the driver created.
+                assert!(
+                    entries
+                        .iter()
+                        .all(|&entry| self.receive.iter().any(|queue| queue.index == entry))
+                );
+                self.rss = Some((
+                    self.be16(payload),
+                    self.read(payload + 2, 1)[0],
+                    key,
+                    entries,
+                ));
             }
             _ => unreachable!("an admin command the model lacks: {opcode:#x}"),
         }

@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Memory the device reaches, shared with it: read and written volatile, within its bounds, its integers big-endian, as GQI's and the admin queue's are, or little-endian, as DQO's are.
@@ -13,7 +14,7 @@ pub struct Memory {
     size: usize,
 }
 
-// SAFETY: The memory is never freed (see `Hardware::allocate`), and is reached through one queue pair, or the admin queue during setup, which their owners serialize.
+// SAFETY: The memory is never freed (see `Hardware::allocate`), and is reached through one queue pair, or the admin queue, which their owners serialize.
 unsafe impl Send for Memory {}
 
 impl Memory {
