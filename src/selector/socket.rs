@@ -604,7 +604,7 @@ impl<R: NameResolver> SocketBind for KernelSelector<R> {
 }
 
 impl<R: NameResolver> SocketLocalAddress for KernelSelector<R> {
-    /// The bound address, or the unspecified address and port zero for an unbound socket, as POSIX reports.
+    /// The bound address, or the unspecified address and port zero for an unbound socket, as POSIX reports; for a connected datagram socket bound to a wildcard, the source address taken at connect, as Linux reports (`Stack::connect_udp`).
     fn socket_local_address(&self, socket: &KernelSocket) -> io::Result<SocketAddress> {
         let local = match &socket.kind {
             Kind::Udp(id) => {

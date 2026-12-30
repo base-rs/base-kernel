@@ -580,7 +580,7 @@ impl Stack {
         wakers
     }
 
-    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, or else to the peer it is connected to (`DestinationRequired` if it is not), binding the socket to an ephemeral port on IPv6's wildcard, which reaches both families, first if it is unbound; `BrokenPipe` once its writes are shut down. Destinations on this host, including the unspecified address of either family, are delivered at once, adding their readers' wakers to `wakers`; one that no socket receives refuses it, as its port is closed, which a sender connected there learns (`UdpSockets::refuse`), its readers' wakers added too. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
+    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, or else to the peer it is connected to (`DestinationRequired` if it is not), binding the socket to an ephemeral port on IPv6's wildcard, which reaches both families, first if it is unbound; `BrokenPipe` once its writes are shut down, and `AddressNotAvailable` if its own address, as bound or taken at connect, is no longer this host's. Destinations on this host, including the unspecified address of either family, are delivered at once, adding their readers' wakers to `wakers`; one that no socket receives refuses it, as its port is closed, which a sender connected there learns (`UdpSockets::refuse`), its readers' wakers added too. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
     #[allow(clippy::too_many_arguments)]
     pub fn send_udp(
         &mut self,
@@ -615,6 +615,10 @@ impl Stack {
         };
         if !address::reaches(local.ip(), destination.ip()) {
             return Err(Error::Unreachable);
+        }
+        // An address the host no longer has, since a lease or autoconfiguration moved it, as Linux refuses with `EINVAL`.
+        if !local.ip().is_unspecified() && !self.is_local(local.ip()) {
+            return Err(Error::AddressNotAvailable);
         }
         if self.is_local(destination.ip()) {
             let source = if local.ip().is_unspecified() {

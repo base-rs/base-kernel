@@ -712,3 +712,34 @@ fn hears_refusals_by_icmpv6_on_the_connected_socket() {
     assert_eq!(stack.steer(&refusal), Steering::Shard(0));
     assert_eq!(stack.steer(&elsewhere), Steering::Shard(0));
 }
+
+#[test]
+fn sends_from_no_ipv6_address_the_host_has_lost() {
+    let (mut stack, now) = routed();
+    let socket = stack.open_udp();
+    stack
+        .bind_udp(socket, at(Ipv6Addr::UNSPECIFIED, 0))
+        .unwrap();
+    stack.connect_udp(socket, at(PEER_GLOBAL, 9)).unwrap();
+    assert_eq!(stack.local_address(socket).unwrap().unwrap().ip(), GLOBAL);
+    // Autoconfiguration, in another shard, gives the address up.
+    let mut configuration = stack.ipv6().clone();
+    configuration
+        .addresses
+        .retain(|assigned| assigned.address != GLOBAL);
+    stack.configure_ipv6(configuration);
+    let mut frames = Frames::default();
+    assert_eq!(
+        stack.send_udp(
+            socket,
+            None,
+            &[b"x"],
+            false,
+            now,
+            &mut frames,
+            &mut Vec::new()
+        ),
+        Err(Error::AddressNotAvailable)
+    );
+    assert!(frames.sent.is_empty());
+}

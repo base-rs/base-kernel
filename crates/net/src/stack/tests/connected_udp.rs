@@ -389,3 +389,76 @@ fn connecting_a_wildcard_takes_the_route_s_source() {
         Ok(Some(loopback(binding.port())))
     );
 }
+
+#[test]
+fn sends_from_the_source_taken_at_connect() {
+    let mut stack = routed_stack();
+    let (remote, binding) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
+    stack
+        .connect_udp(remote, socket_address(PEER_ADDRESS, 9))
+        .unwrap();
+    // To this host, from the address taken at connect, rather than the destination's, as a wildcard would send.
+    let (receiver, receiver_address) = bound(&mut stack, loopback(0));
+    send(&mut stack, remote, receiver_address, b"from ours");
+    assert_eq!(
+        stack.take_received(receiver).unwrap().unwrap().source,
+        socket_address(OUR_ADDRESS, binding.port())
+    );
+    // Connected over loopback, it reaches no other host.
+    let (local, _) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
+    stack.connect_udp(local, receiver_address).unwrap();
+    stack.neighbors.learn(PEER_ADDRESS, PEER, 0);
+    assert_eq!(
+        stack.send_udp(
+            local,
+            Some(socket_address(PEER_ADDRESS, 9)),
+            &[b"x"],
+            false,
+            0,
+            &mut Frames::default(),
+            &mut Vec::new()
+        ),
+        Err(Error::Unreachable)
+    );
+}
+
+#[test]
+fn sends_from_no_address_the_host_has_lost() {
+    let mut stack = routed_stack();
+    let (socket, _) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
+    stack
+        .connect_udp(socket, socket_address(PEER_ADDRESS, 9))
+        .unwrap();
+    let (fixed, _) = bound(&mut stack, socket_address(OUR_ADDRESS, 0));
+    // The lease moves the interface to another address.
+    stack.configure(Some(&crate::dhcp::Lease {
+        address: Cidr {
+            address: Address([10, 77, 0, 9]),
+            prefix: 24,
+        },
+        router: Some(GATEWAY),
+        dns: Vec::new(),
+        mtu: None,
+        server: GATEWAY,
+        seconds: 3_600,
+    }));
+    let mut frames = Frames::default();
+    for (id, destination) in [
+        (socket, None),
+        (fixed, Some(socket_address(PEER_ADDRESS, 9))),
+    ] {
+        assert_eq!(
+            stack.send_udp(
+                id,
+                destination,
+                &[b"x"],
+                false,
+                0,
+                &mut frames,
+                &mut Vec::new()
+            ),
+            Err(Error::AddressNotAvailable)
+        );
+    }
+    assert!(frames.sent.is_empty());
+}
