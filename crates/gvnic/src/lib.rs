@@ -491,6 +491,8 @@ fn reset<H: Hardware>(hardware: &H, revision: u8) -> bool {
     };
     for _ in 0..POLLS {
         if done(hardware) {
+            // Before the memory that the device reached is used for anything else, on this CPU or another, as Linux's `readl` orders it.
+            barrier::order_reads();
             return true;
         }
         hardware.pause();
