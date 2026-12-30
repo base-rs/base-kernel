@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! The network: a shard for each of the network device's queue pairs (one per CPU, as far as the device allows), or one per CPU, for loopback, without a device. Each shard is an IPv4 and IPv6 stack (`base_kernel_net::Stack`) and its queue pair behind its own lock.
@@ -312,11 +313,10 @@ impl FrameSink for Sink<'_, '_> {
         segmentation: base_kernel_net::Segmentation,
         write: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> bool {
-        // Only a shard whose queue pair segments is given bursts to send.
+        // Without a device there is no room, as in `send`, and the connection keeps its data. A shard has none after a reset that failed.
         self.0
             .as_mut()
-            .expect("a device")
-            .send_segmented(segmentation, write)
+            .is_some_and(|transmitter| transmitter.send_segmented(segmentation, write))
     }
 }
 
