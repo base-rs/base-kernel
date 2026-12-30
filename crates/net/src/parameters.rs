@@ -9,7 +9,7 @@
 //!
 //! - `dns=ADDRESS[,ADDRESS...]` names the DNS servers to ask, of either family, before any that DHCP or routers name: for an interface configured by hand, which learns of none.
 //! - `offload=off` has the device complete no checksums nor cut any TCP segments, the kernel doing both: for a device whose offloads are suspect. `offload=on` is the default.
-//! - `queues=COUNT` limits the device to COUNT queue pairs, at least one, and so the network to as many shards. The default is one for each CPU.
+//! - `queues=COUNT` limits the device to COUNT queue pairs, at least one, and so the network to as many shards. The default is one for each CPU. It is for a program that gives each of its event loops a shard of its own (`network::exclusive` in `base-kernel-system`), and has fewer of them than CPUs.
 //! - `interrupt-intervals=RECEIVE,TRANSMIT` spaces the device's interrupts, of its receive and transmit queues, at least so many microseconds apart, up to `INTERRUPT_INTERVAL_LIMIT` each, where it can: gVNIC's DQO queues, in 2 µs units, by default 20 and 50, as Linux's driver spaces them. `interrupt-intervals=0,0` has them come at once.
 //!
 //! So one image serves every setup: a cloud that leases IPv4 addresses, a virtual machine monitor that assigns them, or a network of one family alone. Where a parameter is given more than once, the last is used, as Linux uses it, so that a later one overrides. A value that cannot be parsed is a mistake to be fixed, not guessed at: the interface is then left unconfigured. A router that cannot be parsed is left out, with a warning; one beyond the address's network, or, for IPv6, neither link-local nor in the address's prefix, is used, reached on the link, with a warning, since it is often a typing mistake.

@@ -35,6 +35,8 @@ BASE_KERNEL_PARAMETERS="env=GREETING=hello" cargo boot --release -p base-kernel-
 
 - `hello` (`-p base-kernel-system`): arguments, environment, allocation, entropy, sleeping and clocks.
 - `threads` (`-p base-kernel-system`), on 1 to 8 CPUs: placement on every CPU, contended mutexes, channels, condition variables and their timeouts, concurrent sleeps, barriers, thread-locals, 2,000 sequential and 3,200 concurrent thread creations, and a large requested stack.
+- `exclusive` (`-p base-kernel-system`), on 4 CPUs: threads that each own a network shard, with their own event loops, over loopback.
+- `exclusive` as a proxy between Linux clients and an echo server, where user namespaces and tap devices allow it (`unshare -rn bench/exclusive.sh`): 128 records come back intact over IPv4, over IPv6, and with two owners on four CPUs.
 - `overflow` (`-p base-kernel-system`): a thread overflowing its stack faults on its guard page.
 - `smoke`: Native's tasks, timers and shutdown, with tasks running on every CPU.
 - The `base-scheduler-conformance` datagram, stream, address resolution and signals suites, and the selector's own cases (117 cases: the 111 generated suite cases, with the stream helpers Native and the readiness selector run, resolution through a table resolver plugged into the selector, and signals raised by `base_kernel::raise`, plus the selector's own 6: closing ends pending reads; abandoned reads leave no wakers behind; TCP options move with sockets to their shards and to the connections a listener accepts), on 2 and 4 CPUs, through `./conformance.sh [--release] [FILTER]`, which boots each case on its own, since the target aborts on panic.

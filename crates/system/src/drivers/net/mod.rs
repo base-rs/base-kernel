@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Network device drivers, and the queue pairs the network's shards use, whichever driver's they are.
@@ -122,6 +123,14 @@ pub fn set_interrupt_intervals(receive: u32, transmit: u32) {
     gvnic::set_interrupt_intervals(receive, transmit);
     #[cfg(not(feature = "gvnic"))]
     let _ = (receive, transmit);
+}
+
+/// Give the network device the key that maps connections to shards, so that it delivers each connection's packets to the right queue pair. Only gVNIC's driver supports this. With other devices, shards hand packets to each other.
+pub fn set_flow_key(key: &base_kernel_net::tcp::FlowKey) {
+    #[cfg(feature = "gvnic")]
+    gvnic::set_flow_key(key);
+    #[cfg(not(feature = "gvnic"))]
+    let _ = key;
 }
 
 /// Whether the network device asks to be reset: gVNIC's may, through its management interrupt.

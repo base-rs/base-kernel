@@ -10,6 +10,8 @@
 //!
 //! Operations run through `with`, which wakes the tasks they made ready, and drops the owned output TCP has finished with, after releasing the lock.
 //!
+//! A program whose threads never share a connection can instead give each thread a shard of its own, which that thread uses without the lock (`exclusive`).
+//!
 //! Configured by DHCP, the interface's address comes from shard 0's stack, which runs the client because it holds every UDP socket; `with` hands each change of lease to the other shards once shard 0 is released. Shard 0 also autoconfigures IPv6 on the interface, whose changes `with` hands on in the same way.
 
 use crate::drivers::net::{QueuePair, Transmitter};
@@ -32,6 +34,8 @@ use core::net::IpAddr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Waker;
 use spin::{Mutex, MutexGuard, Once};
+
+pub mod exclusive;
 
 /// The most frames one `poll` handles, so that a flood cannot starve the owner's other work.
 const BATCH: usize = 64;
@@ -313,7 +317,7 @@ impl FrameSink for Sink<'_, '_> {
         segmentation: base_kernel_net::Segmentation,
         write: impl FnOnce(&mut [u8]) -> Option<usize>,
     ) -> bool {
-        // Without a device there is no room, as in `send`, and the connection keeps its data. A shard has none after a reset that failed.
+        // Without a device there is no room, as in `send`, and the connection keeps its data. A shard has none while the device is reset under exclusive owners, or after a reset that failed.
         self.0
             .as_mut()
             .is_some_and(|transmitter| transmitter.send_segmented(segmentation, write))
@@ -448,9 +452,21 @@ fn with_lent<T>(work: impl FnOnce(&mut Vec<Waker>, &mut Vec<Owner>) -> T) -> T {
     }
 }
 
-/// Lock shard `index`. Hold it briefly: socket operations from every CPU and the shard's owner share it. Lock one shard at a time.
+/// Lock shard `index`. Hold it briefly: socket operations from every CPU and the shard's owner share it. Lock one shard at a time. Panics if the shard has an exclusive owner, which never releases it.
 pub fn lock(index: usize) -> MutexGuard<'static, Shard> {
-    shards()[index].lock()
+    let shard = &shards()[index];
+    loop {
+        if let Some(shard) = shard.try_lock() {
+            return shard;
+        }
+        while shard.is_locked() {
+            assert!(
+                !exclusive::claimed(),
+                "network shard {index} has an exclusive owner"
+            );
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// Wake readers whose datagrams arrived, after the shard's lock is released.
@@ -498,14 +514,7 @@ fn locked<T>(
 ) -> (T, Option<Box<Changes>>) {
     let mut shard = lock(index);
     let result = operation(&mut shard, wakers);
-    wakers.append(&mut shard.woken);
-    shard.stack.take_effects(wakers, released);
-    // Rarely any: taken, boxed, out of line, so that the common call carries no more than a pointer.
-    let change = if shard.stack.has_configuration_change() {
-        take_changes(&mut shard.stack)
-    } else {
-        None
-    };
+    let change = shard.take_effects(wakers, released);
     (result, change)
 }
 
@@ -529,6 +538,15 @@ fn take_changes(stack: &mut Stack) -> Option<Box<Changes>> {
         lease: take_lease_change(stack),
         ipv6,
     }))
+}
+
+/// Have `configure` change the stack of every shard but `from`. Exclusive owners get `signal` instead, and change their own stacks.
+fn configure_others(from: usize, signal: usize, mut configure: impl FnMut(&mut Stack)) {
+    for index in (0..count()).filter(|&index| index != from) {
+        if !exclusive::notify(index, signal) {
+            configure(&mut lock(index).stack);
+        }
+    }
 }
 
 /// Hand the changes shard `from` made to the other shards.
@@ -593,9 +611,9 @@ fn configure_ipv6(from: usize, number: u64, configuration: Configuration) {
         }
         kprintln!("{text}");
     }
-    for index in (0..count()).filter(|&index| index != from) {
-        lock(index).stack.configure_ipv6(configuration.clone());
-    }
+    configure_others(from, exclusive::IPV6_CHANGED, |stack| {
+        stack.configure_ipv6(configuration.clone());
+    });
     *current = (number, Some(configuration));
 }
 
@@ -661,9 +679,9 @@ fn configure(from: usize, number: u64, lease: Option<Lease>) {
     if lease.is_some() {
         TRACING_DHCP.store(false, Ordering::Relaxed);
     }
-    for index in (0..count()).filter(|&index| index != from) {
-        lock(index).stack.configure(lease.as_ref());
-    }
+    configure_others(from, exclusive::LEASE_CHANGED, |stack| {
+        stack.configure(lease.as_ref());
+    });
     *current = (number, lease);
 }
 
@@ -702,16 +720,7 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
             .collect();
         let result = crate::drivers::net::restart(old).map(|pairs| {
             for (shard, pair) in shards.iter_mut().zip(pairs) {
-                if let Some(registration) = &shard.registration
-                    && let Err(message) =
-                        pair.route_interrupts(registration.hardware_id, registration.vector)
-                {
-                    kprintln!(
-                        "base-kernel: network: shard {}'s interrupts cannot be routed: {message}",
-                        shard.index
-                    );
-                }
-                shard.device = Some(pair);
+                shard.replace_queue_pair(pair);
             }
         });
         // Whether or not the device is set up again: without a pair, senders find room, their frames going nowhere.
@@ -753,14 +762,17 @@ pub enum Polled {
     Prepared(Option<u64>),
 }
 
-/// For shard `index`'s owner: poll it (see `Shard::poll`), dealing with its interrupts as `wait` says in the same hold of its lock, then hand the frames it received for other shards to them, adding every task the poll and they made ready to `wakers`, for the owner to wake, and to count as work, which `Polled` alone does not say: those a stack's timer, transmit room or a frame handed on woke, as well as the readers of frames received; shard 0's first resets the device, if it has asked.
-pub fn poll(index: usize, wakers: &mut Vec<Waker>, wait: Wait) -> Polled {
+/// For shard 0's owner: whether the device has asked to be reset since it last looked.
+fn reset_requested() -> bool {
     // Read before it is taken, so that polls do not take its cache line from the CPUs that read it while it is clear, as it nearly always is.
-    if index == 0
-        && ATTENTION.load(Ordering::Relaxed)
+    ATTENTION.load(Ordering::Relaxed)
         && ATTENTION.swap(false, Ordering::AcqRel)
         && crate::drivers::net::reset_requested()
-    {
+}
+
+/// For shard `index`'s owner: poll it (see `Shard::poll`), dealing with its interrupts as `wait` says in the same hold of its lock, then hand the frames it received for other shards to them, adding every task the poll and they made ready to `wakers`, for the owner to wake, and to count as work, which `Polled` alone does not say: those a stack's timer, transmit room or a frame handed on woke, as well as the readers of frames received; shard 0's first resets the device, if it has asked.
+pub fn poll(index: usize, wakers: &mut Vec<Waker>, wait: Wait) -> Polled {
+    if index == 0 && reset_requested() {
         let _ = reset_device("the device asked");
     }
     let mut forwards = Vec::new();
@@ -884,6 +896,21 @@ impl Shard {
         &mut self,
         operation: impl FnOnce(&mut Stack, u64, &mut Sink<'_, '_>) -> T,
     ) -> T {
+        let result = self.run(operation);
+        self.flush();
+        // The owner itself, running, looks again before it parks, so needs no waking.
+        if let (Some(after), Some(owner)) = (self.stack.next_deadline(), &self.owner)
+            && self.waited.is_none_or(|waited| after < waited)
+            && Arc::as_ptr(owner) != cpu::current().current.get()
+        {
+            self.waited = Some(after);
+            scheduler::unpark(owner);
+        }
+        result
+    }
+
+    /// Run a stack operation as `transmit` does, without notifying the device or waking the owner: for the owner itself, which calls `flush` once for several operations.
+    fn run<T>(&mut self, operation: impl FnOnce(&mut Stack, u64, &mut Sink<'_, '_>) -> T) -> T {
         let now = time::monotonic_nanoseconds();
         if let Some(device) = &mut self.device
             && device.reclaim() > 0
@@ -898,19 +925,44 @@ impl Shard {
             }
         }
         let mut transmitter = self.device.as_mut().map(QueuePair::transmitter);
-        let result = operation(&mut self.stack, now, &mut Sink(transmitter.as_mut()));
+        operation(&mut self.stack, now, &mut Sink(transmitter.as_mut()))
+    }
+
+    /// Notify the device of the frames written since it was last notified.
+    fn flush(&mut self) {
         if let Some(device) = &mut self.device {
             device.flush();
         }
-        // The owner itself, running, looks again before it parks, so needs no waking.
-        if let (Some(after), Some(owner)) = (self.stack.next_deadline(), &self.owner)
-            && self.waited.is_none_or(|waited| after < waited)
-            && Arc::as_ptr(owner) != cpu::current().current.get()
-        {
-            self.waited = Some(after);
-            scheduler::unpark(owner);
+    }
+
+    /// Add the tasks made ready to `wakers`, and the owned output TCP has finished with to `released`; and take the changes made to the interface's configuration, if any.
+    fn take_effects(
+        &mut self,
+        wakers: &mut Vec<Waker>,
+        released: &mut Vec<Owner>,
+    ) -> Option<Box<Changes>> {
+        wakers.append(&mut self.woken);
+        self.stack.take_effects(wakers, released);
+        // Rarely any: taken, boxed, out of line, so that the common call carries no more than a pointer.
+        if self.stack.has_configuration_change() {
+            take_changes(&mut self.stack)
+        } else {
+            None
         }
-        result
+    }
+
+    /// Take `pair` as the shard's queue pair, after a device reset, with its interrupts routed as the old one's were.
+    fn replace_queue_pair(&mut self, pair: QueuePair) {
+        if let Some(registration) = &self.registration
+            && let Err(message) =
+                pair.route_interrupts(registration.hardware_id, registration.vector)
+        {
+            kprintln!(
+                "base-kernel: network: shard {}'s interrupts cannot be routed: {message}",
+                self.index
+            );
+        }
+        self.device = Some(pair);
     }
 
     /// Send a UDP datagram (see `Stack::send_udp`), reclaiming transmitted buffers first and notifying the device of any frame. If the send gives the stack an earlier timer, such as an ARP retry, the owner is woken to keep it. Fails with `QueueFull` when the transmit queue has no room; the sender may then `wait_for_transmit`.

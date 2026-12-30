@@ -48,6 +48,24 @@ fn read(stack: &mut Stack, id: TcpId, length: usize) -> Result<Vec<u8>, Error> {
 }
 
 #[test]
+fn has_sockets_until_their_connections_finish() {
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    assert!(!stack.has_sockets());
+    let datagrams = stack.open_udp();
+    assert!(stack.has_sockets());
+    stack.close_udp(datagrams).unwrap();
+    assert!(!stack.has_sockets());
+    let (listening, client, server) = connected(&mut stack);
+    for id in [listening, client, server] {
+        stack.tcp_close(id, 0, &mut frames).unwrap();
+    }
+    assert!(stack.has_sockets(), "the connection waits out TIME-WAIT");
+    stack.poll(TIME_WAIT, &mut frames);
+    assert!(!stack.has_sockets());
+}
+
+#[test]
 fn connects_transfers_and_closes_over_loopback() {
     let mut stack = Stack::new(None);
     let mut frames = Frames::default();

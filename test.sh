@@ -315,6 +315,32 @@ ipv6_check() {
 	done
 }
 
+# exclusive_check: run the `exclusive` example as a proxy on a tap device in a user and network namespace (bench/exclusive.sh), over IPv4, over IPv6, and with two owners on four CPUs, where the host allows it. First check its Linux side against a model of the example, whose shards give the first clients to a worker that has not started (bench/exclusive_test.py).
+exclusive_check() {
+	local output mode
+	if output=$(timeout 120 python3 bench/exclusive_test.py 2>&1); then
+		echo "ok   exclusive proxy's Linux side: $(tail -1 <<<"$output")"
+	else
+		echo "FAIL exclusive proxy's Linux side (python3 bench/exclusive_test.py)"
+		tail -20 <<<"$output" | sed 's/^/     /'
+		failures=$((failures + 1))
+	fi
+	local probe='ip tuntap add dev probe mode tap multi_queue && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ] && [ -w /dev/vhost-net ]'
+	if ! unshare -rn sh -c "$probe" >/dev/null 2>&1; then
+		echo "skip exclusive proxy: no user namespaces, multiqueue tap devices, IPv6, KVM or vhost-net"
+		return
+	fi
+	for mode in "" ipv6 fewer; do
+		if output=$(timeout 300 unshare -rn ./bench/exclusive.sh ${PROFILE:-} $mode 2>&1); then
+			echo "ok   exclusive proxy${mode:+, $mode}: $(grep '^verified' <<<"$output")"
+		else
+			echo "FAIL exclusive proxy${mode:+, $mode} (unshare -rn bench/exclusive.sh ${PROFILE:-} $mode)"
+			tail -20 <<<"$output" | sed 's/^/     /'
+			failures=$((failures + 1))
+		fi
+	done
+}
+
 # dns_check: look names up by DNS from a server on Linux, given by hand, advertised by a router, and given to an image built without IPv4, on a tap device in a user and network namespace (bench/dns.sh), where the host allows it.
 dns_check() {
 	local probe='ip tuntap add dev probe mode tap multi_queue && sysctl -qw net.ipv6.conf.probe.accept_dad=0 && [ -w /dev/kvm ] && [ -w /dev/vhost-net ]'
@@ -466,7 +492,7 @@ aarch64_check() {
 		return
 	fi
 	local check status cpus package example output actual
-	for check in "0 1 base-kernel-system hello" "0 4 base-kernel-system threads" "70 2 base-kernel-system overflow" "0 4 base-kernel-system service" "0 4 base-kernel rescue"; do
+	for check in "0 1 base-kernel-system hello" "0 4 base-kernel-system threads" "70 2 base-kernel-system overflow" "0 4 base-kernel-system service" "0 4 base-kernel-system exclusive" "0 4 base-kernel rescue"; do
 		read -r status cpus package example <<<"$check"
 		output=$(BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_PARAMETERS="env=GREETING=hello" timeout 300 \
 			cargo run -q ${PROFILE:-} --target aarch64-unknown-hermit -p "$package" --example "$example" 2>&1)
@@ -629,6 +655,7 @@ fi
 
 expect 0 1 base-kernel-system hello first second
 expect 0 4 base-kernel-system hello
+expect 0 4 base-kernel-system exclusive
 for cpus in 1 2 4 8; do
 	expect 0 "$cpus" base-kernel-system threads
 done
@@ -676,6 +703,7 @@ profile_check
 lossy_check
 ipv6_check
 dns_check
+exclusive_check
 monitor_check "Cloud Hypervisor" cloud-hypervisor BASE_KERNEL_CLOUD_HYPERVISOR
 monitor_check Firecracker firecracker BASE_KERNEL_FIRECRACKER
 image_check

@@ -408,6 +408,11 @@ impl Stack {
         self.tcp.set_flow_key(key);
     }
 
+    /// Whether the stack has a socket, or a TCP connection that is still finishing after its socket was closed.
+    pub fn has_sockets(&self) -> bool {
+        !(self.sockets.is_empty() && self.tcp.is_empty())
+    }
+
     /// Which shard should handle `frame`, as received by this one: decided from its headers alone, verifying no checksum but the IPv4 header's, so that frames are verified once, by the shard that handles them.
     ///
     /// A SYN opening a connection is handled by the shard that receives it, if that shard listens, without asking the others whether they have the connection already: so a device must deliver each flow's segments to one queue, until it transmits on another, as a tap device does. One that spread a flow over queues could make two shards answer it. With a flow key (`set_flow_key`), the key decides instead.

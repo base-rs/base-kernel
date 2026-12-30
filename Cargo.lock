@@ -280,6 +280,7 @@ dependencies = [
  "base-kernel-devicetree",
  "base-kernel-gvnic",
  "base-kernel-net",
+ "concurrent-queue",
  "hermit-abi",
  "spin",
  "talc",

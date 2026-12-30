@@ -499,6 +499,11 @@ impl TcpSockets {
             .map(|key| key.shard(local, remote, count))
     }
 
+    /// Whether there is no socket, nor a connection that is still finishing after its socket was closed.
+    pub fn is_empty(&self) -> bool {
+        self.free.len() == self.slots.len()
+    }
+
     pub fn open(&mut self) -> SocketId {
         let index = self.free.pop().unwrap_or_else(|| {
             self.slots.push(Slot::default());
