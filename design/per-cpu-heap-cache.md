@@ -12,7 +12,7 @@ Threads on different CPUs must be able to allocate and free common block sizes w
 
 ## Rationale
 
-Every CPU shares one heap behind one spin lock. A program that allocates on several CPUs at once spends much of its time waiting for that lock. An RPC proxy that allocates for every call, at its limit on four CPUs, used 2.8 to 4.9 times as much CPU for each call without this cache as with it.
+With one lock around the heap, a CPU can spend more time waiting for another CPU's allocation than making its own, even if it has just freed a block of the size it needs. Keeping that block locally avoids both trips to the heap.
 
 A CPU's cache needs no synchronization, because threads stay on their CPU and run with interrupts disabled until they block. If the kernel gains preemptible threads, as the [architecture](../context/architecture.md) plans, they must not be preempted while they use the cache.
 
@@ -26,5 +26,5 @@ Not covered: memory locality between NUMA nodes, and reclaiming free blocks from
 
 - Run `cargo test -p base-kernel-heap`. The tests cover every size class, the limits, running out of memory, and blocks freed on another CPU. Run them under Miri when unsafe code changes.
 - Run `./test.sh`, which boots every example on the allocator.
-- Run `cloud/gcp_bench.sh` before and after a change. The benchmark server barely allocates, so its throughput and CPU time per request must not get worse.
+- Run `cloud/gcp_bench.sh --baseline` against `main` as in [Throughput Against Linux](throughput-against-linux.md#validation). Check CPU time per request at equal offered load and throughput unpaced. The benchmark server barely allocates, so neither should get worse.
 - Profile a program that allocates on every CPU, with the `profiler` feature. Few of its samples should be in the heap's lock.
