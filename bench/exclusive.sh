@@ -40,31 +40,38 @@ esac
 log=$(mktemp -d)
 python3 -I bench/exclusive.py "$host" "$guest" "$owners" "$requests" >"$log/peer" 2>&1 &
 peer_process=$!
+vm=""
+stop() {
+	kill "$peer_process" 2>/dev/null || true
+	if [ -n "$vm" ]; then
+		kill -TERM -- -"$vm" 2>/dev/null || true
+		while kill -0 -- -"$vm" 2>/dev/null; do
+			sleep 0.1
+		done
+	fi
+	rm -rf "$log"
+}
+trap stop EXIT
+# If test.sh times out while we wait, run the exit trap to stop QEMU in its own session.
+trap 'exit 1' HUP INT TERM
+# The guest connects as soon as it boots. Wait for the echo server to listen first.
+until grep -q "^listening on " "$log/peer" 2>/dev/null; do
+	if ! kill -0 "$peer_process" 2>/dev/null; then
+		cat "$log/peer"
+		exit 1
+	fi
+	sleep 0.1
+done
 # In a session of its own, so that `stop` ends QEMU as well.
 BASE_KERNEL_CPUS=4 BASE_KERNEL_QUEUES=4 BASE_KERNEL_TAP="$tap" BASE_KERNEL_PARAMETERS="$parameters" \
 	setsid cargo boot -q $profile -p base-kernel-system --example exclusive -- "$peer" "$requests" >"$log/guest" 2>&1 &
 vm=$!
-stop() {
-	kill "$peer_process" 2>/dev/null || true
-	kill -TERM -- -"$vm" 2>/dev/null || true
-	while kill -0 -- -"$vm" 2>/dev/null; do
-		sleep 0.1
-	done
-	rm -rf "$log"
-}
-trap stop EXIT
-# Wait for the guest to finish. It may miss an advertisement while it boots, so repeat it until the owners have connected.
-for _ in $(seq 1 1200); do
-	if ! kill -0 "$vm" 2>/dev/null; then
-		break
-	fi
-	if [ "$mode" = ipv6 ] && ! grep -q "is connected" "$log/guest"; then
-		python3 -I bench/advertise.py "$tap" 2001:db8:3:: 2>/dev/null || true
-		sleep 0.4
-	fi
-	sleep 0.1
+# The guest may miss an advertisement while it boots. Repeat it until a worker connects.
+while [ "$mode" = ipv6 ] && kill -0 "$vm" 2>/dev/null && ! grep -q "is connected" "$log/guest" 2>/dev/null; do
+	python3 -I bench/advertise.py "$tap" 2001:db8:3:: 2>/dev/null || true
+	sleep 0.5
 done
-if kill -0 "$vm" 2>/dev/null || ! wait "$vm" || ! grep -q "^exclusive: ok ($owners owners, $requests records)" "$log/guest"; then
+if ! wait "$vm" || ! grep -q "^exclusive: ok ($owners owners, $requests records)" "$log/guest"; then
 	echo "the guest failed"
 	cat "$log/guest"
 	cat "$log/peer"

@@ -57,9 +57,9 @@ async def run(owners, requests, reset):
         to_upstream.close()
 
     async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(check("127.0.0.1", "127.0.0.1", owners, requests, reset, connect))
-        # Give the echo server time to listen.
-        await asyncio.sleep(0.1)
+        listening = asyncio.Event()
+        tasks.create_task(check("127.0.0.1", "127.0.0.1", owners, requests, reset, connect, listening))
+        await listening.wait()
         for index in range(owners):
             tasks.create_task(worker(index))
     assert answered == requests and attempts >= requests + CLIENTS
@@ -67,5 +67,5 @@ async def run(owners, requests, reset):
 
 for owners in 2, 4:
     for reset in False, True:
-        asyncio.run(asyncio.wait_for(run(owners, 64, reset), timeout=20))
+        asyncio.run(run(owners, 64, reset))
 print("ok with 2 and 4 owners, with a reset and without")

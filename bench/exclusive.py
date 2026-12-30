@@ -17,7 +17,7 @@ RECORD = 64
 CLIENTS = 16
 
 
-async def check(host, guest, owners, requests, reset, connect=asyncio.open_connection):
+async def check(host, guest, owners, requests, reset, connect=asyncio.open_connection, listening=None):
     connected = asyncio.Event()
     # Set when the last worker may start, and with --reset, when the other clients may go on.
     go_on = asyncio.Event()
@@ -82,6 +82,8 @@ async def check(host, guest, owners, requests, reset, connect=asyncio.open_conne
 
     async with await asyncio.start_server(echo, host, 7008):
         print(f"listening on {host}:7008", flush=True)
+        if listening is not None:
+            listening.set()
         await connected.wait()
         await asyncio.gather(*(client(first) for first in range(CLIENTS)))
         assert len(seen) == requests, f"{len(seen)} of {requests} records reached the echo server"
@@ -95,4 +97,4 @@ if __name__ == "__main__":
     parser.add_argument("owners", type=int)
     parser.add_argument("requests", type=int)
     parser.add_argument("--reset", action="store_true")
-    asyncio.run(asyncio.wait_for(check(**vars(parser.parse_args())), timeout=120))
+    asyncio.run(check(**vars(parser.parse_args())))

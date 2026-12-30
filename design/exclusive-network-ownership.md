@@ -21,7 +21,7 @@ In return, the program must run an owner for every shard, and each owner must ke
 
 A worker with [selector affinity](../context/architecture.md#network-shards-milestone-6) keeps the tasks of its shards' connections, but other threads still use those shards: to forward a packet, to accept, or to ask a socket's address. So the worker cannot skip the lock. An exclusive owner can, because no other thread has a way in.
 
-That rules out programs written against `base-scheduler`, whose sockets work from any thread. [Personalities](../context/architecture.md#personalities-proposed) plans exclusive workers for those, on shared shards. This requirement is for programs that bring their own event loops.
+Native needs shared shards even with `placement=exclusive`: its sockets work from any thread. Exclusive ownership is for programs that bring their own event loops.
 
 ## Scope
 
@@ -37,4 +37,4 @@ That rules out programs written against `base-scheduler`, whose sockets work fro
 3. The same proxy on a machine with gVNIC, which no emulator has, between the clients and echo server of `bench/exclusive.py`. No TCP packet may be forwarded.
 4. The same with `bench/exclusive.py --reset`. Every shard must get a new queue pair, and a block sent while a shard has none must come back intact.
 5. The optimized code of a program that uses `ExclusiveShard`. Its socket operations must reach no function that locks a shard.
-6. `cloud/gcp_bench.sh --baseline` on the shared network, before and after a change. Its CPU time per request must not rise beyond the spread between rounds.
+6. `cloud/gcp_bench.sh --baseline` on the shared network against `main`, as in [Throughput Against Linux](throughput-against-linux.md#validation). At equal offered load, CPU time per request must not rise beyond the spread between rounds. Check unpaced throughput separately.
