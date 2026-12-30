@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! One connection's state machine (RFC 9293, section 3.10), with copying send and receive buffers.
@@ -644,15 +645,8 @@ impl Connection {
         buffers: impl IntoIterator<Item = &'a mut [u8]>,
         peek: bool,
     ) -> Result<usize, Error> {
-        if self.read_shutdown {
-            return Ok(0);
-        }
-        if self.receive_buffer.is_empty() {
-            return match self.error {
-                Some(error) => Err(error),
-                None if self.fin_received || self.state == State::Closed => Ok(0),
-                None => Err(Error::WouldBlock),
-            };
+        if let Some(nothing) = self.nothing_to_read() {
+            return nothing;
         }
         let mut copied = 0;
         for buffer in buffers {
@@ -670,19 +664,60 @@ impl Connection {
             }
         }
         if !peek {
-            self.receive_buffer.drain(..copied);
-            self.read_total += copied as u64;
-            // Advertise the opened window once it has grown enough to be worth a segment (RFC 1122, section 4.2.3.3); and, as Linux does, acknowledge at once data whose acknowledgment was delayed once the reader has taken it all, since the sender may be waiting for it, unless the connection is interactive, when the reader's answer will carry the acknowledgment.
-            let opened = self.receive_window() - self.advertised.min(self.receive_window())
-                >= (BUFFER / 2).min(self.segment_size);
-            let drained = self.receive_buffer.is_empty() && self.ack_deadline.is_some();
-            if opened || (drained && !self.interactive) {
-                self.ack_pending = true;
-            } else if drained {
-                self.awaiting_answer = true;
-            }
+            self.consume(copied);
         }
         Ok(copied)
+    }
+
+    /// Lend the buffered data to `take`, which returns how many of the bytes it took, and consume those. If it takes all it is given, it is lent what follows. So a reader can put the data where it likes, such as in memory that is not initialized. Otherwise as `read`.
+    pub fn read_with(&mut self, mut take: impl FnMut(&[u8]) -> usize) -> Result<usize, Error> {
+        if let Some(nothing) = self.nothing_to_read() {
+            return nothing;
+        }
+        let mut taken = 0;
+        let (front, back) = self.receive_buffer.as_slices();
+        for bytes in [front, back] {
+            if !bytes.is_empty() {
+                let count = take(bytes);
+                assert!(count <= bytes.len(), "took more than it was lent");
+                taken += count;
+                if count < bytes.len() {
+                    break;
+                }
+            }
+        }
+        self.consume(taken);
+        Ok(taken)
+    }
+
+    /// What a read returns if no data is there for it, or reading is shut down.
+    fn nothing_to_read(&self) -> Option<Result<usize, Error>> {
+        if self.read_shutdown {
+            return Some(Ok(0));
+        }
+        if !self.receive_buffer.is_empty() {
+            return None;
+        }
+        Some(match self.error {
+            Some(error) => Err(error),
+            None if self.fin_received || self.state == State::Closed => Ok(0),
+            None => Err(Error::WouldBlock),
+        })
+    }
+
+    /// Drop the first `count` bytes of the buffered data, which a read has taken.
+    fn consume(&mut self, count: usize) {
+        self.receive_buffer.drain(..count);
+        self.read_total += count as u64;
+        // Advertise the opened window once it has grown enough to be worth a segment (RFC 1122, section 4.2.3.3); and, as Linux does, acknowledge at once data whose acknowledgment was delayed once the reader has taken it all, since the sender may be waiting for it, unless the connection is interactive, when the reader's answer will carry the acknowledgment.
+        let opened = self.receive_window() - self.advertised.min(self.receive_window())
+            >= (BUFFER / 2).min(self.segment_size);
+        let drained = self.receive_buffer.is_empty() && self.ack_deadline.is_some();
+        if opened || (drained && !self.interactive) {
+            self.ack_pending = true;
+        } else if drained {
+            self.awaiting_answer = true;
+        }
     }
 
     /// Whether a write would not wait: the send buffer has room, or writing would fail.

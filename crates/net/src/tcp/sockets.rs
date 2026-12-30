@@ -807,6 +807,24 @@ impl TcpSockets {
         read
     }
 
+    /// Lend the connection's buffered data to `take` (see `Connection::read_with`).
+    pub fn read_with(
+        &mut self,
+        id: SocketId,
+        take: impl FnMut(&[u8]) -> usize,
+        now: u64,
+        emit: &mut (impl Emit + ?Sized),
+    ) -> Result<usize, Error> {
+        let read = find_mut(&mut self.slots, id)?
+            .connection_mut()?
+            .read_with(take);
+        // As in `read`.
+        if matches!(read, Ok(count) if count > 0) {
+            self.transmit(id.index, now, emit);
+        }
+        read
+    }
+
     /// Write what fits of the concatenation of `pieces` (see `Connection::write`), after any owned output before it.
     pub fn write<'a>(
         &mut self,

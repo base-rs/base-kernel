@@ -949,6 +949,17 @@ impl Stack {
         })
     }
 
+    /// Read from a TCP connection without a buffer: `take` is lent the received bytes, and returns how many of them it took (see `tcp::Connection::read_with`). It runs while the stack is borrowed, so it cannot use the stack.
+    pub fn tcp_read_with(
+        &mut self,
+        id: tcp::SocketId,
+        take: impl FnMut(&[u8]) -> usize,
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<usize, Error> {
+        self.tcp(now, sink, |tcp, emit| tcp.read_with(id, take, now, emit))
+    }
+
     /// Write what fits of the concatenation of `pieces` to a TCP connection.
     pub fn tcp_write(
         &mut self,

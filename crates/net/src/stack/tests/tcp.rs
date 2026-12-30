@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! TCP through the stack: over loopback, where segments are delivered at once, and over the interface.
@@ -857,6 +858,12 @@ fn rejects_closed_and_unconnected_sockets() {
     assert_eq!(stack.tcp_peer_address(gone).map(|_| ()), invalid);
     assert_eq!(read(&mut stack, gone, 1).map(|_| ()), invalid);
     assert_eq!(
+        stack
+            .tcp_read_with(gone, <[u8]>::len, 0, &mut frames)
+            .map(|_| ()),
+        invalid
+    );
+    assert_eq!(
         stack.tcp_write(gone, &[b"x"], 0, &mut frames).map(|_| ()),
         invalid
     );
@@ -889,6 +896,12 @@ fn rejects_closed_and_unconnected_sockets() {
     let not_connected = Err(Error::NotConnected);
     assert_eq!(stack.tcp_connected(unconnected).map(|_| ()), not_connected);
     assert_eq!(read(&mut stack, unconnected, 1).map(|_| ()), not_connected);
+    assert_eq!(
+        stack
+            .tcp_read_with(unconnected, <[u8]>::len, 0, &mut frames)
+            .map(|_| ()),
+        not_connected
+    );
     assert_eq!(
         stack
             .tcp_write(unconnected, &[b"x"], 0, &mut frames)
@@ -1264,6 +1277,39 @@ fn progresses_through_reads_alone() {
             }
         }
     }
+}
+
+#[test]
+fn progresses_through_borrowed_reads_alone() {
+    // As `progresses_through_reads_alone`, with nothing to read into: taking the data reopens the window.
+    let mut stack = Stack::new(None);
+    let mut frames = Frames::default();
+    let (_, client, server) = connected(&mut stack);
+    let mut read = |stack: &mut Stack| {
+        let mut received = Vec::new();
+        let taken = stack.tcp_read_with(
+            server,
+            |bytes| {
+                let count = bytes.len().min(1_000);
+                received.extend_from_slice(&bytes[..count]);
+                count
+            },
+            0,
+            &mut frames,
+        );
+        assert!(taken.is_err() || taken == Ok(received.len()));
+        taken.map(|_| received)
+    };
+    assert_eq!(read(&mut stack), Err(Error::WouldBlock));
+    submit(&mut stack, client, 1 << 20, 5);
+    let mut received = 0;
+    while received < 1 << 20 {
+        let bytes = read(&mut stack).unwrap();
+        assert!(!bytes.is_empty() && bytes.iter().all(|&byte| byte == 5));
+        received += bytes.len();
+    }
+    stack.tcp_close(client, 0, &mut Frames::default()).unwrap();
+    assert_eq!(read(&mut stack), Ok(vec![]), "the end of the data");
 }
 
 #[test]
