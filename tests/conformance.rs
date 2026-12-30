@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! `base-scheduler-conformance` datagram, stream and address resolution suites, run against `KernelSelector` in a base-kernel image over loopback, over IPv4 and over IPv6, and `KernelSelector`'s own cases.
+//! `base-scheduler-conformance` datagram, stream and address resolution suites, run against `KernelSelector` in a base-kernel image over loopback, over IPv4 and over IPv6, `KernelSelector`'s own cases, and its timers under exclusive placement.
 //!
 //! The target aborts on panic, so each case boots on its own; see `conformance.sh`.
 
@@ -912,6 +912,248 @@ mod selector {
             );
             scheduler.socket_close(datagram).await.unwrap();
             scheduler.socket_close(listener).await.unwrap();
+            scheduler.shutdown().await;
+        });
+    }
+}
+
+/// Exclusive placement's selector timers: a task that waits on one, as a resolver's exchange does, is woken by its own worker's turn, and so stays on that worker, though the other workers' turns come after it is due while that worker is held; and a timer of the root future's fires, though a held worker's is overdue.
+mod placement {
+    use super::*;
+    use base_kernel::{NameResolver, ResolverContext, TaskPlacement};
+    use base_kernel_system::time::monotonic_nanoseconds;
+    use base_scheduler::{
+        AddressHints, AddressResolution, AddressResolveError, AddressService, SocketLocalAddress,
+        SocketProtocol,
+    };
+    use std::future::poll_fn;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    const WORKERS: usize = 4;
+    /// The name whose lookup says when its exchange began, once it first waits.
+    const PROBE: &str = "probe.test";
+
+    /// A round's server, which never answers, its exchanges' timeout, and where the probe says when its exchange began.
+    type Round = (SocketAddr, Duration, mpsc::Sender<u64>);
+
+    /// Resolves every name, after waiting out an exchange with the round's server, on the selector's timers.
+    struct Silent(Arc<Mutex<Option<Round>>>);
+
+    impl NameResolver for Silent {
+        async fn resolve(
+            &self,
+            context: &ResolverContext<'_>,
+            name: Option<&str>,
+            _: AddressHints,
+            cancellation: &Cancellation,
+        ) -> Result<Option<Vec<SocketAddr>>, AddressResolveError> {
+            let (server, timeout, began) = self.0.lock().unwrap().clone().unwrap();
+            let network = context.network().unwrap();
+            let queries = [vec![0]];
+            // No later than the exchange computes its deadline from.
+            let start = monotonic_nanoseconds();
+            let mut exchange = network.exchange(server, &queries, &|_| 0, timeout, cancellation);
+            let mut first = true;
+            let gathered = poll_fn(|context| {
+                let polled = exchange.as_mut().poll(context);
+                if std::mem::take(&mut first) && polled.is_pending() && name == Some(PROBE) {
+                    began.send(start).unwrap();
+                }
+                polled
+            })
+            .await
+            .unwrap();
+            assert!(gathered.is_empty(), "the server never answers");
+            Ok(Some(vec!["127.0.0.1:0".parse().unwrap()]))
+        }
+    }
+
+    /// Fail at once if the kernel parameters override the exclusive placement these cases ask for, which they would otherwise fail under for want of it, misleadingly.
+    fn require_exclusive() {
+        let placement = base_kernel_system::parameters()
+            .filter_map(|word| word.strip_prefix(b"placement="))
+            .last();
+        if let Some(value) = placement
+            && value != b"exclusive"
+        {
+            panic!(
+                "this case needs exclusive placement; placement={} overrides it",
+                String::from_utf8_lossy(value)
+            );
+        }
+    }
+
+    /// A scheduler of `WORKERS` workers under exclusive placement, resolving through `Silent` with `round`.
+    fn exclusive(round: &Arc<Mutex<Option<Round>>>) -> Arc<Scheduler<Silent>> {
+        require_exclusive();
+        Arc::new(
+            base_kernel::scheduler_with_resolver(
+                NativeExecutorOptions {
+                    worker_count: WORKERS,
+                    placement: TaskPlacement::Exclusive,
+                    ..Default::default()
+                },
+                Silent(round.clone()),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// A datagram socket on loopback that never answers, as the rounds' server, and its address.
+    async fn silent_server(
+        scheduler: &Scheduler<Silent>,
+    ) -> (base_kernel::KernelSocket, SocketAddr) {
+        let never = Cancellation::never();
+        let server = scheduler
+            .socket_open(
+                SocketDomain::Ipv4,
+                SocketType::Datagram,
+                Some(SocketProtocol::Udp),
+                &never,
+            )
+            .await
+            .unwrap();
+        scheduler
+            .socket_bind(&server, "127.0.0.1:0".parse().unwrap(), &never)
+            .await
+            .unwrap();
+        let address = scheduler.socket_local_address(&server).unwrap();
+        (server, address)
+    }
+
+    /// Resolve `name`, through `Silent`, on the calling task.
+    async fn resolve(scheduler: &Scheduler<Silent>, name: &str) {
+        scheduler
+            .address_resolve(
+                Some(name),
+                AddressService::Port(0),
+                AddressHints::default(),
+                &Cancellation::never(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// For each worker: a probe spawned on it waits on a selector timer, and the worker is held, from before the probe's deadline, until every other worker has fired a timer of its own that is due no earlier. A turn that fired any of those, firing every timer due, would have fired the probe's, and moved it to the worker that turned; a turn of its own worker's alone fires it. A round whose hold began only after the probe's deadline shows nothing, and is run again with twice the timeout.
+    #[test]
+    fn selector_timers_wake_tasks_on_their_own_workers() {
+        let round = Arc::new(Mutex::new(None));
+        let scheduler = exclusive(&round);
+        scheduler.block_on(async {
+            let (server, address) = silent_server(&scheduler).await;
+            for worker in 0..WORKERS {
+                let mut timeout = Duration::from_millis(20);
+                loop {
+                    let (began_sender, began) = mpsc::channel();
+                    *round.lock().unwrap() = Some((address, timeout, began_sender));
+                    let probe = {
+                        let scheduler = scheduler.clone();
+                        scheduler.clone().spawn_on_worker(worker, async move {
+                            resolve(&scheduler, PROBE).await;
+                            scheduler.current_worker()
+                        })
+                    }
+                    .unwrap();
+                    // Blocking the root's thread, which is no worker.
+                    let deadline = began.recv().unwrap() + timeout.as_nanos() as u64;
+                    let (done_sender, done) = mpsc::channel();
+                    // Blocks its worker's thread, so that the worker turns no more until it returns.
+                    let hold = scheduler
+                        .spawn_on_worker(worker, async move {
+                            let held = monotonic_nanoseconds() < deadline;
+                            for _ in 1..WORKERS {
+                                done.recv().unwrap();
+                            }
+                            held
+                        })
+                        .unwrap();
+                    // Begun after the probe's exchange, so due no earlier.
+                    let others: Vec<_> = (0..WORKERS)
+                        .filter(|&other| other != worker)
+                        .map(|other| {
+                            let scheduler = scheduler.clone();
+                            let done = done_sender.clone();
+                            scheduler
+                                .clone()
+                                .spawn_on_worker(other, async move {
+                                    resolve(&scheduler, "other.test").await;
+                                    done.send(()).unwrap();
+                                })
+                                .unwrap()
+                        })
+                        .collect();
+                    for other in others {
+                        other.await.unwrap();
+                    }
+                    let held = hold.await.unwrap();
+                    assert_eq!(
+                        probe.await.unwrap(),
+                        Some(worker),
+                        "the probe's timer moved it from worker {worker}"
+                    );
+                    if held {
+                        break;
+                    }
+                    timeout *= 2;
+                }
+            }
+            scheduler.socket_close(server).await.unwrap();
+            scheduler.shutdown().await;
+        });
+    }
+
+    /// A worker is held, from before its probe's timer is due, until the root future, which no worker runs, has looked a name up, waiting out its exchange on a selector timer of its own, registered once the probe's is overdue and the other drivers have parked again: they must fire the root's, though the probe's, which none of them fires, is earlier. Were the root's timer left waiting behind the probe's, the worker would be held for good, and the case would never finish. A round whose hold began only after the probe's deadline shows nothing, and is run again with twice the timeout.
+    #[test]
+    fn a_root_future_s_timer_fires_while_a_held_worker_s_timer_is_overdue() {
+        let round = Arc::new(Mutex::new(None));
+        let scheduler = exclusive(&round);
+        scheduler.block_on(async {
+            let (server, address) = silent_server(&scheduler).await;
+            let worker = 1;
+            let mut timeout = Duration::from_millis(20);
+            loop {
+                let (began_sender, began) = mpsc::channel();
+                *round.lock().unwrap() = Some((address, timeout, began_sender));
+                let probe = {
+                    let scheduler = scheduler.clone();
+                    scheduler.clone().spawn_on_worker(worker, async move {
+                        resolve(&scheduler, PROBE).await;
+                        scheduler.current_worker()
+                    })
+                }
+                .unwrap();
+                // Blocking the root's thread, which is no worker.
+                let deadline = began.recv().unwrap() + timeout.as_nanos() as u64;
+                let (started_sender, started) = mpsc::channel();
+                let (release, released) = mpsc::channel::<()>();
+                // Blocks its worker's thread, so that the worker turns no more until the root releases it.
+                let hold = scheduler
+                    .spawn_on_worker(worker, async move {
+                        started_sender
+                            .send(monotonic_nanoseconds() < deadline)
+                            .unwrap();
+                        released.recv().unwrap();
+                    })
+                    .unwrap();
+                let held = started.recv().unwrap();
+                if held {
+                    // Past the probe's deadline, by enough that the other drivers have woken for it, found it not theirs, and parked again.
+                    while monotonic_nanoseconds() < deadline + 50_000_000 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    resolve(&scheduler, "root.test").await;
+                }
+                release.send(()).unwrap();
+                hold.await.unwrap();
+                assert_eq!(probe.await.unwrap(), Some(worker));
+                if held {
+                    break;
+                }
+                timeout *= 2;
+            }
+            scheduler.socket_close(server).await.unwrap();
             scheduler.shutdown().await;
         });
     }
