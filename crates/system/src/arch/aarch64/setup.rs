@@ -36,6 +36,13 @@ pub(super) fn tree() -> Result<DeviceTree<'static>, &'static str> {
         .map_err(|_| "the boot code was given no device tree it can read")
 }
 
+#[cfg(feature = "heap-cache")]
+/// The kernel's command line, the device tree's `bootargs`, if the boot code received a tree: borrowed from the tree's memory, which is reserved, and so never part of the heap; the parse of it, and its vectors, freed before this returns.
+pub(crate) fn device_tree_command_line() -> Option<&'static [u8]> {
+    let tree = tree().ok()?;
+    Some(tree.bootargs().unwrap_or(&[]))
+}
+
 /// Make the boot CPU's own state usable before anything else runs: its exception vectors.
 pub fn prepare() -> Result<(), &'static str> {
     exceptions::init();

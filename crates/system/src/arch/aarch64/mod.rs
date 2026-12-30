@@ -15,6 +15,8 @@ pub mod paging;
 pub mod psci;
 pub mod serial;
 mod setup;
+#[cfg(feature = "heap-cache")]
+pub(crate) use setup::device_tree_command_line;
 pub mod smp;
 pub mod switch;
 pub mod timer;

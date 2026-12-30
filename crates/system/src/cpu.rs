@@ -10,6 +10,8 @@ use crate::thread::scheduler::Queue;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
+#[cfg(feature = "heap-cache")]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
@@ -33,8 +35,15 @@ pub struct Cpu {
     /// The time the idle loop has spent waiting for work, polling or halted, in nanoseconds, to the end of its last wait: what of the CPU no thread or device used; and when the wait it is in began, or 0 while it is not waiting. Written by this CPU alone.
     pub(crate) idle_nanoseconds: AtomicU64,
     pub(crate) idle_since: AtomicU64,
-    /// Memory this CPU freed and can allocate again without the heap's lock. Use it through `memory::with_cache`.
-    pub(crate) free_blocks: UnsafeCell<base_kernel_heap::Cache<crate::memory::HeapSource>>,
+    /// Memory this CPU freed and can allocate again without the heap's lock (`memory::cache`). Use it through `memory::cache::with_cache`.
+    #[cfg(feature = "heap-cache")]
+    pub(crate) free_blocks: UnsafeCell<crate::memory::cache::FreeBlocks>,
+    /// Set by another CPU that found the heap exhausted, so that this one returns its free blocks, and cleared by this one once it has (`memory::cache::reclaim`).
+    #[cfg(feature = "heap-cache")]
+    pub(crate) heap_cache_reclaimed: AtomicBool,
+    /// Whether this CPU is using its cache, so that a debug build stops at a handler that allocates or frees meanwhile.
+    #[cfg(all(feature = "heap-cache", debug_assertions))]
+    pub(crate) heap_cache_entered: Cell<bool>,
     /// The thread to wake, or handler to run, for each device vector.
     pub(crate) interrupt_threads:
         Mutex<[Option<crate::interrupt::Target>; crate::interrupt::DEVICE_VECTORS]>,
@@ -51,7 +60,7 @@ pub(crate) struct Wake {
     pub(crate) idle: AtomicU8,
 }
 
-// SAFETY: `idle_stack_pointer`, `current` and `free_blocks` are accessed only by their own CPU; everything else is synchronized.
+// SAFETY: `idle_stack_pointer`, `current`, `free_blocks` and `heap_cache_entered` are accessed only by their own CPU; everything else is synchronized.
 unsafe impl Sync for Cpu {}
 
 // SAFETY: As for `Sync`: the table is built on the boot CPU, and each CPU uses its own cells.
@@ -80,9 +89,12 @@ pub fn init(hardware_ids: Vec<u32>) {
                 late_eoi: AtomicU64::new(0),
                 idle_nanoseconds: AtomicU64::new(0),
                 idle_since: AtomicU64::new(0),
-                free_blocks: UnsafeCell::new(base_kernel_heap::Cache::new(
-                    crate::memory::HeapSource,
-                )),
+                #[cfg(feature = "heap-cache")]
+                free_blocks: UnsafeCell::new(crate::memory::cache::free_blocks()),
+                #[cfg(feature = "heap-cache")]
+                heap_cache_reclaimed: AtomicBool::new(false),
+                #[cfg(all(feature = "heap-cache", debug_assertions))]
+                heap_cache_entered: Cell::new(false),
                 interrupt_threads: Mutex::new([const { None }; crate::interrupt::DEVICE_VECTORS]),
             })
             .collect()

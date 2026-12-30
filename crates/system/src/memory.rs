@@ -12,13 +12,16 @@
 
 use crate::arch::paging::{self, Memory};
 use crate::boot_info::{BootInfo, MemoryRegion};
-use crate::cpu::Cpu;
 use crate::padded::Padded;
-use base_kernel_heap::{Cache, SizeClass, Source};
 use core::alloc::Layout;
-use core::ptr::{self, NonNull};
+use core::ptr;
+#[cfg(not(feature = "heap-cache"))]
+use core::ptr::NonNull;
 use spin::Mutex;
 use talc::{DefaultBinning, base::Talc, source::Manual};
+
+#[cfg(feature = "heap-cache")]
+pub(crate) mod cache;
 
 const PAGE_SIZE: u64 = 4096;
 const LARGE_PAGE: u64 = 2 << 20;
@@ -71,7 +74,7 @@ static BOOT_ARENA: crate::BootCell<BootArena> = crate::BootCell::new(BootArena([
 static BOOT_ARENA_CLAIMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Give the heap the boot arena, once, for allocations before `init`.
+/// Give the heap the boot arena, once, for allocations before `init`; then, booted with a device tree, fix the heap cache's limit from the tree's `bootargs` (`configure_cache`), read in a parse of the tree whose vectors, the arena's first blocks, are freed before the limit is fixed, so that no block allocated before it outlives it. Booted through UEFI, the command line comes with the start information, and `init` fixes the limit, before the heap has any block.
 #[cfg(target_arch = "aarch64")]
 pub fn claim_boot_arena() {
     if !BOOT_ARENA_CLAIMED.swap(true, core::sync::atomic::Ordering::Relaxed) {
@@ -81,6 +84,11 @@ pub fn claim_boot_arena() {
                 .0
                 .claim(BOOT_ARENA.get().cast(), core::mem::size_of::<BootArena>())
         };
+        #[cfg(feature = "heap-cache")]
+        if let Some(command_line) = crate::arch::device_tree_command_line() {
+            // SAFETY: On the boot CPU, as the first claim is, before any other starts; the parse's vectors, the heap's only blocks, were freed as it returned.
+            unsafe { configure_cache(command_line) };
+        }
     }
 }
 
@@ -109,6 +117,9 @@ pub fn image() -> (u64, u64) {
 /// # Safety
 /// Call once, on the boot CPU, before any other CPU starts or the heap is used.
 pub unsafe fn init(info: &BootInfo) -> Result<(), &'static str> {
+    // Before the heap has any RAM, and so any block, but those of the boot arena's, if it fixed the limit first.
+    // SAFETY: Upheld by the caller.
+    unsafe { configure_cache(info.command_line) };
     // RAM, and the first 4 GiB, which hold the devices below 4 GiB. Device memory elsewhere is mapped when its device is found.
     let end = info
         .memory_map
@@ -303,100 +314,21 @@ pub fn map_device(physical: u64, size: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The heap, as the source of each CPU's cache.
-pub(crate) struct HeapSource;
-
-// SAFETY: A block from the heap has the size and alignment it was allocated with, and belongs to its user alone until it is freed.
-unsafe impl Source for HeapSource {
-    fn allocate(&self, class: SizeClass, count: usize, mut take: impl FnMut(NonNull<u8>)) {
-        let mut heap = HEAP.lock();
-        for _ in 0..count {
-            // SAFETY: The size of a class's layout is never zero.
-            let Some(block) = (unsafe { heap.0.allocate(class.layout()) }) else {
-                return;
-            };
-            take(block);
-        }
-    }
-
-    unsafe fn deallocate(&self, class: SizeClass, blocks: impl Iterator<Item = NonNull<u8>>) {
-        let mut heap = HEAP.lock();
-        for block in blocks {
-            // SAFETY: The caller guarantees that the block came from the heap with this layout.
-            unsafe { heap.0.deallocate(block.as_ptr(), class.layout()) };
-        }
-    }
-}
-
-/// Run `operation` on this CPU's cache of free blocks. Returns `None` early in boot, before the CPU has one.
-///
-/// `operation` must not allocate, free or switch threads.
-#[inline]
-fn with_cache<T>(operation: impl FnOnce(&mut Cache<HeapSource>) -> T) -> Option<T> {
-    let cpu = crate::arch::cpu_base() as *const Cpu;
-    if cpu.is_null() {
-        return None;
-    }
-    // SAFETY: `cpu::enter` set the base to this CPU's entry, which is never freed. Nothing else can use the cache at the same time. Only this function reaches it, on its own CPU, where a thread runs with interrupts disabled until it blocks, which `operation` does not do. The profiler's interrupt can still arrive, but it does not allocate.
-    Some(operation(unsafe { &mut *(*cpu).free_blocks.get() }))
-}
-
-/// Allocate memory. Returns null when there is none left.
-///
-/// Common sizes come from this CPU's cache (`base_kernel_heap`). The rest come from the heap, under its lock.
-#[inline]
+/// Allocate from the heap; null when it is exhausted.
+#[cfg(not(feature = "heap-cache"))]
 pub fn allocate(layout: Layout) -> *mut u8 {
-    let Some(class) = SizeClass::of(layout) else {
-        return allocate_from_heap(layout);
-    };
-    match with_cache(|cache| cache.allocate(class)) {
-        Some(Some(block)) => block.as_ptr(),
-        // The block may be freed into a cache later, so it needs the class's layout even when it does not come from one.
-        _ => allocate_from_heap(class.layout()),
-    }
-}
-
-/// Allocate from the heap itself. If it is exhausted, return this CPU's cached blocks to it and try again.
-#[cold]
-#[inline(never)]
-fn allocate_from_heap(layout: Layout) -> *mut u8 {
     if layout.size() == 0 {
         return ptr::without_provenance_mut(layout.align());
     }
     // SAFETY: The size is nonzero.
-    let allocate = || unsafe { HEAP.lock().0.allocate(layout) };
-    allocate()
-        .or_else(|| {
-            with_cache(Cache::clear);
-            allocate()
-        })
-        .map_or(ptr::null_mut(), NonNull::as_ptr)
+    unsafe { HEAP.lock().0.allocate(layout) }.map_or(ptr::null_mut(), NonNull::as_ptr)
 }
 
 /// # Safety
 /// `pointer` must have been allocated with `layout` and not freed.
-#[inline]
+#[cfg(not(feature = "heap-cache"))]
 pub unsafe fn deallocate(pointer: *mut u8, layout: Layout) {
-    let Some(block) = NonNull::new(pointer) else {
-        return;
-    };
-    let class = SizeClass::of(layout);
-    if let Some(class) = class
-        // SAFETY: The caller guarantees the block, and `allocate` gives every layout of a class the class's own.
-        && with_cache(|cache| unsafe { cache.deallocate(class, block) }).is_some()
-    {
-        return;
-    }
-    // SAFETY: As above.
-    unsafe { deallocate_to_heap(pointer, class.map_or(layout, SizeClass::layout)) };
-}
-
-/// # Safety
-/// `pointer` must have been allocated from the heap with `layout`, and not freed.
-#[cold]
-#[inline(never)]
-unsafe fn deallocate_to_heap(pointer: *mut u8, layout: Layout) {
-    if layout.size() != 0 {
+    if layout.size() != 0 && !pointer.is_null() {
         // SAFETY: Upheld by the caller.
         unsafe { HEAP.lock().0.deallocate(pointer, layout) };
     }
@@ -404,24 +336,21 @@ unsafe fn deallocate_to_heap(pointer: *mut u8, layout: Layout) {
 
 /// # Safety
 /// As for `deallocate`; `new_size` must be nonzero.
+#[cfg(not(feature = "heap-cache"))]
 pub unsafe fn reallocate(pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
-        return ptr::null_mut();
-    };
-    let in_place = match (SizeClass::of(layout), SizeClass::of(new_layout)) {
-        // A block of the class already fits both.
-        (Some(old), Some(new)) => old == new,
-        // SAFETY: The caller guarantees the allocation. It has no class, so it has its own layout in the heap.
-        (None, None) if layout.size() != 0 => unsafe {
+    if layout.size() != 0 {
+        // SAFETY: Upheld by the caller.
+        if unsafe {
             HEAP.lock()
                 .0
                 .try_realloc_in_place(pointer, layout, new_size)
-        },
-        _ => false,
-    };
-    if in_place {
-        return pointer;
+        } {
+            return pointer;
+        }
     }
+    let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+        return ptr::null_mut();
+    };
     let new = allocate(new_layout);
     if !new.is_null() {
         // SAFETY: Both allocations are valid for the smaller size and do not overlap.
@@ -431,6 +360,42 @@ pub unsafe fn reallocate(pointer: *mut u8, layout: Layout, new_size: usize) -> *
         }
     }
     new
+}
+
+#[cfg(feature = "heap-cache")]
+pub use cache::{allocate, deallocate, reallocate};
+
+/// Fix the heap cache's limit from the kernel parameters in `command_line` (`cache::configure`).
+///
+/// # Safety
+/// As for `cache::configure`: on the boot CPU, before any other starts, and before the heap holds any block that outlives the call.
+#[cfg(feature = "heap-cache")]
+unsafe fn configure_cache(command_line: &[u8]) {
+    // SAFETY: Upheld by the caller.
+    unsafe { cache::configure(command_line) };
+}
+
+/// Without the heap cache built in, say that a `heap-cache=` other than `off` is ignored, as `ip=` is without IPv4.
+///
+/// # Safety
+/// None: as the cached build's, for one call.
+#[cfg(not(feature = "heap-cache"))]
+unsafe fn configure_cache(command_line: &[u8]) {
+    let end = command_line
+        .windows(2)
+        .position(|window| window == b"--")
+        .unwrap_or(command_line.len());
+    if let Some(value) = command_line[..end]
+        .split(u8::is_ascii_whitespace)
+        .filter_map(|word| word.strip_prefix(b"heap-cache="))
+        .next_back()
+        .filter(|value| *value != b"off")
+    {
+        crate::kprintln!(
+            "base-kernel: the heap cache is not built in; ignoring heap-cache={}",
+            value.escape_ascii()
+        );
+    }
 }
 
 /// The kernel heap as Rust's global allocator, for the application to install with `#[global_allocator]`.
