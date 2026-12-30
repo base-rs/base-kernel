@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Per-CPU scheduling: each thread stays on the CPU it was placed on, and gives up the CPU only when it blocks, yields or exits.
@@ -95,13 +96,14 @@ pub(crate) fn enqueue(thread: Arc<Thread>) {
 }
 
 /// End `thread`'s `park`, or make its next `park` return at once.
+///
+/// The `park` that takes the notification sees everything written before the `unpark`, as with `std::thread::park`. So this writes the state even when the thread is already notified, by an earlier `unpark`: without the write, the `park` could take that one's notification, not see what was written before this one, and leave the thread to park again with nothing to wake it.
 pub fn unpark(thread: &Arc<Thread>) {
     let mut state = thread.state.load(Ordering::Acquire);
     loop {
         let next = match state {
-            NOTIFIED => return,
-            RUNNING => NOTIFIED,
-            _ => RUNNING,
+            PARKED => RUNNING,
+            _ => NOTIFIED,
         };
         match thread
             .state
@@ -148,8 +150,10 @@ pub fn park(deadline: Option<u64>) {
         .compare_exchange(RUNNING, PARKED, Ordering::AcqRel, Ordering::Acquire)
     {
         Ok(_) => switch_to_idle(thread),
-        // An `unpark` arrived in between.
-        Err(_) => thread.state.store(RUNNING, Ordering::Release),
+        // An `unpark` arrived in between, and others may have followed it. This reads the last one's write, to see everything written before it.
+        Err(_) => {
+            thread.state.swap(RUNNING, Ordering::Acquire);
+        }
     }
 }
 
