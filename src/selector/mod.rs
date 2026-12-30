@@ -7,7 +7,7 @@
 //!
 //! The drivers own the network's shards between them, driver `i` of `n` those whose index divided by `n` leaves `i`: its turn polls each shard's queue pair for frames and the shard's timers, and before parking asks the queue pairs to interrupt, so that a frame arriving meanwhile unparks it. A worker that owns shards declares itself affine to Native, which then leaves the tasks its turns wake on it, unless it stalls: those tasks' connections are in its shards, and run elsewhere they would contend for the shards' locks.
 //!
-//! Under Native's exclusive placement (`TaskPlacement::Exclusive`, which `KernelSelector::with_placement` is told of), a task never leaves the worker it is queued on, and one woken in a worker's turn moves to that worker for good: so each turn fires only its own worker's selector timers (`resolving`) and those that threads other than workers registered, and a worker's timers wait for it while it is held. Under work stealing, the default, every turn fires every due timer, as whichever worker is free first should.
+//! Under Native's exclusive placement (`TaskPlacement::Exclusive`, which `KernelSelector::with_placement` is told of), a task never leaves the worker it is queued on, and one woken in a worker's turn moves to that worker for good: so each turn fires only its own worker's selector timers (`resolving`) and those that threads other than workers registered, and a worker's timers wait for it while it is held, and wake no other driver. One that a thread other than a worker registered, such as a root future, wakes every driver if it is earlier than every other such timer, whatever workers' timers are overdue. Under work stealing, the default, every turn fires every due timer, as whichever worker is free first should.
 //!
 //! Names resolve through a `NameResolver` chosen as the selector's type parameter (`resolver`), `Literals` by default.
 //!
@@ -29,7 +29,7 @@ pub use stream::{KernelStreamReader, KernelStreamWriter};
 use base_kernel_system::network;
 use base_kernel_system::thread::{self, Thread, scheduler};
 use base_scheduler::HeapBufferPool;
-use base_scheduler_native::{Selector, SelectorDriver, SelectorWorker};
+use base_scheduler_native::{Selector, SelectorDriver, SelectorWorker, TaskPlacement};
 use std::cell::Cell;
 use std::future::Future;
 use std::io;
@@ -103,19 +103,19 @@ impl KernelSelector {
 }
 
 impl<R: NameResolver> KernelSelector<R> {
-    /// A selector as `with_workers` makes, resolving names with `resolver`, for Native's work-stealing placement.
+    /// A selector as `with_workers` makes, resolving names with `resolver`, for Native's work-stealing placement only: a program that builds its scheduler with `NativeScheduler::with_drivers` under `TaskPlacement::Exclusive` makes its selector with `with_placement` instead, since Native does not tell the drivers its placement, and timers fired by the work-stealing rule would move tasks between workers.
     pub fn with_resolver(workers: usize, resolver: R) -> (Self, Vec<KernelDriver>) {
-        Self::with_placement(workers, resolver, false)
+        Self::with_placement(workers, resolver, TaskPlacement::WorkStealing)
     }
 
-    /// A selector as `with_resolver` makes, for Native's exclusive placement if `exclusive`, under which each driver's turn fires only its own worker's selector timers and those that threads other than workers registered: fired in another worker's turn, a timer's task would move to that worker for good.
+    /// A selector as `with_resolver` makes, for Native's `placement`, which must be the one the scheduler's options give (`NativeExecutorOptions::placement`; `crate::scheduler_with_resolver` makes both from them). Under exclusive placement, each driver's turn fires only its own worker's selector timers and those that threads other than workers registered: fired in another worker's turn, a timer's task would move to that worker for good.
     pub fn with_placement(
         workers: usize,
         resolver: R,
-        exclusive: bool,
+        placement: TaskPlacement,
     ) -> (Self, Vec<KernelDriver>) {
         let closed = Arc::new(AtomicBool::new(false));
-        let timers = Arc::new(resolving::Timers::new(exclusive));
+        let timers = Arc::new(resolving::Timers::new(workers, placement));
         let drivers: Vec<Arc<DriverShared>> = (0..workers)
             .map(|_| {
                 Arc::new(DriverShared {

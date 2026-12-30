@@ -917,7 +917,7 @@ mod selector {
     }
 }
 
-/// Exclusive placement's selector timers: a task that waits on one, as a resolver's exchange does, is woken by its own worker's turn, and so stays on that worker, though the other workers' turns come after it is due while that worker is held.
+/// Exclusive placement's selector timers: a task that waits on one, as a resolver's exchange does, is woken by its own worker's turn, and so stays on that worker, though the other workers' turns come after it is due while that worker is held; and a timer of the root future's fires, though a held worker's is overdue.
 mod placement {
     use super::*;
     use base_kernel::{NameResolver, ResolverContext, TaskPlacement};
@@ -970,6 +970,59 @@ mod placement {
         }
     }
 
+    /// Fail at once if the kernel parameters override the exclusive placement these cases ask for, which they would otherwise fail under for want of it, misleadingly.
+    fn require_exclusive() {
+        let placement = base_kernel_system::parameters()
+            .filter_map(|word| word.strip_prefix(b"placement="))
+            .last();
+        if let Some(value) = placement
+            && value != b"exclusive"
+        {
+            panic!(
+                "this case needs exclusive placement; placement={} overrides it",
+                String::from_utf8_lossy(value)
+            );
+        }
+    }
+
+    /// A scheduler of `WORKERS` workers under exclusive placement, resolving through `Silent` with `round`.
+    fn exclusive(round: &Arc<Mutex<Option<Round>>>) -> Arc<Scheduler<Silent>> {
+        require_exclusive();
+        Arc::new(
+            base_kernel::scheduler_with_resolver(
+                NativeExecutorOptions {
+                    worker_count: WORKERS,
+                    placement: TaskPlacement::Exclusive,
+                    ..Default::default()
+                },
+                Silent(round.clone()),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// A datagram socket on loopback that never answers, as the rounds' server, and its address.
+    async fn silent_server(
+        scheduler: &Scheduler<Silent>,
+    ) -> (base_kernel::KernelSocket, SocketAddr) {
+        let never = Cancellation::never();
+        let server = scheduler
+            .socket_open(
+                SocketDomain::Ipv4,
+                SocketType::Datagram,
+                Some(SocketProtocol::Udp),
+                &never,
+            )
+            .await
+            .unwrap();
+        scheduler
+            .socket_bind(&server, "127.0.0.1:0".parse().unwrap(), &never)
+            .await
+            .unwrap();
+        let address = scheduler.socket_local_address(&server).unwrap();
+        (server, address)
+    }
+
     /// Resolve `name`, through `Silent`, on the calling task.
     async fn resolve(scheduler: &Scheduler<Silent>, name: &str) {
         scheduler
@@ -987,33 +1040,9 @@ mod placement {
     #[test]
     fn selector_timers_wake_tasks_on_their_own_workers() {
         let round = Arc::new(Mutex::new(None));
-        let scheduler = Arc::new(
-            base_kernel::scheduler_with_resolver(
-                NativeExecutorOptions {
-                    worker_count: WORKERS,
-                    placement: TaskPlacement::Exclusive,
-                    ..Default::default()
-                },
-                Silent(round.clone()),
-            )
-            .unwrap(),
-        );
+        let scheduler = exclusive(&round);
         scheduler.block_on(async {
-            let never = Cancellation::never();
-            let server = scheduler
-                .socket_open(
-                    SocketDomain::Ipv4,
-                    SocketType::Datagram,
-                    Some(SocketProtocol::Udp),
-                    &never,
-                )
-                .await
-                .unwrap();
-            scheduler
-                .socket_bind(&server, "127.0.0.1:0".parse().unwrap(), &never)
-                .await
-                .unwrap();
-            let address = scheduler.socket_local_address(&server).unwrap();
+            let (server, address) = silent_server(&scheduler).await;
             for worker in 0..WORKERS {
                 let mut timeout = Duration::from_millis(20);
                 loop {
@@ -1069,6 +1098,60 @@ mod placement {
                     }
                     timeout *= 2;
                 }
+            }
+            scheduler.socket_close(server).await.unwrap();
+            scheduler.shutdown().await;
+        });
+    }
+
+    /// A worker is held, from before its probe's timer is due, until the root future, which no worker runs, has looked a name up, waiting out its exchange on a selector timer of its own, registered once the probe's is overdue and the other drivers have parked again: they must fire the root's, though the probe's, which none of them fires, is earlier. Were the root's timer left waiting behind the probe's, the worker would be held for good, and the case would never finish. A round whose hold began only after the probe's deadline shows nothing, and is run again with twice the timeout.
+    #[test]
+    fn a_root_future_s_timer_fires_while_a_held_worker_s_timer_is_overdue() {
+        let round = Arc::new(Mutex::new(None));
+        let scheduler = exclusive(&round);
+        scheduler.block_on(async {
+            let (server, address) = silent_server(&scheduler).await;
+            let worker = 1;
+            let mut timeout = Duration::from_millis(20);
+            loop {
+                let (began_sender, began) = mpsc::channel();
+                *round.lock().unwrap() = Some((address, timeout, began_sender));
+                let probe = {
+                    let scheduler = scheduler.clone();
+                    scheduler.clone().spawn_on_worker(worker, async move {
+                        resolve(&scheduler, PROBE).await;
+                        scheduler.current_worker()
+                    })
+                }
+                .unwrap();
+                // Blocking the root's thread, which is no worker.
+                let deadline = began.recv().unwrap() + timeout.as_nanos() as u64;
+                let (started_sender, started) = mpsc::channel();
+                let (release, released) = mpsc::channel::<()>();
+                // Blocks its worker's thread, so that the worker turns no more until the root releases it.
+                let hold = scheduler
+                    .spawn_on_worker(worker, async move {
+                        started_sender
+                            .send(monotonic_nanoseconds() < deadline)
+                            .unwrap();
+                        released.recv().unwrap();
+                    })
+                    .unwrap();
+                let held = started.recv().unwrap();
+                if held {
+                    // Past the probe's deadline, by enough that the other drivers have woken for it, found it not theirs, and parked again.
+                    while monotonic_nanoseconds() < deadline + 50_000_000 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    resolve(&scheduler, "root.test").await;
+                }
+                release.send(()).unwrap();
+                hold.await.unwrap();
+                assert_eq!(probe.await.unwrap(), Some(worker));
+                if held {
+                    break;
+                }
+                timeout *= 2;
             }
             scheduler.socket_close(server).await.unwrap();
             scheduler.shutdown().await;

@@ -39,7 +39,7 @@ pub fn scheduler(options: NativeExecutorOptions) -> std::io::Result<Scheduler> {
 
 /// Create a scheduler as `scheduler` does, resolving names with `resolver`.
 ///
-/// The kernel parameter `placement=work-stealing|exclusive`, the last of them, overrides `options.placement`, so that one image runs under either, and says so on standard error; a value that is neither fails with `ErrorKind::InvalidInput`.
+/// The kernel parameter `placement=work-stealing|exclusive`, the last of them, overrides `options.placement`, so that one image runs under either, and says so on standard error; a value that is neither fails with `ErrorKind::InvalidInput`, even before one that would override it.
 #[cfg(target_os = "hermit")]
 pub fn scheduler_with_resolver<R: NameResolver>(
     mut options: NativeExecutorOptions,
@@ -51,10 +51,7 @@ pub fn scheduler_with_resolver<R: NameResolver>(
         eprintln!("base-kernel: {name} placement, as `placement={name}` asks");
         options.placement = placement;
     }
-    let (selector, drivers) = KernelSelector::with_placement(
-        options.worker_count,
-        resolver,
-        options.placement == TaskPlacement::Exclusive,
-    );
+    let (selector, drivers) =
+        KernelSelector::with_placement(options.worker_count, resolver, options.placement);
     Scheduler::with_drivers(selector, drivers, options)
 }

@@ -52,6 +52,11 @@ fn an_unknown_placement_fails() {
         parsed("placement=exclusive placement=Exclusive"),
         Err("cannot parse placement=Exclusive".to_string())
     );
+    // Before a valid one too, which it would otherwise be overridden by.
+    assert_eq!(
+        parsed("placement=bogus placement=exclusive"),
+        Err("cannot parse placement=bogus".to_string())
+    );
 }
 
 #[test]

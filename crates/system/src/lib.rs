@@ -117,7 +117,7 @@ fn words(bytes: &'static [u8]) -> impl Iterator<Item = &'static [u8]> + Clone {
         .filter(|word| !word.is_empty())
 }
 
-/// The command line before `--`, which `kernel_main` sets once, on the boot CPU, before any other CPU or the program starts; the boot information it lies in is kept for good.
+/// The command line before `--`, which `kernel_main` sets once, on the boot CPU, before any other CPU or the program starts, from its copy on the heap: the boot information it came in is not reserved on every architecture (on x86's PVH, it is not, and lies below the heap only by where loaders place it).
 static PARAMETERS: BootCell<&'static [u8]> = BootCell::new(&[]);
 
 /// The kernel parameters, the command line's words before `--`, the kernel's own among them: for the program's libraries' own switches, such as `base-kernel`'s `placement=`, which one image may then be booted with or without.
@@ -280,8 +280,8 @@ extern "C" fn kernel_main(handoff: usize) -> ! {
     unsafe { cpu::enter(&cpu::all()[0]) };
     arch::start_platform();
 
-    // Kernel parameters come before `--`, and the program's arguments after it. `env=KEY=VALUE` sets an environment variable.
-    let command_line = info.command_line;
+    // Kernel parameters come before `--`, and the program's arguments after it. `env=KEY=VALUE` sets an environment variable. Copied to the heap, kept for good, since the program reads the parameters whenever it makes a scheduler.
+    let command_line: &'static [u8] = alloc::boxed::Box::leak(info.command_line.into());
     let split = command_line
         .windows(2)
         .position(|window| window == b"--")
