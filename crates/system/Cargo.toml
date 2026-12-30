@@ -31,6 +31,8 @@ virtio-legacy = ["virtio-net"]
 gvnic = ["network-driver", "dep:base-kernel-gvnic"]
 # Each CPU's cache of free memory blocks in front of the heap (`base-kernel-heap`), which the kernel parameter `heap-cache=` tunes or turns off; without it, every allocation takes the heap's lock. Every platform's image has it. See `design/per-cpu-heap-cache.md`.
 heap-cache = ["dep:base-kernel-heap"]
+# Counts of what each CPU's cache does, by class, for tuning `heap-cache=`: shown at exit, and in the profiler's report; for measuring, as the profiler is.
+heap-statistics = ["heap-cache"]
 # A sampling profiler, of each CPU's cycles through its performance counter's interrupts, which threads take too: x86_64's non-maskable ones, and aarch64's above the priority mask threads then run behind (`profile`), for measuring; no platform needs it.
 profiler = []
 # Platforms: what an image for each needs, with IPv4, which their usual networks have, and the heap cache, which every image has by default, and nothing else.

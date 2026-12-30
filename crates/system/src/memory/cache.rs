@@ -16,12 +16,21 @@ use core::alloc::Layout;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
+/// What each CPU's cache counts: nothing, or, with `heap-statistics`, its CPU's `Cpu::heap_statistics`.
+#[cfg(not(feature = "heap-statistics"))]
+pub(crate) type Counts = ();
+#[cfg(feature = "heap-statistics")]
+pub(crate) type Counts = statistics::Counted;
+
 /// A CPU's cache.
-pub(crate) type FreeBlocks = Cache<HeapSource>;
+pub(crate) type FreeBlocks = Cache<HeapSource, Counts>;
 
 /// An empty cache, for a CPU's entry.
 pub(crate) fn free_blocks() -> FreeBlocks {
-    Cache::new(HeapSource, ())
+    #[cfg(not(feature = "heap-statistics"))]
+    return Cache::new(HeapSource, ());
+    #[cfg(feature = "heap-statistics")]
+    return Cache::new(HeapSource, statistics::Counted);
 }
 
 /// Which layouts the caches take: none until `configure` fixes it, and never changed since.
@@ -160,6 +169,10 @@ fn give_back(cpu: &Cpu, cache: &mut FreeBlocks) {
 #[inline]
 pub fn allocate(layout: Layout) -> *mut u8 {
     let Some(class) = limit().class(layout) else {
+        #[cfg(feature = "heap-statistics")]
+        if layout.size() != 0 {
+            with_cache(|cache| cache.bypassed(layout));
+        }
         return allocate_from_heap(layout);
     };
     match with_cache(|cache| cache.allocate(class, layout.size())) {
@@ -288,3 +301,69 @@ pub unsafe fn reallocate(pointer: *mut u8, layout: Layout, new_size: usize) -> *
     new
 }
 
+/// With `heap-statistics`: each CPU's counts, and their table.
+#[cfg(feature = "heap-statistics")]
+pub(crate) mod statistics {
+    use base_kernel_heap::SizeClass;
+    use base_kernel_heap::statistics::{Record, Report, Totals};
+    use core::alloc::Layout;
+
+    /// What each CPU's cache tells, counted in its CPU's `Cpu::heap_statistics`, beside the cache rather than in it, so that another CPU reads the counts without touching the cache.
+    pub(crate) struct Counted;
+
+    /// This CPU's counts. Only a CPU with its entry has a cache to count.
+    fn counts() -> &'static base_kernel_heap::statistics::Statistics {
+        &crate::cpu::current().heap_statistics
+    }
+
+    impl Record for Counted {
+        fn allocated(&mut self, class: SizeClass, requested: usize, hit: bool) {
+            counts().allocated(class, requested, hit);
+        }
+
+        fn freed(&mut self, class: SizeClass) {
+            counts().freed(class);
+        }
+
+        fn took(&mut self, class: SizeClass, blocks: usize) {
+            counts().took(class, blocks);
+        }
+
+        fn returned(&mut self, class: SizeClass, blocks: usize) {
+            counts().returned(class, blocks);
+        }
+
+        fn bypassed(&mut self, layout: Layout) {
+            counts().bypassed(layout);
+        }
+    }
+
+    fn totals() -> Totals {
+        Totals::of(crate::cpu::all().iter().map(|cpu| &cpu.heap_statistics))
+    }
+
+    /// Every CPU's counts, summed, as a table with a suggestion of the largest block to cache, each line beginning `heap:`, on the console, at exit.
+    pub(crate) fn print() {
+        let totals = totals();
+        crate::console::print_regardless(format_args!(
+            "{}",
+            Report {
+                totals: &totals,
+                limit: super::limit(),
+            }
+        ));
+    }
+
+    /// The same table, for the profiler's report.
+    #[cfg(feature = "profiler")]
+    pub(crate) fn text() -> alloc::string::String {
+        let totals = totals();
+        alloc::format!(
+            "{}",
+            Report {
+                totals: &totals,
+                limit: super::limit(),
+            }
+        )
+    }
+}

@@ -551,6 +551,8 @@ fn profile(request: &[u8]) -> (&'static str, String) {
             .collect();
         let _ = writeln!(body, "{} {count}", addresses.join(","));
     }
+    // With `heap-statistics`, the heap's caches' counts, which `bench/profile.py` shows as they are.
+    body.push_str(report.heap.as_deref().unwrap_or_default());
     ("200 OK", body)
 }
 

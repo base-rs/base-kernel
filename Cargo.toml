@@ -30,8 +30,9 @@ virtio-net = ["base-kernel-system/virtio-net"]
 virtio-modern = ["base-kernel-system/virtio-modern"]
 virtio-legacy = ["base-kernel-system/virtio-legacy"]
 gvnic = ["base-kernel-system/gvnic"]
-# Each CPU's cache of free memory blocks, which the kernel parameter `heap-cache=` tunes or turns off (see `base-kernel-system`).
+# Each CPU's cache of free memory blocks, which the kernel parameter `heap-cache=` tunes or turns off, and its counts, for tuning it (see `base-kernel-system`).
 heap-cache = ["base-kernel-system/heap-cache"]
+heap-statistics = ["base-kernel-system/heap-statistics"]
 # The sampling profiler (see `base-kernel-system`'s `profile`), which `examples/bench.rs` serves.
 profiler = ["base-kernel-system/profiler"]
 # Platforms, as `base-kernel-system` defines them.

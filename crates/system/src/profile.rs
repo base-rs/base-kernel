@@ -133,6 +133,8 @@ pub struct Report {
     pub dropped: Vec<u64>,
     pub stray: Vec<u64>,
     pub stacks: BTreeMap<Vec<u64>, u64>,
+    /// With `heap-statistics`, what the heap's caches have done since boot, as a table whose every line begins `heap:` (`memory::cache::statistics`).
+    pub heap: Option<alloc::string::String>,
 }
 
 /// End the profile being taken, and report it; each CPU's counter stops at its next overflow, or as its idle loop next passes. Fails if none is.
@@ -161,6 +163,10 @@ pub fn stop() -> Result<Report, &'static str> {
         dropped: Vec::new(),
         stray: Vec::new(),
         stacks: BTreeMap::new(),
+        #[cfg(feature = "heap-statistics")]
+        heap: Some(crate::memory::cache::statistics::text()),
+        #[cfg(not(feature = "heap-statistics"))]
+        heap: None,
     };
     for buffer in profiler.buffers.iter() {
         // A CPU that did not arm for this profile holds none of its samples.

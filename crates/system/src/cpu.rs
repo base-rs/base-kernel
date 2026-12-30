@@ -44,6 +44,9 @@ pub struct Cpu {
     /// Whether this CPU is using its cache, so that a debug build stops at a handler that allocates or frees meanwhile.
     #[cfg(all(feature = "heap-cache", debug_assertions))]
     pub(crate) heap_cache_entered: Cell<bool>,
+    /// What this CPU's cache has done, for tuning it; written by this CPU alone, and read by any, beside the cache (`memory::cache::statistics`).
+    #[cfg(feature = "heap-statistics")]
+    pub(crate) heap_statistics: base_kernel_heap::statistics::Statistics,
     /// The thread to wake, or handler to run, for each device vector.
     pub(crate) interrupt_threads:
         Mutex<[Option<crate::interrupt::Target>; crate::interrupt::DEVICE_VECTORS]>,
@@ -95,6 +98,8 @@ pub fn init(hardware_ids: Vec<u32>) {
                 heap_cache_reclaimed: AtomicBool::new(false),
                 #[cfg(all(feature = "heap-cache", debug_assertions))]
                 heap_cache_entered: Cell::new(false),
+                #[cfg(feature = "heap-statistics")]
+                heap_statistics: base_kernel_heap::statistics::Statistics::new(),
                 interrupt_threads: Mutex::new([const { None }; crate::interrupt::DEVICE_VECTORS]),
             })
             .collect()

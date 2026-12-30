@@ -40,6 +40,9 @@ pub fn exit(status: i32) -> ! {
         // Twice as long as the reporter may wait for the console, so as to outlast it.
         wait_until(2 * SOFT_OFF_WAIT, || REPORTED.load(Ordering::Acquire));
     } else {
+        // What the heap's caches did, for tuning them, before the status, which ends the output.
+        #[cfg(feature = "heap-statistics")]
+        crate::memory::cache::statistics::print();
         console::print_regardless(format_args!("base-kernel: exit status {status}\n"));
         report_exit(status);
         REPORTED.store(true, Ordering::Release);
