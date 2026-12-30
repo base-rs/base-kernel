@@ -47,6 +47,10 @@ fn steers_frames_to_the_shards_that_handle_them() {
     assert_eq!(stack.steer(&datagram), Steering::Shard(0));
     assert_eq!(first.steer(&datagram), Steering::Here);
     assert_eq!(stack.steer(&echo_request(OUR_ADDRESS)), Steering::Here);
+    // As do refusals of their datagrams.
+    let refusal = super::connected_udp::refusal_frame(ours(53), peer(9));
+    assert_eq!(stack.steer(&refusal), Steering::Shard(0));
+    assert_eq!(first.steer(&refusal), Steering::Here);
     // What the shard cannot read, it drops itself.
     let mut other = datagram.clone();
     other[12..14].copy_from_slice(&0x86DDu16.to_be_bytes());

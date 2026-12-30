@@ -649,3 +649,55 @@ fn steers_ipv6_transport_to_its_shards() {
 }
 
 mod dhcpv6;
+
+/// A frame from the peer on the prefix refusing, by ICMPv6, the datagram from `local` to `peer`.
+fn refusal6(local: SocketAddr, peer: SocketAddr) -> Vec<u8> {
+    let (IpAddr::V6(from), IpAddr::V6(to)) = (local.ip(), peer.ip()) else {
+        panic!("IPv6 addresses");
+    };
+    let mut message = vec![0; 8 + ipv6::HEADER_LENGTH];
+    message[..2].copy_from_slice(&icmpv6::PORT_UNREACHABLE);
+    ipv6::Header {
+        payload_length: udp::HEADER_LENGTH,
+        next: ipv6::NEXT_UDP,
+        hop_limit: 64,
+        source: from,
+        destination: to,
+    }
+    .write(&mut message[8..]);
+    message.extend_from_slice(&local.port().to_be_bytes());
+    message.extend_from_slice(&peer.port().to_be_bytes());
+    message.extend_from_slice(&[0, 8, 0, 0]);
+    let sum = ipv6::checksum(PEER_GLOBAL, GLOBAL, ipv6::NEXT_ICMP, &message);
+    message[2..4].copy_from_slice(&sum.to_be_bytes());
+    frame6(PEER_GLOBAL, GLOBAL, ipv6::NEXT_ICMP, &message)
+}
+
+#[test]
+fn hears_refusals_by_icmpv6_on_the_connected_socket() {
+    let (mut stack, now) = routed();
+    let mut frames = Frames::default();
+    let (ours, peer) = (at(GLOBAL, 7), at(PEER_GLOBAL, 9));
+    let socket = stack.open_udp();
+    stack.bind_udp(socket, ours).unwrap();
+    stack.connect_udp(socket, peer).unwrap();
+    let (_, waker) = waker();
+    assert_eq!(stack.poll_receive(socket, &waker), Ok(None));
+    let mut wakers = Vec::new();
+    // Of a datagram from an address not the one it came to: not heard.
+    let elsewhere = refusal6(at(LINK_LOCAL, 7), peer);
+    stack.receive(&elsewhere, now, &mut frames, &mut wakers);
+    assert!(wakers.is_empty());
+    let refusal = refusal6(ours, peer);
+    stack.receive(&refusal, now, &mut frames, &mut wakers);
+    assert_eq!(wakers.len(), 1);
+    assert_eq!(
+        stack.poll_receive(socket, &waker),
+        Err(Error::ConnectionRefused)
+    );
+    assert!(frames.sent.is_empty(), "a refusal is not answered");
+    // Steered to the first shard, whose UDP sockets it concerns.
+    stack.set_shard(1, 4);
+    assert_eq!(stack.steer(&refusal), Steering::Shard(0));
+    assert_eq!(stack.steer(&elsewhere), Steering::Shard(0));
+}

@@ -358,6 +358,12 @@ impl Stack {
                 );
             }
             Message::EchoRequest(_) => {}
+            // A peer's refusal of a datagram this host sent it, which only a socket connected to the peer hears of.
+            Message::PortUnreachable { local, peer } => {
+                if *local.ip() == header.destination {
+                    wakers.extend(self.sockets.refuse(local.into(), peer.into()));
+                }
+            }
             Message::NeighborSolicitation {
                 target,
                 source_link,

@@ -216,6 +216,13 @@ impl Stack {
         let payload = &packet[header.header_length..header.total_length];
         match header.protocol {
             ipv4::PROTOCOL_ICMP if !broadcast => {
+                // A peer's refusal of a datagram this host sent it, which only a socket connected to the peer hears of.
+                if let Some((local, peer)) = icmp::port_unreachable(payload) {
+                    if *local.ip() == ip(header.destination) {
+                        wakers.extend(self.sockets.refuse(local.into(), peer.into()));
+                    }
+                    return;
+                }
                 sink.send(|frame| {
                     let start = ethernet::HEADER_LENGTH + ipv4::MINIMUM_HEADER_LENGTH;
                     let length = icmp::echo_reply(payload, &mut frame[start..])?;

@@ -331,3 +331,39 @@ fn reads_router_advertisements() {
         None
     );
 }
+
+/// A port unreachable message from `ROUTER` to `HOST`, quoting a UDP datagram from `HOST` port 5000 to `ROUTER` port 53, with `change` applied to the quoted packet.
+fn refusal(change: impl FnOnce(&mut Vec<u8>)) -> Option<Message<'static>> {
+    let mut quoted = vec![0; ipv6::HEADER_LENGTH];
+    ipv6::Header {
+        payload_length: udp::HEADER_LENGTH,
+        next: ipv6::NEXT_UDP,
+        hop_limit: 64,
+        source: HOST,
+        destination: ROUTER,
+    }
+    .write(&mut quoted);
+    quoted.extend_from_slice(&[0x13, 0x88, 0, 53, 0, 8, 0, 0]);
+    change(&mut quoted);
+    let mut message = vec![PORT_UNREACHABLE[0], PORT_UNREACHABLE[1], 0, 0, 0, 0, 0, 0];
+    message.extend_from_slice(&quoted);
+    parse_from(ROUTER, HOST, 64, message)
+}
+
+#[test]
+fn reads_the_datagram_a_closed_port_refused() {
+    assert_eq!(
+        refusal(|_| {}),
+        Some(Message::PortUnreachable {
+            local: SocketAddrV6::new(HOST, 5000, 0, 0),
+            peer: SocketAddrV6::new(ROUTER, 53, 0, 0),
+        })
+    );
+    // Quoting a TCP segment, something not IPv6, or too little to hold the UDP header.
+    assert_eq!(refusal(|quoted| quoted[6] = ipv6::NEXT_TCP), None);
+    assert_eq!(refusal(|quoted| quoted[0] = 0x45), None);
+    assert_eq!(
+        refusal(|quoted| quoted.truncate(ipv6::HEADER_LENGTH + 4)),
+        None
+    );
+}

@@ -442,6 +442,18 @@ impl Stack {
             };
         match protocol {
             crate::ipv4::PROTOCOL_UDP if self.shard != 0 => Steering::Shard(0),
+            // Refusals, which concern UDP's sockets, all of which are the first shard's.
+            #[cfg(feature = "ipv4")]
+            crate::ipv4::PROTOCOL_ICMP
+                if self.shard != 0 && segment.starts_with(&crate::icmp::PORT_UNREACHABLE) =>
+            {
+                Steering::Shard(0)
+            }
+            crate::ipv6::NEXT_ICMP
+                if self.shard != 0 && segment.starts_with(&crate::icmpv6::PORT_UNREACHABLE) =>
+            {
+                Steering::Shard(0)
+            }
             crate::ipv4::PROTOCOL_TCP => {
                 let Some(segment) = segment.first_chunk::<{ tcp::header::HEADER_LENGTH }>() else {
                     return Steering::Here;
@@ -503,6 +515,34 @@ impl Stack {
         self.sockets.local_address(id)
     }
 
+    /// Connect a UDP socket to `peer`, binding it first, as `send_udp` would, if it is unbound: it then receives only `peer`'s datagrams, sends without a destination go there, and a refusal from `peer`'s closed port fails its next receive that finds nothing queued (`UdpSockets::refuse`). The unspecified address is taken to mean this host, as in `send_udp`.
+    pub fn connect_udp(&mut self, id: SocketId, peer: SocketAddr) -> Result<(), Error> {
+        if peer.port() == 0 {
+            return Err(Error::InvalidDestination);
+        }
+        let peer = SocketAddr::new(here(peer.ip()), peer.port());
+        let local = match self.sockets.local_address(id)? {
+            Some(local) => local,
+            None => self
+                .sockets
+                .bind(id, SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0))?,
+        };
+        if !address::reaches(local.ip(), peer.ip()) {
+            return Err(Error::Unreachable);
+        }
+        self.sockets.connect(id, peer)
+    }
+
+    /// The peer a UDP socket is connected to, if any.
+    pub fn udp_peer_address(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
+        self.sockets.peer_address(id)
+    }
+
+    /// Shut down a connected UDP socket's reads, writes or both (see `UdpSockets::shutdown`), returning the wakers of its readers when its reads are shut down.
+    pub fn shutdown_udp(&mut self, id: SocketId, how: tcp::Shutdown) -> Result<Vec<Waker>, Error> {
+        self.sockets.shutdown(id, how)
+    }
+
     /// The socket's next datagram, or `None` after registering `waker` for its arrival.
     pub fn poll_receive(
         &mut self,
@@ -533,7 +573,7 @@ impl Stack {
         wakers
     }
 
-    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, binding the socket to an ephemeral port on IPv6's wildcard, which reaches both families, first if it is unbound. Destinations on this host, including the unspecified address of either family, are delivered at once, adding their readers' wakers to `wakers`. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
+    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, binding the socket to an ephemeral port on IPv6's wildcard, which reaches both families, first if it is unbound; `BrokenPipe` once its writes are shut down. Destinations on this host, including the unspecified address of either family, are delivered at once, adding their readers' wakers to `wakers`; one that no socket receives refuses it, as its port is closed, which a sender connected there learns (`UdpSockets::refuse`), its readers' wakers added too. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
     #[allow(clippy::too_many_arguments)]
     pub fn send_udp(
         &mut self,
@@ -553,7 +593,7 @@ impl Stack {
             return Err(Error::InvalidDestination);
         }
         let destination = SocketAddr::new(here(destination.ip()), destination.port());
-        let local = match self.sockets.local_address(id)? {
+        let local = match self.sockets.sending_address(id)? {
             Some(local) => local,
             None => self
                 .sockets
@@ -568,13 +608,20 @@ impl Stack {
             } else {
                 local.ip()
             };
+            let source = SocketAddr::new(source, local.port());
             let datagram = Datagram {
-                source: SocketAddr::new(source, local.port()),
+                source,
                 payload: payload.concat(),
             };
             match self.sockets.deliver(destination, datagram) {
                 Some(woken) => wakers.extend(woken),
-                None => self.dropped += 1,
+                None => {
+                    self.dropped += 1;
+                    // Where ICMP would say so, over loopback on Linux: the port is closed, rather than full or shut.
+                    if !self.sockets.receives(destination, source) {
+                        wakers.extend(self.sockets.refuse(source, destination));
+                    }
+                }
             }
             return Ok(length);
         }

@@ -3,7 +3,7 @@
 
 //! Packet readers and writers over the kernel's UDP sockets.
 //!
-//! A receive registers its task's waker with the socket while the socket's queue is empty, and copies from the queued datagram once one arrives, consuming it unless peeking; an owned read waits for a datagram before it takes a buffer from its pool, so an idle reader holds none. A send completes at once: the stack queues the frame on the device, or delivers to a socket on this host.
+//! A receive registers its task's waker with the socket while the socket's queue is empty, and copies from the queued datagram once one arrives, consuming it unless peeking; an owned read waits for a datagram before it takes a buffer from its pool, so an idle reader holds none. Once the socket's reads are shut down, a receive that finds the queue empty completes closed, and one on a connected socket whose peer's port refused a datagram fails with `ConnectionRefused` (see `base_kernel_net`'s UDP sockets). A send completes at once: the stack queues the frame on the device, or delivers to a socket on this host; without a destination, it goes to the socket's peer.
 
 use super::socket::{KernelSocket, inward, io_error, outward, unspecified};
 use super::{Core, KernelSelector, NameResolver};
@@ -33,6 +33,14 @@ fn scatter<'a>(source: &[u8], ranges: impl Iterator<Item = &'a mut [u8]>) -> usi
         copied += count;
     }
     copied
+}
+
+/// The result of a receive once the socket's reads are shut down: zero bytes, `closed`, and nothing else.
+fn shut_down() -> SocketReceiveResult {
+    SocketReceiveResult {
+        closed: true,
+        ..SocketReceiveResult::default()
+    }
 }
 
 /// The result of receiving `datagram` into `bytes` of `capacity`.
@@ -72,12 +80,12 @@ pub struct KernelPacketReader<'scheduler> {
 }
 
 impl KernelPacketReader<'_> {
-    /// Wait for the socket's next datagram, then return what `take` makes of it, consuming the datagram if `take` says to.
+    /// Wait for the socket's next datagram, then return what `take` makes of it, consuming the datagram if `take` says to; or `None` once the socket's reads are shut down and nothing queued is left.
     async fn receive<T>(
         &mut self,
         cancellation: &Cancellation,
         mut take: impl FnMut(&Datagram) -> (T, bool),
-    ) -> OperationResult<T> {
+    ) -> OperationResult<Option<T>> {
         cancellation.check()?;
         if self.closed {
             return Err(closed_error().into());
@@ -102,7 +110,7 @@ impl KernelPacketReader<'_> {
                             let _ = stack.take_received(id);
                         }
                         waiting.waker = None;
-                        return Poll::Ready(Ok(value));
+                        return Poll::Ready(Ok(Some(value)));
                     }
                     Ok(None) => {
                         // `close` marks the selector closed before taking the lock to wake waiting receives: a close that came after the check above, but before this registration, took the waiters without this one, so look again while holding the lock.
@@ -111,6 +119,10 @@ impl KernelPacketReader<'_> {
                             return Poll::Ready(Err(error.into()));
                         }
                         waiting.waker = Some(context.waker().clone());
+                    }
+                    Err(base_kernel_net::Error::ReadShutDown) => {
+                        waiting.waker = None;
+                        return Poll::Ready(Ok(None));
                     }
                     Err(error) => {
                         waiting.waker = None;
@@ -151,7 +163,9 @@ impl SocketPacketReader for KernelPacketReader<'_> {
         };
         loop {
             // Wait for a datagram first, so that a waiting reader holds no buffer from the shared pool.
-            self.receive(cancellation, |_| ((), false)).await?;
+            if self.receive(cancellation, |_| ((), false)).await?.is_none() {
+                return Ok(None);
+            }
             let mut buffer = match pool.try_acquire() {
                 Some(buffer) => buffer,
                 None => pool.acquire(cancellation).await?,
@@ -180,11 +194,11 @@ impl SocketPacketReader for KernelPacketReader<'_> {
     ) -> OperationResult<SocketReceiveResult> {
         let capacity = buffer.len();
         let ipv6 = self.ipv6;
-        self.receive(cancellation, |datagram| {
+        let received = self.receive(cancellation, |datagram| {
             let bytes = scatter(&datagram.payload, std::iter::once(&mut *buffer));
             (result(datagram, bytes, capacity, ipv6), true)
-        })
-        .await
+        });
+        Ok(received.await?.unwrap_or_else(shut_down))
     }
 
     async fn read_vectored(
@@ -204,14 +218,14 @@ impl SocketPacketReader for KernelPacketReader<'_> {
     ) -> OperationResult<SocketReceiveResult> {
         let capacity = buffers.iter().map(|buffer| buffer.len()).sum();
         let ipv6 = self.ipv6;
-        self.receive(cancellation, |datagram| {
+        let received = self.receive(cancellation, |datagram| {
             let bytes = scatter(
                 &datagram.payload,
                 buffers.iter_mut().map(|buffer| &mut **buffer),
             );
             (result(datagram, bytes, capacity, ipv6), !flags.peek)
-        })
-        .await
+        });
+        Ok(received.await?.unwrap_or_else(shut_down))
     }
 
     async fn read_owned_vectored<Buffers: IoBufSequenceMut>(
@@ -235,7 +249,8 @@ impl SocketPacketReader for KernelPacketReader<'_> {
                 }
                 (result(datagram, bytes, capacity, ipv6), !flags.peek)
             })
-            .await;
+            .await
+            .map(|received| received.unwrap_or_else(shut_down));
         (received, buffers)
     }
 
@@ -255,7 +270,7 @@ pub struct KernelPacketWriter<'scheduler> {
 }
 
 impl KernelPacketWriter<'_> {
-    /// Send the pieces that `pieces` gives as one datagram to `address`, waiting for room while the device's transmit queue is full.
+    /// Send the pieces that `pieces` gives as one datagram to `address`, or else to the socket's peer, waiting for room while the device's transmit queue is full.
     async fn transmit<'a>(
         &mut self,
         pieces: impl Fn() -> Vec<&'a [u8]>,
@@ -267,13 +282,19 @@ impl KernelPacketWriter<'_> {
         if self.closed {
             return Err(closed_error().into());
         }
-        let address = address.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a destination address is required: base-kernel's UDP sockets are never connected",
-            )
-        })?;
-        let destination = inward(self.ipv6, address)?;
+        let destination = match address {
+            Some(address) => inward(self.ipv6, address)?,
+            None => network::with(network::UDP, |network| {
+                network.stack().udp_peer_address(self.id)
+            })
+            .map_err(io_error)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a destination address is required for a socket that is not connected",
+                )
+            })?,
+        };
         let ipv6 = self.ipv6;
         let selector = self.selector;
         let id = self.id;

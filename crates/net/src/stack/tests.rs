@@ -24,6 +24,8 @@ mod batching;
 #[cfg(feature = "ipv4")]
 mod checksums;
 #[cfg(feature = "ipv4")]
+mod connected_udp;
+#[cfg(feature = "ipv4")]
 mod dhcp;
 mod ipv6;
 #[cfg(feature = "ipv4")]
@@ -891,6 +893,10 @@ fn reports_exhausted_ports_when_binding_a_sender() {
         &mut Vec::new(),
     );
     assert_eq!(result, Err(Error::PortsExhausted));
+    assert_eq!(
+        stack.connect_udp(sender, loopback(7)),
+        Err(Error::PortsExhausted)
+    );
 }
 
 #[cfg(feature = "ipv4")]
