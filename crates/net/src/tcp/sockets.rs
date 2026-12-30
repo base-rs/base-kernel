@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! TCP sockets: binding, listening and accepting, connecting, and the connections they own, found by their addresses when segments arrive.
@@ -7,7 +8,7 @@
 
 use super::connection::Connection;
 use super::send_queue::{Chunk, Fragment, release_held};
-use super::{Flags, Header, Sequence};
+use super::{Flags, FlowKey, Header, Sequence};
 use crate::Error;
 use crate::address;
 use crate::siphash::siphash;
@@ -302,6 +303,8 @@ pub struct TcpSockets {
     random: u64,
     /// The ephemeral ports this table chooses from: those whose remainder divided by the second is the first (see `set_partition`).
     partition: (u16, u16),
+    /// The key that maps connections to shards, if they are not mapped by their local ports (see `set_flow_key`).
+    flow_key: Option<FlowKey>,
     /// The most one emitted segment carries over a route with smaller segments, over IPv4 and over IPv6 (see `set_burst`).
     burst: [usize; 2],
     /// The segment sizes the device cuts bursts into, if it limits them (see `set_burst_sizes`).
@@ -483,6 +486,19 @@ impl TcpSockets {
         self.partition = (index, count);
     }
 
+    /// Map connections to shards by `key` instead of by their local ports. Connecting then chooses an ephemeral port that maps the connection to this table's own shard.
+    pub fn set_flow_key(&mut self, key: FlowKey) {
+        self.flow_key = Some(key);
+    }
+
+    /// The shard that the flow key maps the connection between `local` and `remote` to, or `None` without a key.
+    pub fn owner(&self, local: SocketAddr, remote: SocketAddr) -> Option<usize> {
+        let count = usize::from(self.partition.1);
+        self.flow_key
+            .as_ref()
+            .map(|key| key.shard(local, remote, count))
+    }
+
     pub fn open(&mut self) -> SocketId {
         let index = self.free.pop().unwrap_or_else(|| {
             self.slots.push(Slot::default());
@@ -549,8 +565,11 @@ impl TcpSockets {
         (0..count)
             .map(|step| EPHEMERAL_PORTS.start() + ((offset + step) % count) as u16)
             .find(|&port| {
-                port % modulus.max(1) == index
-                    && self.port_is_free(address, port)
+                let owner = connection
+                    .and_then(|(source, remote)| self.owner(SocketAddr::new(source, port), remote));
+                owner.map_or(port % modulus.max(1) == index, |owner| {
+                    owner == usize::from(index)
+                }) && self.port_is_free(address, port)
                     && match connection {
                         Some((source, remote)) => !self
                             .connections
@@ -706,6 +725,13 @@ impl TcpSockets {
         );
         if self.connections.contains(&(local, remote)) {
             return Err(Error::AddressInUse);
+        }
+        // The peer's replies would go to the shard that owns the connection.
+        if self
+            .owner(local, remote)
+            .is_some_and(|owner| owner != usize::from(self.partition.0))
+        {
+            return Err(Error::AddressNotAvailable);
         }
         let initial = self.initial_sequence(local, remote, now);
         let offset = self.timestamp_offset(local, remote);

@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 // Most of these tests are of IPv4; without it, only the helpers that IPv6's tests share remain.
@@ -268,6 +269,13 @@ fn sent_arp(frame: &[u8]) -> arp::Packet {
     let header = ethernet::Header::parse(frame).unwrap();
     assert_eq!((header.source, header.kind), (OURS, ethernet::TYPE_ARP));
     arp::Packet::parse(&frame[ethernet::HEADER_LENGTH..]).unwrap()
+}
+
+/// A key that gives connections to shards.
+fn flow_key() -> crate::tcp::FlowKey {
+    crate::tcp::FlowKey::new(core::array::from_fn(|index| {
+        (index as u8).wrapping_mul(0x9D)
+    }))
 }
 
 #[cfg(feature = "ipv4")]
