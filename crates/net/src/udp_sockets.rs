@@ -3,7 +3,7 @@
 
 //! The UDP socket table: bindings, peers, receive queues, and the wakers of readers waiting on them.
 //!
-//! A connected socket receives only its peer's datagrams, and learns of the peer's port being closed, as ICMP or this host's own delivery reports it (`refuse`), from its next receive that finds its queue empty, as Linux's connected sockets do. A socket whose reads are shut down delivers what was queued, then completes every receive as shut down; arrivals after the shutdown are dropped. One whose writes are shut down sends nothing more (`sending_address`).
+//! A connected socket receives only its peer's datagrams, at the address it sends to the peer from, and learns of the peer's port being closed, as ICMP or this host's own delivery reports it (`refuse`), from its next receive, before any datagram already queued, as Linux's connected sockets do (`sock_error` in `__skb_recv_udp`). A socket whose reads are shut down delivers what was queued, then completes every receive as shut down: arrivals after the shutdown are dropped, and refusals, whether before it or after, are never reported. One whose writes are shut down sends nothing more (`sending_address`). A connected socket stays connected, though it may connect again to another peer: the API has no way to disconnect one, as `connect` to `AF_UNSPEC` does on Linux.
 //!
 //! Wakers are returned to the caller rather than woken here, so that the caller can wake them after releasing whatever lock guards the table.
 
@@ -39,9 +39,11 @@ pub struct Datagram {
 
 #[derive(Debug, Default)]
 struct Socket {
+    /// The address it is bound to.
     local: Option<SocketAddr>,
-    /// The peer it is connected to, whose datagrams alone it receives.
+    /// The peer it is connected to, whose datagrams alone it receives; and, for a socket bound to a wildcard, the address it sends to the peer from, and receives at.
     peer: Option<SocketAddr>,
+    source: Option<IpAddr>,
     queue: VecDeque<Datagram>,
     queued: usize,
     waiters: Vec<Waker>,
@@ -50,6 +52,14 @@ struct Socket {
     write_shut: bool,
     /// Whether the peer refused a datagram, its port being closed, which the next receive that finds the queue empty reports.
     refused: bool,
+}
+
+impl Socket {
+    /// Its own address, as it sends and receives: the one it is bound to, or, connected, the address it sends to the peer from.
+    fn address(&self) -> Option<SocketAddr> {
+        self.local
+            .map(|local| SocketAddr::new(self.source.unwrap_or(local.ip()), local.port()))
+    }
 }
 
 #[derive(Debug)]
@@ -122,7 +132,13 @@ impl UdpSockets {
         Ok(socket.waiters)
     }
 
+    /// The socket's own address, as it sends and receives (see `connect`).
     pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
+        Ok(self.socket(id)?.address())
+    }
+
+    /// The address the socket is bound to, which for a wildcard binding stays the wildcard once it is connected.
+    pub fn binding(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
         Ok(self.socket(id)?.local)
     }
 
@@ -192,7 +208,7 @@ impl UdpSockets {
                     .socket
                     .as_ref()
                     .expect("`by_port` lists only open sockets");
-                let local = socket.local.expect("`by_port` lists bound sockets");
+                let local = socket.address().expect("`by_port` lists bound sockets");
                 (address::covers(local.ip(), destination.ip())
                     && socket.peer.is_none_or(|peer| peer == source))
                 .then(|| (address::closeness(local.ip(), destination.ip()), index))
@@ -223,17 +239,17 @@ impl UdpSockets {
         Some(core::mem::take(&mut socket.waiters))
     }
 
-    /// The next queued datagram, or, when there is none: the peer's refusal, once, as `ConnectionRefused`; `ReadShutDown` once the socket's reads are shut down; or else `None` after registering `waker` to be woken when one arrives, the peer refuses, the reads are shut down, or the socket closes.
+    /// The peer's refusal, once, as `ConnectionRefused`, before anything queued; or the next queued datagram; or, when there is none: `ReadShutDown` once the socket's reads are shut down; or else `None` after registering `waker` to be woken when one arrives, the peer refuses, the reads are shut down, or the socket closes.
     pub fn poll_receive(
         &mut self,
         id: SocketId,
         waker: &Waker,
     ) -> Result<Option<&Datagram>, Error> {
         let socket = self.socket_mut(id)?;
+        if core::mem::take(&mut socket.refused) {
+            return Err(Error::ConnectionRefused);
+        }
         if socket.queue.is_empty() {
-            if core::mem::take(&mut socket.refused) {
-                return Err(Error::ConnectionRefused);
-            }
             if socket.read_shut {
                 return Err(Error::ReadShutDown);
             }
@@ -271,10 +287,16 @@ impl UdpSockets {
         self.random = seed;
     }
 
-    /// Connect the bound socket to `peer`, whose datagrams alone it then receives, and to which sends without a destination go; again, to another peer. A refusal not yet reported is forgotten.
-    pub fn connect(&mut self, id: SocketId, peer: SocketAddr) -> Result<(), Error> {
+    /// Connect the bound socket to `peer`, whose datagrams alone it then receives, and to which sends without a destination go; again, to another peer. A socket bound to a wildcard sends to the peer from `source`, and receives at it, its local address then (as `connect` sets the source on Linux). A refusal not yet reported is forgotten.
+    pub fn connect(
+        &mut self,
+        id: SocketId,
+        peer: SocketAddr,
+        source: Option<IpAddr>,
+    ) -> Result<(), Error> {
         let socket = self.socket_mut(id)?;
         socket.peer = Some(peer);
+        socket.source = source;
         socket.refused = false;
         Ok(())
     }
@@ -299,7 +321,9 @@ impl UdpSockets {
         if !read {
             return Ok(Vec::new());
         }
+        // Every receive after it completes as shut down, as the scheduler's `SocketReceiveResult::closed` says, so that a refusal not yet reported is not.
         socket.read_shut = true;
+        socket.refused = false;
         Ok(core::mem::take(&mut socket.waiters))
     }
 
@@ -309,10 +333,10 @@ impl UdpSockets {
         if socket.write_shut {
             return Err(Error::BrokenPipe);
         }
-        Ok(socket.local)
+        Ok(socket.address())
     }
 
-    /// Record that `peer` refused a datagram from `local`, its port being closed, on the socket bound to `local` that is connected to `peer`, if there is one, returning the wakers of its waiting readers, so that its next receive that finds its queue empty fails with `ConnectionRefused`. Unconnected sockets learn nothing of it, as on Linux.
+    /// Record that `peer` refused a datagram from `local`, its port being closed, on the socket at `local` that is connected to `peer`, if there is one and its reads are not shut down, returning the wakers of its waiting readers, so that its next receive fails with `ConnectionRefused`. Unconnected sockets learn nothing of it, as on Linux.
     pub fn refuse(&mut self, local: SocketAddr, peer: SocketAddr) -> Vec<Waker> {
         let Some(indices) = self.by_port.get(&local.port()) else {
             return Vec::new();
@@ -322,8 +346,10 @@ impl UdpSockets {
                 .socket
                 .as_ref()
                 .expect("`by_port` lists only open sockets");
-            let bound = socket.local.expect("`by_port` lists bound sockets");
-            socket.peer == Some(peer) && address::covers(bound.ip(), local.ip())
+            let bound = socket.address().expect("`by_port` lists bound sockets");
+            socket.peer == Some(peer)
+                && !socket.read_shut
+                && address::covers(bound.ip(), local.ip())
         });
         let Some(index) = found else {
             return Vec::new();
@@ -482,7 +508,7 @@ mod tests {
         assert_eq!(sockets.local_address(first), Err(Error::InvalidSocket));
         assert_eq!(sockets.close(first).err(), Some(Error::InvalidSocket));
         assert_eq!(
-            sockets.connect(first, address([10, 0, 0, 1], 9)),
+            sockets.connect(first, address([10, 0, 0, 1], 9), None),
             Err(Error::InvalidSocket)
         );
         assert_eq!(sockets.take_received(first), Err(Error::InvalidSocket));

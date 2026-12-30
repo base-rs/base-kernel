@@ -139,7 +139,7 @@ fn sends_and_receives_udp_over_ipv6() {
     // Answered: held while the peer is asked for, from this host's address in the prefix, and sent when it answers, with its checksum.
     let sent = stack.send_udp(
         socket,
-        at(PEER_GLOBAL, 9),
+        Some(at(PEER_GLOBAL, 9)),
         &[b"reply"],
         false,
         now,
@@ -172,7 +172,7 @@ fn sends_and_receives_udp_over_ipv6() {
     stack
         .send_udp(
             socket,
-            at(PEER_GLOBAL, 9),
+            Some(at(PEER_GLOBAL, 9)),
             &[b"again"],
             false,
             now,
@@ -186,7 +186,7 @@ fn sends_and_receives_udp_over_ipv6() {
     stack
         .send_udp(
             socket,
-            at(REMOTE, 53),
+            Some(at(REMOTE, 53)),
             &[b"far"],
             false,
             now,
@@ -197,7 +197,7 @@ fn sends_and_receives_udp_over_ipv6() {
     stack
         .send_udp(
             socket,
-            at(ipv6::ALL_NODES, 9),
+            Some(at(ipv6::ALL_NODES, 9)),
             &[b"all"],
             false,
             now,
@@ -214,7 +214,7 @@ fn sends_and_receives_udp_over_ipv6() {
     assert_eq!(
         stack.send_udp(
             socket,
-            at(REMOTE, 53),
+            Some(at(REMOTE, 53)),
             &[b"far"],
             true,
             now,
@@ -226,7 +226,7 @@ fn sends_and_receives_udp_over_ipv6() {
     assert_eq!(
         stack.send_udp(
             socket,
-            at(PEER_GLOBAL, 9),
+            Some(at(PEER_GLOBAL, 9)),
             &[b"near"],
             true,
             now,
@@ -240,7 +240,7 @@ fn sends_and_receives_udp_over_ipv6() {
     assert_eq!(
         stack.send_udp(
             socket,
-            at(REMOTE, 53),
+            Some(at(REMOTE, 53)),
             &[&largest],
             false,
             now,
@@ -252,7 +252,7 @@ fn sends_and_receives_udp_over_ipv6() {
     assert_eq!(
         stack.send_udp(
             socket,
-            at(REMOTE, 53),
+            Some(at(REMOTE, 53)),
             &[&largest, b"x"],
             false,
             now,
@@ -269,7 +269,7 @@ fn sends_and_receives_udp_over_ipv6() {
     assert_eq!(
         stack.send_udp(
             socket,
-            at(REMOTE, 53),
+            Some(at(REMOTE, 53)),
             &[b"far"],
             false,
             now,
@@ -333,7 +333,7 @@ fn sends_udp_to_itself_over_ipv6_and_keeps_families_apart() {
         stack
             .send_udp(
                 sender,
-                at(destination, 7),
+                Some(at(destination, 7)),
                 &[b"here"],
                 false,
                 0,
@@ -355,7 +355,7 @@ fn sends_udp_to_itself_over_ipv6_and_keeps_families_apart() {
         stack
             .send_udp(
                 sender,
-                loopback(7),
+                Some(loopback(7)),
                 &[b"four"],
                 false,
                 0,
@@ -372,7 +372,7 @@ fn sends_udp_to_itself_over_ipv6_and_keeps_families_apart() {
         assert_eq!(
             stack.send_udp(
                 ipv4,
-                at(Ipv6Addr::LOCALHOST, 7),
+                Some(at(Ipv6Addr::LOCALHOST, 7)),
                 &[b"x"],
                 false,
                 0,
@@ -388,7 +388,7 @@ fn sends_udp_to_itself_over_ipv6_and_keeps_families_apart() {
     assert_eq!(
         stack.send_udp(
             local,
-            at(REMOTE, 7),
+            Some(at(REMOTE, 7)),
             &[b"x"],
             false,
             0,
@@ -400,7 +400,7 @@ fn sends_udp_to_itself_over_ipv6_and_keeps_families_apart() {
     assert_eq!(
         stack.send_udp(
             sender,
-            at(REMOTE, 7),
+            Some(at(REMOTE, 7)),
             &[b"x"],
             false,
             0,
@@ -415,7 +415,7 @@ fn sends_udp_to_itself_over_ipv6_and_keeps_families_apart() {
     assert_eq!(
         stack.send_udp(
             socket,
-            at(REMOTE, 7),
+            Some(at(REMOTE, 7)),
             &[b"x"],
             false,
             now,
@@ -687,6 +687,17 @@ fn hears_refusals_by_icmpv6_on_the_connected_socket() {
     // Of a datagram from an address not the one it came to: not heard.
     let elsewhere = refusal6(at(LINK_LOCAL, 7), peer);
     stack.receive(&elsewhere, now, &mut frames, &mut wakers);
+    // Nor from a host other than the datagram's destination, such as a router on the way, though Linux hears it.
+    let remote = stack.open_udp();
+    stack.bind_udp(remote, at(GLOBAL, 8)).unwrap();
+    stack.connect_udp(remote, at(REMOTE, 9)).unwrap();
+    assert_eq!(stack.poll_receive(remote, &waker), Ok(None));
+    stack.receive(
+        &refusal6(at(GLOBAL, 8), at(REMOTE, 9)),
+        now,
+        &mut frames,
+        &mut wakers,
+    );
     assert!(wakers.is_empty());
     let refusal = refusal6(ours, peer);
     stack.receive(&refusal, now, &mut frames, &mut wakers);

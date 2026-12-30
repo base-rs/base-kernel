@@ -917,7 +917,7 @@ impl Shard {
     pub fn send_udp(
         &mut self,
         id: base_kernel_net::SocketId,
-        destination: core::net::SocketAddr,
+        destination: Option<core::net::SocketAddr>,
         payload: &[&[u8]],
         dont_route: bool,
         wakers: &mut Vec<Waker>,

@@ -179,7 +179,7 @@ fn reaches_only_broadcast_until_it_has_an_address() {
     assert_eq!(
         stack.send_udp(
             socket,
-            socket_address(SERVER, 7),
+            Some(socket_address(SERVER, 7)),
             &[b"x"],
             false,
             0,
@@ -210,7 +210,7 @@ fn reaches_only_broadcast_until_it_has_an_address() {
     assert_eq!(
         stack.send_udp(
             socket,
-            socket_address(Address::BROADCAST, 7),
+            Some(socket_address(Address::BROADCAST, 7)),
             &[b"x"],
             false,
             0,
@@ -348,7 +348,7 @@ fn sends_within_the_leases_mtu() {
     let mut send = |length: usize| {
         stack.send_udp(
             sender,
-            socket_address(peer, 7),
+            Some(socket_address(peer, 7)),
             &[&vec![0; length]],
             false,
             0,

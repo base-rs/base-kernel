@@ -515,13 +515,13 @@ impl Stack {
         self.sockets.local_address(id)
     }
 
-    /// Connect a UDP socket to `peer`, binding it first, as `send_udp` would, if it is unbound: it then receives only `peer`'s datagrams, sends without a destination go there, and a refusal from `peer`'s closed port fails its next receive that finds nothing queued (`UdpSockets::refuse`). The unspecified address is taken to mean this host, as in `send_udp`.
+    /// Connect a UDP socket to `peer`, binding it first, as `send_udp` would, if it is unbound: it then receives only `peer`'s datagrams, sends without a destination go there, and a refusal from `peer`'s closed port fails its next receive (`UdpSockets::refuse`). The unspecified address is taken to mean this host, as in `send_udp`. A socket bound to a wildcard takes the address `send_udp` would send to the peer from as its own, which `local_address` then reports, as Linux's `connect` does: the peer's, on this host, or else the route's (`route_source`), failing with `Unreachable` if no route reaches the peer.
     pub fn connect_udp(&mut self, id: SocketId, peer: SocketAddr) -> Result<(), Error> {
         if peer.port() == 0 {
             return Err(Error::InvalidDestination);
         }
         let peer = SocketAddr::new(here(peer.ip()), peer.port());
-        let local = match self.sockets.local_address(id)? {
+        let local = match self.sockets.binding(id)? {
             Some(local) => local,
             None => self
                 .sockets
@@ -530,7 +530,14 @@ impl Stack {
         if !address::reaches(local.ip(), peer.ip()) {
             return Err(Error::Unreachable);
         }
-        self.sockets.connect(id, peer)
+        let source = if !local.ip().is_unspecified() {
+            None
+        } else if self.is_local(peer.ip()) {
+            Some(peer.ip())
+        } else {
+            Some(self.route_source(peer.ip()).ok_or(Error::Unreachable)?)
+        };
+        self.sockets.connect(id, peer, source)
     }
 
     /// The peer a UDP socket is connected to, if any.
@@ -573,12 +580,12 @@ impl Stack {
         wakers
     }
 
-    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, binding the socket to an ephemeral port on IPv6's wildcard, which reaches both families, first if it is unbound; `BrokenPipe` once its writes are shut down. Destinations on this host, including the unspecified address of either family, are delivered at once, adding their readers' wakers to `wakers`; one that no socket receives refuses it, as its port is closed, which a sender connected there learns (`UdpSockets::refuse`), its readers' wakers added too. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
+    /// Send `payload`, the concatenation of its pieces, as one datagram from the socket to `destination`, or else to the peer it is connected to (`DestinationRequired` if it is not), binding the socket to an ephemeral port on IPv6's wildcard, which reaches both families, first if it is unbound; `BrokenPipe` once its writes are shut down. Destinations on this host, including the unspecified address of either family, are delivered at once, adding their readers' wakers to `wakers`; one that no socket receives refuses it, as its port is closed, which a sender connected there learns (`UdpSockets::refuse`), its readers' wakers added too. With `dont_route`, only destinations on the interface's link are reachable. Returns the payload's length; a datagram dropped on the way, for want of a receiver or with an unresolved neighbor, is counted in `dropped`. Fails with `QueueFull`, having sent nothing, when the device's transmit queue has no room.
     #[allow(clippy::too_many_arguments)]
     pub fn send_udp(
         &mut self,
         id: SocketId,
-        destination: SocketAddr,
+        destination: Option<SocketAddr>,
         payload: &[&[u8]],
         dont_route: bool,
         now: u64,
@@ -589,6 +596,13 @@ impl Stack {
         if length > DATAGRAM_LIMIT {
             return Err(Error::MessageTooLong);
         }
+        let destination = match destination {
+            Some(destination) => destination,
+            None => self
+                .sockets
+                .peer_address(id)?
+                .ok_or(Error::DestinationRequired)?,
+        };
         if destination.port() == 0 {
             return Err(Error::InvalidDestination);
         }

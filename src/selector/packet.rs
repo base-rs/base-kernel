@@ -3,7 +3,7 @@
 
 //! Packet readers and writers over the kernel's UDP sockets.
 //!
-//! A receive registers its task's waker with the socket while the socket's queue is empty, and copies from the queued datagram once one arrives, consuming it unless peeking; an owned read waits for a datagram before it takes a buffer from its pool, so an idle reader holds none. Once the socket's reads are shut down, a receive that finds the queue empty completes closed, and one on a connected socket whose peer's port refused a datagram fails with `ConnectionRefused` (see `base_kernel_net`'s UDP sockets). A send completes at once: the stack queues the frame on the device, or delivers to a socket on this host; without a destination, it goes to the socket's peer.
+//! A receive registers its task's waker with the socket while the socket's queue is empty, and copies from the queued datagram once one arrives, consuming it unless peeking; an owned read waits for a datagram before it takes a buffer from its pool, so an idle reader holds none. A receive on a connected socket whose peer's port refused a datagram fails with `ConnectionRefused`, before anything queued; once the socket's reads are shut down, a receive that finds the queue empty completes closed (see `base_kernel_net`'s UDP sockets). A send completes at once: the stack queues the frame on the device, or delivers to a socket on this host; without a destination, it goes to the socket's peer.
 
 use super::socket::{KernelSocket, inward, io_error, outward, unspecified};
 use super::{Core, KernelSelector, NameResolver};
@@ -282,19 +282,10 @@ impl KernelPacketWriter<'_> {
         if self.closed {
             return Err(closed_error().into());
         }
-        let destination = match address {
-            Some(address) => inward(self.ipv6, address)?,
-            None => network::with(network::UDP, |network| {
-                network.stack().udp_peer_address(self.id)
-            })
-            .map_err(io_error)?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "a destination address is required for a socket that is not connected",
-                )
-            })?,
-        };
+        // Without one, the stack sends to the peer, found in the same hold of the lock as the send.
+        let destination = address
+            .map(|address| inward(self.ipv6, address))
+            .transpose()?;
         let ipv6 = self.ipv6;
         let selector = self.selector;
         let id = self.id;

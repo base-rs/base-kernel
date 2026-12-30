@@ -54,7 +54,7 @@ fn send(
     let mut wakers = Vec::new();
     let sent = stack.send_udp(
         sender,
-        destination,
+        Some(destination),
         &[payload],
         false,
         0,
@@ -106,13 +106,25 @@ fn connecting_binds_the_socket_and_checks_the_peer() {
     let mut stack = Stack::new(None);
     let unbound = stack.open_udp();
     stack.connect_udp(unbound, loopback(9)).unwrap();
-    let local = stack.local_address(unbound).unwrap().unwrap();
-    assert!(local.is_ipv6() && local.ip().is_unspecified() && local.port() != 0);
+    // Bound to IPv6's wildcard, its address is the one it sends to the peer from.
+    let binding = stack.sockets.binding(unbound).unwrap().unwrap();
+    assert!(binding.is_ipv6() && binding.ip().is_unspecified() && binding.port() != 0);
+    assert_eq!(
+        stack.local_address(unbound),
+        Ok(Some(loopback(binding.port())))
+    );
     // The unspecified address is this host.
     stack
         .connect_udp(unbound, v4_socket(Ipv4Addr::UNSPECIFIED, 9))
         .unwrap();
     assert_eq!(stack.udp_peer_address(unbound), Ok(Some(loopback(9))));
+    // No route reaches a peer off this host without an interface.
+    let off = stack.open_udp();
+    assert_eq!(
+        stack.connect_udp(off, socket_address(PEER_ADDRESS, 9)),
+        Err(Error::Unreachable)
+    );
+    assert_eq!(stack.udp_peer_address(off), Ok(None));
     let (ipv4, _) = bound(&mut stack, loopback(0));
     assert_eq!(
         stack.connect_udp(ipv4, loopback(0)),
@@ -150,19 +162,20 @@ fn refuses_datagrams_to_closed_ports_over_loopback() {
         Err(Error::ConnectionRefused)
     );
     assert_eq!(stack.poll_receive(sender, &waker), Ok(None), "only once");
-    // What its peer sent before the refusal is received first.
+    // The refusal comes before what its peer sent earlier, as on Linux.
     let (peer, _) = bound(&mut stack, closed);
     send(&mut stack, peer, sender_address, b"first");
     stack.close_udp(peer).unwrap();
     send(&mut stack, sender, closed, b"refused");
     assert_eq!(
+        stack.poll_receive(sender, &waker).err(),
+        Some(Error::ConnectionRefused)
+    );
+    assert_eq!(
         stack.take_received(sender).unwrap().unwrap().payload,
         b"first"
     );
-    assert_eq!(
-        stack.poll_receive(sender, &waker),
-        Err(Error::ConnectionRefused)
-    );
+    assert_eq!(stack.poll_receive(sender, &waker), Ok(None));
     // A refusal not yet received is forgotten when the socket connects again.
     send(&mut stack, sender, closed, b"refused");
     stack.connect_udp(sender, loopback(9)).unwrap();
@@ -225,7 +238,7 @@ fn shuts_down_reads_and_writes() {
     assert_eq!(
         stack.send_udp(
             peer,
-            receiver_address,
+            Some(receiver_address),
             &[b"x"],
             false,
             0,
@@ -270,6 +283,17 @@ fn hears_refusals_by_icmp_only_on_the_connected_socket() {
     ] {
         stack.receive(&refusal_frame(local, peer), 0, &mut frames, &mut wakers);
     }
+    // Nor one from a host other than the datagram's destination, such as a router on the way, though Linux hears it.
+    let (routed, _) = bound(&mut stack, socket_address(OUR_ADDRESS, 12));
+    let beyond = socket_address(Address([10, 77, 0, 5]), 9);
+    stack.connect_udp(routed, beyond).unwrap();
+    assert_eq!(stack.poll_receive(routed, &waker), Ok(None));
+    stack.receive(
+        &refusal_frame(socket_address(OUR_ADDRESS, 12), beyond),
+        0,
+        &mut frames,
+        &mut wakers,
+    );
     assert!(wakers.is_empty());
     stack.receive(&refusal_frame(ours, peer), 0, &mut frames, &mut wakers);
     assert_eq!(wakers.len(), 1);
@@ -279,4 +303,89 @@ fn hears_refusals_by_icmp_only_on_the_connected_socket() {
     );
     assert_eq!(stack.poll_receive(unconnected, &waker), Ok(None));
     assert!(frames.sent.is_empty(), "a refusal is not answered");
+}
+
+#[test]
+fn reports_no_refusal_once_reads_are_shut_down() {
+    let mut stack = Stack::new(None);
+    let (sender, _) = bound(&mut stack, loopback(0));
+    let closed = closed_port(&mut stack);
+    stack.connect_udp(sender, closed).unwrap();
+    let (_, waker) = waker();
+    // A refusal before the shutdown is forgotten at it.
+    send(&mut stack, sender, closed, b"refused");
+    assert!(
+        stack
+            .shutdown_udp(sender, Shutdown::Read)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(stack.poll_receive(sender, &waker), Err(Error::ReadShutDown));
+    // One after it is not recorded.
+    assert!(send(&mut stack, sender, closed, b"refused").is_empty());
+    assert_eq!(stack.poll_receive(sender, &waker), Err(Error::ReadShutDown));
+}
+
+#[test]
+fn sends_without_a_destination_to_the_peer() {
+    let mut stack = Stack::new(None);
+    let (receiver, receiver_address) = bound(&mut stack, loopback(0));
+    let sender = stack.open_udp();
+    let mut frames = Frames::default();
+    let mut wakers = Vec::new();
+    let mut send_to_peer = |stack: &mut Stack| {
+        stack.send_udp(
+            sender,
+            None,
+            &[b"to the peer"],
+            false,
+            0,
+            &mut frames,
+            &mut wakers,
+        )
+    };
+    assert_eq!(
+        send_to_peer(&mut stack),
+        Err(Error::DestinationRequired),
+        "a socket not connected needs a destination"
+    );
+    stack.connect_udp(sender, receiver_address).unwrap();
+    assert_eq!(send_to_peer(&mut stack), Ok(11));
+    let datagram = stack.take_received(receiver).unwrap().unwrap();
+    assert_eq!(datagram.payload, b"to the peer");
+    assert_eq!(Ok(Some(datagram.source)), stack.local_address(sender));
+    stack.close_udp(sender).unwrap();
+    assert_eq!(send_to_peer(&mut stack), Err(Error::InvalidSocket));
+}
+
+#[test]
+fn connecting_a_wildcard_takes_the_route_s_source() {
+    let mut stack = routed_stack();
+    let (socket, binding) = bound(&mut stack, v4_socket(Ipv4Addr::UNSPECIFIED, 0));
+    stack
+        .connect_udp(socket, socket_address(PEER_ADDRESS, 9))
+        .unwrap();
+    assert_eq!(
+        stack.local_address(socket),
+        Ok(Some(socket_address(OUR_ADDRESS, binding.port())))
+    );
+    // It receives at that address alone, from the peer, as on Linux.
+    let mut frames = Frames::default();
+    let mut wakers = Vec::new();
+    for destination in [OUR_ADDRESS, Address([10, 77, 0, 255])] {
+        stack.receive(
+            &udp_frame(socket_address(destination, binding.port()), b"x"),
+            0,
+            &mut frames,
+            &mut wakers,
+        );
+    }
+    assert!(stack.take_received(socket).unwrap().is_some());
+    assert_eq!(stack.take_received(socket), Ok(None));
+    // Connected again, to this host, it takes the peer's address.
+    stack.connect_udp(socket, loopback(9)).unwrap();
+    assert_eq!(
+        stack.local_address(socket),
+        Ok(Some(loopback(binding.port())))
+    );
 }

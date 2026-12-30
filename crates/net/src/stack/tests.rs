@@ -411,7 +411,7 @@ fn delivers_over_loopback() {
     let mut wakers = Vec::new();
     let sent = stack.send_udp(
         sender,
-        receiver_address,
+        Some(receiver_address),
         &[b"he", b"llo"],
         false,
         0,
@@ -447,7 +447,7 @@ fn chooses_source_addresses_for_wildcard_bindings() {
         stack
             .send_udp(
                 sender,
-                destination,
+                Some(destination),
                 &[b"x"],
                 false,
                 0,
@@ -474,7 +474,7 @@ fn binds_unbound_senders_and_counts_undelivered_datagrams() {
     stack
         .send_udp(
             sender,
-            loopback(7),
+            Some(loopback(7)),
             &[b"x"],
             false,
             0,
@@ -497,7 +497,7 @@ fn rejects_unreachable_and_oversized_datagrams() {
     assert_eq!(
         loopback_only.send_udp(
             sender,
-            loopback(7),
+            Some(loopback(7)),
             &[&large],
             false,
             0,
@@ -509,7 +509,7 @@ fn rejects_unreachable_and_oversized_datagrams() {
     assert_eq!(
         loopback_only.send_udp(
             sender,
-            socket_address(PEER_ADDRESS, 7),
+            Some(socket_address(PEER_ADDRESS, 7)),
             &[b"x"],
             false,
             0,
@@ -530,7 +530,7 @@ fn rejects_unreachable_and_oversized_datagrams() {
     assert_eq!(
         stack.send_udp(
             local,
-            socket_address(PEER_ADDRESS, 7),
+            Some(socket_address(PEER_ADDRESS, 7)),
             &[b"x"],
             false,
             0,
@@ -545,7 +545,7 @@ fn rejects_unreachable_and_oversized_datagrams() {
     assert_eq!(
         stack.send_udp(
             sender,
-            off_link,
+            Some(off_link),
             &[b"x"],
             false,
             0,
@@ -559,7 +559,7 @@ fn rejects_unreachable_and_oversized_datagrams() {
     assert_eq!(
         stack.send_udp(
             sender,
-            socket_address(PEER_ADDRESS, 7),
+            Some(socket_address(PEER_ADDRESS, 7)),
             &[&mtu],
             false,
             0,
@@ -572,7 +572,7 @@ fn rejects_unreachable_and_oversized_datagrams() {
     assert_eq!(
         stack.send_udp(
             unrouted,
-            off_link,
+            Some(off_link),
             &[b"x"],
             true,
             0,
@@ -587,7 +587,7 @@ fn rejects_unreachable_and_oversized_datagrams() {
     assert_eq!(
         routed.send_udp(
             sender,
-            off_link,
+            Some(off_link),
             &[b"x"],
             true,
             0,
@@ -601,7 +601,7 @@ fn rejects_unreachable_and_oversized_datagrams() {
     assert_eq!(
         routed.send_udp(
             sender,
-            loopback(7),
+            Some(loopback(7)),
             &[b"x"],
             false,
             0,
@@ -624,7 +624,7 @@ fn resolves_neighbors_before_sending() {
         assert_eq!(
             stack.send_udp(
                 sender,
-                destination,
+                Some(destination),
                 &[payload],
                 false,
                 0,
@@ -667,7 +667,7 @@ fn resolves_neighbors_before_sending() {
     stack
         .send_udp(
             sender,
-            destination,
+            Some(destination),
             &[b"third"],
             false,
             0,
@@ -692,7 +692,7 @@ fn routes_through_the_gateway_and_broadcasts_directly() {
     stack
         .send_udp(
             sender,
-            socket_address(Address([192, 0, 2, 1]), 7),
+            Some(socket_address(Address([192, 0, 2, 1]), 7)),
             &[b"x"],
             false,
             0,
@@ -714,7 +714,7 @@ fn routes_through_the_gateway_and_broadcasts_directly() {
         stack
             .send_udp(
                 sender,
-                socket_address(broadcast, 7),
+                Some(socket_address(broadcast, 7)),
                 &[b"x"],
                 false,
                 0,
@@ -778,7 +778,7 @@ fn asks_again_on_its_timer() {
     stack
         .send_udp(
             sender,
-            socket_address(PEER_ADDRESS, 7),
+            Some(socket_address(PEER_ADDRESS, 7)),
             &[b"x"],
             false,
             0,
@@ -852,7 +852,7 @@ fn reports_a_full_transmit_queue_without_dropping() {
     assert_eq!(
         stack.send_udp(
             sender,
-            socket_address(PEER_ADDRESS, 7),
+            Some(socket_address(PEER_ADDRESS, 7)),
             &[b"x"],
             false,
             0,
@@ -885,7 +885,7 @@ fn reports_exhausted_ports_when_binding_a_sender() {
     let sender = stack.open_udp();
     let result = stack.send_udp(
         sender,
-        loopback(7),
+        Some(loopback(7)),
         &[b"x"],
         false,
         0,
@@ -908,7 +908,7 @@ fn learns_only_from_requests_for_it_or_about_known_neighbors() {
     stack
         .send_udp(
             sender,
-            socket_address(PEER_ADDRESS, 7),
+            Some(socket_address(PEER_ADDRESS, 7)),
             &[b"x"],
             false,
             0,
@@ -1049,7 +1049,7 @@ fn has_no_broadcast_address_on_point_to_point_networks() {
     let sender = link.open_udp();
     link.send_udp(
         sender,
-        socket_address(Address([10, 77, 0, 3]), 7),
+        Some(socket_address(Address([10, 77, 0, 3]), 7)),
         &[b"x"],
         false,
         0,
@@ -1074,7 +1074,7 @@ fn treats_the_unspecified_destination_as_this_host_and_rejects_port_zero() {
     assert_eq!(
         stack.send_udp(
             sender,
-            unspecified,
+            Some(unspecified),
             &[b"x"],
             false,
             0,
@@ -1090,7 +1090,7 @@ fn treats_the_unspecified_destination_as_this_host_and_rejects_port_zero() {
     assert_eq!(
         stack.send_udp(
             sender,
-            loopback(0),
+            Some(loopback(0)),
             &[b"x"],
             false,
             0,
@@ -1111,7 +1111,7 @@ fn counts_every_dropped_packet() {
         stack
             .send_udp(
                 sender,
-                socket_address(PEER_ADDRESS, 7),
+                Some(socket_address(PEER_ADDRESS, 7)),
                 &[b"x"],
                 false,
                 0,
@@ -1138,7 +1138,7 @@ fn counts_every_dropped_packet() {
     stack
         .send_udp(
             sender,
-            absent,
+            Some(absent),
             &[b"x"],
             false,
             0,
@@ -1251,7 +1251,7 @@ fn ignores_a_family_turned_off() {
     assert_eq!(
         stack.send_udp(
             receiver,
-            socket_address(Address::BROADCAST, 7),
+            Some(socket_address(Address::BROADCAST, 7)),
             &[b"x"],
             false,
             0,
@@ -1264,7 +1264,7 @@ fn ignores_a_family_turned_off() {
     assert_eq!(
         stack.send_udp(
             receiver,
-            loopback(7),
+            Some(loopback(7)),
             &[b"x"],
             false,
             0,
@@ -1290,7 +1290,15 @@ fn ignores_a_family_turned_off() {
     let socket = stack.open_udp();
     let remote = SocketAddr::new(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 1).into(), 7);
     assert_eq!(
-        stack.send_udp(socket, remote, &[b"x"], false, 0, &mut frames, &mut wakers),
+        stack.send_udp(
+            socket,
+            Some(remote),
+            &[b"x"],
+            false,
+            0,
+            &mut frames,
+            &mut wakers
+        ),
         Err(Error::Unreachable)
     );
 }

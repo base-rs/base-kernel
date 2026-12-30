@@ -173,7 +173,7 @@ fn leases_an_address_and_uses_it() {
         .unwrap();
     let sent = stack.send_udp(
         socket,
-        at(REMOTE, 9),
+        Some(at(REMOTE, 9)),
         &[b"hello"],
         false,
         now,

@@ -216,9 +216,9 @@ impl Stack {
         let payload = &packet[header.header_length..header.total_length];
         match header.protocol {
             ipv4::PROTOCOL_ICMP if !broadcast => {
-                // A peer's refusal of a datagram this host sent it, which only a socket connected to the peer hears of.
+                // A peer's refusal of a datagram this host sent it, which only a socket connected to the peer hears of; and only from the peer itself, whose port it is, though Linux takes one from any router on the way.
                 if let Some((local, peer)) = icmp::port_unreachable(payload) {
-                    if *local.ip() == ip(header.destination) {
+                    if *local.ip() == ip(header.destination) && *peer.ip() == ip(header.source) {
                         wakers.extend(self.sockets.refuse(local.into(), peer.into()));
                     }
                     return;

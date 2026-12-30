@@ -127,7 +127,7 @@ impl KernelNetwork<'_> {
         poll_fn(|context| {
             self.core.check_open()?;
             let mut shard = network::lock(network::UDP);
-            match shard.send_udp(socket, server, &[query], false, &mut wakers) {
+            match shard.send_udp(socket, Some(server), &[query], false, &mut wakers) {
                 Err(base_kernel_net::Error::QueueFull) => {
                     if shard.wait_for_transmit(context.waker()) {
                         context.waker().wake_by_ref();

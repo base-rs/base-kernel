@@ -216,6 +216,7 @@ pub(crate) fn io_error(error: base_kernel_net::Error) -> io::Error {
         Error::MessageTooLong
         | Error::InvalidSocket
         | Error::InvalidDestination
+        | Error::DestinationRequired
         | Error::AlreadyConnected => io::ErrorKind::InvalidInput,
         Error::ConnectionRefused => io::ErrorKind::ConnectionRefused,
         Error::ConnectionReset => io::ErrorKind::ConnectionReset,
@@ -785,7 +786,7 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
 impl<R: NameResolver> SocketConnect for KernelSelector<R> {
     /// For TCP, start the handshake, then wait for it to finish. A connect abandoned or cancelled after it started is not undone: the connection goes on being made.
     ///
-    /// For UDP, set the socket's peer at once (`Stack::connect_udp`), binding an unbound socket to its family's wildcard first: it then receives only the peer's datagrams, writes without a destination go there, and it may be shut down.
+    /// For UDP, set the socket's peer at once (`Stack::connect_udp`), binding an unbound socket to its family's wildcard first: it then receives only the peer's datagrams, writes without a destination go there, and it may be shut down. A socket bound to a wildcard takes the address it sends to the peer from as its local address, as on Linux. It may connect again, to another peer, but not disconnect: the API has no `AF_UNSPEC` to connect to.
     async fn socket_connect(
         &self,
         socket: &KernelSocket,
@@ -839,7 +840,7 @@ fn direction(how: Shutdown) -> tcp::Shutdown {
 impl<R: NameResolver> SocketShutdown for KernelSelector<R> {
     /// Shut down a TCP socket after the owned output already handed over, waiting for it to be copied for sending.
     ///
-    /// Shut down a connected UDP socket at once: after a read shutdown, a read that finds nothing queued completes closed, as do reads then waiting, and datagrams arriving afterwards are dropped; after a write shutdown, writes fail with `BrokenPipe` (see `base_kernel_net`'s UDP sockets). An unconnected one fails with `NotConnected`, as on Linux, though Linux shuts it down too.
+    /// Shut down a connected UDP socket at once: after a read shutdown, a read that finds nothing queued completes closed, as do reads then waiting, and datagrams arriving afterwards, and refusals, are dropped; after a write shutdown, writes fail with `BrokenPipe` (see `base_kernel_net`'s UDP sockets). An unconnected one fails with `NotConnected`, as on Linux, though Linux shuts it down too.
     async fn socket_shutdown(&self, socket: &KernelSocket, how: Shutdown) -> io::Result<()> {
         self.core.check_open()?;
         let how = direction(how);
