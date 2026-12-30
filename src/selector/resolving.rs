@@ -3,7 +3,9 @@
 
 //! What the selector offers resolvers (`ResolverNetwork`): the kernel's clock and random numbers, the interface's configuration, and exchanges of datagrams with DNS servers, which wait on the selector's timers.
 //!
-//! The timers are the selector's own, since Native's belong to its executor: wakers to wake at deadlines, which each driver's turn fires when they are due, and parks no later than the earliest of. A timer earlier than every other wakes every driver, so that whichever is free fires it, rather than one that may be running a long task.
+//! The timers are the selector's own, since Native's belong to its executor: wakers to wake at deadlines, which each driver's turn fires when they are due, and parks no later than the earliest of. Under work stealing, the default, a timer earlier than every other wakes every driver, so that whichever is free fires it, rather than one that may be running a long task.
+//!
+//! Under Native's exclusive placement, a turn fires only its own worker's timers and those that threads other than workers registered, such as a root future's, since a task woken in another worker's turn would move to that worker for good; a held worker's timers wait for it. Each worker's earliest is kept apart, with that of the timers of threads other than workers, so that a worker's turn looks only at its own and those, without the lock: another worker's timer, overdue while that worker is held, costs it nothing. A worker's own timer wakes no driver, since its worker turns before parking again; one that a thread other than a worker registered wakes every driver if it is earlier than every other such timer, which every driver parks for, so that whichever is free fires it, whatever other workers' timers are overdue.
 
 use super::Core;
 use super::socket::io_error;
@@ -11,6 +13,7 @@ use crate::resolver::{Exchange, ResolverNetwork};
 use base_kernel_net::{EPHEMERAL_PORTS, SocketId};
 use base_kernel_system::{arch, network, time};
 use base_scheduler::{Cancellation, OperationResult};
+use base_scheduler_native::TaskPlacement;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -20,41 +23,90 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
-/// Wakers to wake at deadlines, in nanoseconds of the monotonic clock; and the earliest of them, `u64::MAX` for none, kept as they change, under the lock, so that a turn with none due, as nearly every turn is, since only DNS's exchanges wait on them, looks without locking or allocating.
+/// Wakers to wake at deadlines, in nanoseconds of the monotonic clock, each with the worker that registered it under exclusive placement, if a worker did; and the earliest of them, `u64::MAX` for none, kept as they change, under the lock, so that a turn with none due, as nearly every turn is, since only DNS's exchanges wait on them, looks without locking or allocating.
 pub(super) struct Timers {
-    waiting: Mutex<Vec<(u64, Waker)>>,
+    waiting: Mutex<Vec<(u64, Option<usize>, Waker)>>,
+    /// Under work stealing, the earliest of them all; under exclusive placement, the earliest that threads other than workers registered.
     earliest: AtomicU64,
+    /// Under exclusive placement, each worker's own earliest, which its turns alone fire; empty under work stealing, where no timer records its worker, and every turn fires every timer.
+    own: Box<[AtomicU64]>,
 }
 
-impl Default for Timers {
-    fn default() -> Self {
-        Self {
-            waiting: Mutex::new(Vec::new()),
-            earliest: AtomicU64::new(u64::MAX),
-        }
-    }
-}
-
-/// The earliest of `waiting`'s deadlines, or `u64::MAX`.
-fn earliest(waiting: &[(u64, Waker)]) -> u64 {
+/// The earliest of `waiting`'s deadlines that `owner` registered, or `u64::MAX`.
+fn earliest(waiting: &[(u64, Option<usize>, Waker)], owner: Option<usize>) -> u64 {
     waiting
         .iter()
-        .map(|&(deadline, _)| deadline)
+        .filter(|&&(_, other, _)| other == owner)
+        .map(|&(deadline, _, _)| deadline)
         .min()
         .unwrap_or(u64::MAX)
 }
 
 impl Timers {
-    /// Wake `waker` at `deadline`, in place of any earlier registration of the same task. Returns whether this is earlier than every deadline before, the task's own included, so that the drivers should park again for it: registering the same deadline again wakes none.
+    /// Timers for `workers` workers' drivers, under `placement`.
+    pub(super) fn new(workers: usize, placement: TaskPlacement) -> Self {
+        let own = match placement {
+            TaskPlacement::Exclusive => (0..workers).map(|_| AtomicU64::new(u64::MAX)).collect(),
+            _ => Box::default(),
+        };
+        Self {
+            waiting: Mutex::new(Vec::new()),
+            earliest: AtomicU64::new(u64::MAX),
+            own,
+        }
+    }
+
+    /// Whether a worker's turn fires only its own worker's timers and those of threads that are not workers, as Native's exclusive placement needs.
+    fn exclusive(&self) -> bool {
+        !self.own.is_empty()
+    }
+
+    /// Keep the earliest deadline that `owner` registered, as `waiting` now holds, where turns look for it: under work stealing, the earliest of all, whatever `owner` is.
+    fn publish(&self, waiting: &[(u64, Option<usize>, Waker)], owner: Option<usize>) {
+        match owner {
+            Some(worker) if self.exclusive() => {
+                self.own[worker].store(earliest(waiting, owner), Ordering::Release);
+            }
+            None if self.exclusive() => {
+                self.earliest
+                    .store(earliest(waiting, None), Ordering::Release);
+            }
+            _ => {
+                let all = waiting.iter().map(|&(deadline, _, _)| deadline).min();
+                self.earliest
+                    .store(all.unwrap_or(u64::MAX), Ordering::Release);
+            }
+        }
+    }
+
+    /// Wake `waker` at `deadline`, in place of any earlier registration of the same task. Returns whether the drivers should park again for it, as `Core::wake_drivers` makes them: under work stealing, when it is earlier than every deadline before, the task's own included, so that registering the same deadline again wakes none, and whichever driver is free fires it. Under exclusive placement, a worker's own timer wakes none, since its worker turns, and parks for it, before it parks again; and one that a thread other than a worker registered wakes them when it is earlier than every other such timer, which every driver parks for, whatever other workers' timers are overdue while those workers are held.
     fn wake_at(&self, deadline: u64, waker: &Waker) -> bool {
+        // Looked up only where it counts.
+        let owner = if self.exclusive() {
+            super::worker_of(self)
+        } else {
+            None
+        };
         let mut waiting = self
             .waiting
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let first = waiting.iter().all(|&(other, _)| deadline < other);
-        waiting.retain(|(_, waiting)| !waiting.will_wake(waker));
-        waiting.push((deadline, waker.clone()));
-        self.earliest.store(earliest(&waiting), Ordering::Release);
+        let first = owner.is_none()
+            && waiting
+                .iter()
+                .filter(|&&(_, other, _)| !self.exclusive() || other.is_none())
+                .all(|&(other, _, _)| deadline < other);
+        let replaced = waiting
+            .iter()
+            .position(|(_, _, waiting)| waiting.will_wake(waker))
+            .map(|index| waiting.swap_remove(index).1);
+        waiting.push((deadline, owner, waker.clone()));
+        if let Some(replaced) = replaced
+            && replaced != owner
+        {
+            self.publish(&waiting, replaced);
+        }
+        self.publish(&waiting, owner);
         first
     }
 
@@ -64,31 +116,51 @@ impl Timers {
             .waiting
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        waiting.retain(|(_, waiting)| !waiting.will_wake(waker));
-        self.earliest.store(earliest(&waiting), Ordering::Release);
+        if let Some(index) = waiting
+            .iter()
+            .position(|(_, _, waiting)| waiting.will_wake(waker))
+        {
+            let (_, owner, _) = waiting.swap_remove(index);
+            self.publish(&waiting, owner);
+        }
     }
 
-    /// Wake those due at `now`, returning whether there were any, and the earliest deadline left: at once, without the lock, if none is due.
-    pub(super) fn fire(&self, now: u64) -> (bool, Option<u64>) {
+    /// The earliest deadline that worker `worker`'s turn fires, as last published.
+    fn first(&self, worker: usize) -> u64 {
         let first = self.earliest.load(Ordering::Acquire);
+        match self.own.get(worker) {
+            Some(own) => first.min(own.load(Ordering::Acquire)),
+            None => first,
+        }
+    }
+
+    /// Wake those due at `now` that worker `worker`'s turn fires, returning whether there were any, and the earliest deadline left that it would fire: at once, without the lock, if none is due. Under exclusive placement, that is its own worker's, and those of threads other than workers; another worker's timer, overdue while that worker is held, neither takes this one's lock nor keeps it from parking.
+    pub(super) fn fire(&self, now: u64, worker: usize) -> (bool, Option<u64>) {
+        let first = self.first(worker);
         if first > now {
             return (false, (first < u64::MAX).then_some(first));
         }
-        let (due, left) = {
+        let due: Vec<Waker> = {
             let mut waiting = self
                 .waiting
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let (due, left): (Vec<_>, Vec<_>) = waiting
-                .drain(..)
-                .partition(|&(deadline, _)| deadline <= now);
-            *waiting = left;
-            let left = earliest(&waiting);
-            self.earliest.store(left, Ordering::Release);
-            (due, left)
+            let exclusive = self.exclusive();
+            let due = waiting
+                .extract_if(.., |&mut (deadline, owner, _)| {
+                    deadline <= now && (!exclusive || owner.is_none_or(|owner| owner == worker))
+                })
+                .map(|(_, _, waker)| waker)
+                .collect();
+            self.publish(&waiting, None);
+            if exclusive {
+                self.publish(&waiting, Some(worker));
+            }
+            due
         };
+        let left = self.first(worker);
         let fired = !due.is_empty();
-        due.into_iter().for_each(|(_, waker)| waker.wake());
+        due.into_iter().for_each(Waker::wake);
         (fired, (left < u64::MAX).then_some(left))
     }
 }
