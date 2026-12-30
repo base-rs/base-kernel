@@ -316,16 +316,16 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler"
-version = "0.9.1"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#eeb2f242b5da284cfb22bd1f041756dc6b855ea3"
+version = "0.9.2"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#87a40cf7625b24e04ed8d140ab725502a4c257d1"
 dependencies = [
  "base-buffer",
 ]
 
 [[package]]
 name = "base-scheduler-conformance"
-version = "0.9.1"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#eeb2f242b5da284cfb22bd1f041756dc6b855ea3"
+version = "0.9.2"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#87a40cf7625b24e04ed8d140ab725502a4c257d1"
 dependencies = [
  "base-scheduler",
  "futures-channel",
@@ -335,8 +335,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-iouring"
-version = "0.9.1"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#eeb2f242b5da284cfb22bd1f041756dc6b855ea3"
+version = "0.9.2"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#87a40cf7625b24e04ed8d140ab725502a4c257d1"
 dependencies = [
  "atomic-waker",
  "base-scheduler",
@@ -350,8 +350,8 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-native"
-version = "0.9.1"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#eeb2f242b5da284cfb22bd1f041756dc6b855ea3"
+version = "0.9.2"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#87a40cf7625b24e04ed8d140ab725502a4c257d1"
 dependencies = [
  "async-task",
  "base-scheduler",
@@ -359,12 +359,13 @@ dependencies = [
  "base-scheduler-timers",
  "crossbeam-deque",
  "event-listener",
+ "libc",
 ]
 
 [[package]]
 name = "base-scheduler-selector"
-version = "0.9.1"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#eeb2f242b5da284cfb22bd1f041756dc6b855ea3"
+version = "0.9.2"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#87a40cf7625b24e04ed8d140ab725502a4c257d1"
 dependencies = [
  "async-io",
  "base-scheduler",
@@ -380,13 +381,13 @@ dependencies = [
 
 [[package]]
 name = "base-scheduler-timers"
-version = "0.9.1"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#eeb2f242b5da284cfb22bd1f041756dc6b855ea3"
+version = "0.9.2"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#87a40cf7625b24e04ed8d140ab725502a4c257d1"
 
 [[package]]
 name = "base-scheduler-tokio"
-version = "0.9.1"
-source = "git+https://github.com/base-rs/base-scheduler?branch=main#eeb2f242b5da284cfb22bd1f041756dc6b855ea3"
+version = "0.9.2"
+source = "git+https://github.com/base-rs/base-scheduler?branch=main#87a40cf7625b24e04ed8d140ab725502a4c257d1"
 dependencies = [
  "async-io",
  "base-scheduler",

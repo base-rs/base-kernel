@@ -67,7 +67,7 @@ fn leaves_checksums_to_a_device_that_computes_them() {
     stack
         .send_udp(
             id,
-            socket_address(PEER_ADDRESS, 9),
+            Some(socket_address(PEER_ADDRESS, 9)),
             &[b"datagram"],
             false,
             0,

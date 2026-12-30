@@ -34,6 +34,10 @@ pub enum Error {
     AlreadyConnected,
     /// The socket's sending side was shut down.
     BrokenPipe,
+    /// The socket's receiving side was shut down, and nothing queued before is left to receive.
+    ReadShutDown,
+    /// A send gave no destination, and the socket is not connected.
+    DestinationRequired,
 }
 
 impl core::fmt::Display for Error {
@@ -54,6 +58,10 @@ impl core::fmt::Display for Error {
             Self::NotConnected => "the socket is not connected",
             Self::AlreadyConnected => "the socket is already connected",
             Self::BrokenPipe => "the socket's sending side is shut down",
+            Self::ReadShutDown => "the socket's receiving side is shut down",
+            Self::DestinationRequired => {
+                "a destination address is required for a socket that is not connected"
+            }
         })
     }
 }
@@ -84,6 +92,8 @@ mod tests {
             Error::NotConnected,
             Error::AlreadyConnected,
             Error::BrokenPipe,
+            Error::ReadShutDown,
+            Error::DestinationRequired,
         ];
         let descriptions: std::vec::Vec<_> = errors.iter().map(ToString::to_string).collect();
         assert!(

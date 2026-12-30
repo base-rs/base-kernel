@@ -1,14 +1,15 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! ICMPv6 (RFC 4443): answering echo requests; and neighbor discovery's messages (RFC 4861), with the options a host uses: link-layer addresses, prefix information and the MTU, and DNS servers (RFC 8106).
+//! ICMPv6 (RFC 4443): answering echo requests, and hearing that a peer's UDP port is closed; and neighbor discovery's messages (RFC 4861), with the options a host uses: link-layer addresses, prefix information and the MTU, and DNS servers (RFC 8106).
 //!
 //! Neighbor discovery's messages are checked as RFC 4861 requires (sections 6.1.2, 7.1.1 and 7.1.2), and dropped otherwise: a hop limit of 255, which no router forwards, so that none comes from beyond the link; code 0; a length that holds the message, and options of nonzero length; a router's from a link-local address; and a target that is not multicast, a solicitation from the unspecified address only to a solicited-node address and without a link-layer address, and an advertisement marked solicited only if sent to a unicast address.
 
 use crate::ethernet::MacAddress;
 use crate::ipv6::{self, Prefix};
+use crate::udp;
 use alloc::vec::Vec;
-use core::net::Ipv6Addr;
+use core::net::{Ipv6Addr, SocketAddrV6};
 
 pub const ECHO_REQUEST: u8 = 128;
 pub const ECHO_REPLY: u8 = 129;
@@ -16,6 +17,8 @@ pub const ROUTER_SOLICITATION: u8 = 133;
 pub const ROUTER_ADVERTISEMENT: u8 = 134;
 pub const NEIGHBOR_SOLICITATION: u8 = 135;
 pub const NEIGHBOR_ADVERTISEMENT: u8 = 136;
+/// The type and code of a destination unreachable message for a closed port.
+pub const PORT_UNREACHABLE: [u8; 2] = [1, 4];
 /// Every neighbor discovery message's hop limit.
 pub const DISCOVERY_HOP_LIMIT: u8 = 255;
 
@@ -74,6 +77,11 @@ pub enum Message<'a> {
         overriding: bool,
         target_link: Option<MacAddress>,
     },
+    /// A destination unreachable message for a closed port, refusing a UDP datagram: the datagram's sender, and the closed port, from the IPv6 header and the start of the datagram it quotes.
+    PortUnreachable {
+        local: SocketAddrV6,
+        peer: SocketAddrV6,
+    },
 }
 
 fn address(bytes: &[u8]) -> Ipv6Addr {
@@ -111,6 +119,19 @@ pub fn parse<'a>(header: &ipv6::Header, message: &'a [u8]) -> Option<Message<'a>
     }
     if kind == ECHO_REQUEST {
         return (message.len() >= 8 && code == 0).then_some(Message::EchoRequest(message));
+    }
+    if [kind, code] == PORT_UNREACHABLE {
+        // After the message's own eight bytes, as much of the refused packet as fits: its header, with no extension headers, then the UDP header.
+        let quoted = message.get(8..8 + ipv6::HEADER_LENGTH + udp::HEADER_LENGTH)?;
+        if quoted[0] >> 4 != 6 || quoted[6] != ipv6::NEXT_UDP {
+            return None;
+        }
+        let ports = &quoted[ipv6::HEADER_LENGTH..];
+        let port = |offset: usize| u16::from_be_bytes([ports[offset], ports[offset + 1]]);
+        return Some(Message::PortUnreachable {
+            local: SocketAddrV6::new(address(&quoted[8..]), port(0), 0, 0),
+            peer: SocketAddrV6::new(address(&quoted[24..]), port(2), 0, 0),
+        });
     }
     if header.hop_limit != DISCOVERY_HOP_LIMIT || code != 0 {
         return None;

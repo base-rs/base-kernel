@@ -1,12 +1,15 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! The UDP socket table: bindings, receive queues, and the wakers of readers waiting on them.
+//! The UDP socket table: bindings, peers, receive queues, and the wakers of readers waiting on them.
+//!
+//! A connected socket receives only its peer's datagrams, at the address it sends to the peer from, and learns of the peer's port being closed, as ICMP or this host's own delivery reports it (`refuse`), from its next receive, before any datagram already queued, as Linux's connected sockets do (`sock_error` in `__skb_recv_udp`). A socket whose reads are shut down delivers what was queued, then completes every receive as shut down: arrivals after the shutdown are dropped, and refusals, whether before it or after, are never reported. One whose writes are shut down sends nothing more (`sending_address`). A connected socket stays connected, though it may connect again to another peer: the API has no way to disconnect one, as `connect` to `AF_UNSPEC` does on Linux.
 //!
 //! Wakers are returned to the caller rather than woken here, so that the caller can wake them after releasing whatever lock guards the table.
 
 use crate::address;
 use crate::error::Error;
+use crate::tcp::Shutdown;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
@@ -36,10 +39,27 @@ pub struct Datagram {
 
 #[derive(Debug, Default)]
 struct Socket {
+    /// The address it is bound to.
     local: Option<SocketAddr>,
+    /// The peer it is connected to, whose datagrams alone it receives; and, for a socket bound to a wildcard, the address it sends to the peer from, and receives at.
+    peer: Option<SocketAddr>,
+    source: Option<IpAddr>,
     queue: VecDeque<Datagram>,
     queued: usize,
     waiters: Vec<Waker>,
+    /// Whether its reads, and its writes, are shut down.
+    read_shut: bool,
+    write_shut: bool,
+    /// Whether the peer refused a datagram, its port being closed, which the next receive that finds the queue empty reports.
+    refused: bool,
+}
+
+impl Socket {
+    /// Its own address, as it sends and receives: the one it is bound to, or, connected, the address it sends to the peer from.
+    fn address(&self) -> Option<SocketAddr> {
+        self.local
+            .map(|local| SocketAddr::new(self.source.unwrap_or(local.ip()), local.port()))
+    }
 }
 
 #[derive(Debug)]
@@ -112,7 +132,13 @@ impl UdpSockets {
         Ok(socket.waiters)
     }
 
+    /// The socket's own address, as it sends and receives (see `connect`).
     pub fn local_address(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
+        Ok(self.socket(id)?.address())
+    }
+
+    /// The address the socket is bound to, which for a wildcard binding stays the wildcard once it is connected.
+    pub fn binding(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
         Ok(self.socket(id)?.local)
     }
 
@@ -172,28 +198,40 @@ impl UdpSockets {
         z ^ (z >> 31)
     }
 
-    /// Queue `datagram` on the socket bound to `destination`, preferring an exact address, then its family's wildcard, then IPv6's taking IPv4 (`address::closeness`). Returns the wakers of its readers, or `None` if no socket receives it, or its queue is full.
-    pub fn deliver(&mut self, destination: SocketAddr, datagram: Datagram) -> Option<Vec<Waker>> {
+    /// The slot of the socket that receives a datagram from `source` to `destination`: bound to `destination`, preferring an exact address, then its family's wildcard, then IPv6's taking IPv4 (`address::closeness`), and, if connected, connected to `source`.
+    fn receiver(&self, destination: SocketAddr, source: SocketAddr) -> Option<u32> {
         let indices = self.by_port.get(&destination.port())?;
         let index = indices
             .iter()
             .filter_map(|&index| {
-                let local = self.slots[index as usize]
+                let socket = self.slots[index as usize]
                     .socket
                     .as_ref()
-                    .and_then(|socket| socket.local)
-                    .expect("`by_port` lists open, bound sockets");
-                address::covers(local.ip(), destination.ip())
-                    .then(|| (address::closeness(local.ip(), destination.ip()), index))
+                    .expect("`by_port` lists only open sockets");
+                let local = socket.address().expect("`by_port` lists bound sockets");
+                (address::covers(local.ip(), destination.ip())
+                    && socket.peer.is_none_or(|peer| peer == source))
+                .then(|| (address::closeness(local.ip(), destination.ip()), index))
             })
             .max_by_key(|&(closeness, _)| closeness)?
             .1;
+        Some(index)
+    }
+
+    /// Whether a socket would receive a datagram from `source` to `destination`, were there room for it and its reads not shut down.
+    pub fn receives(&self, destination: SocketAddr, source: SocketAddr) -> bool {
+        self.receiver(destination, source).is_some()
+    }
+
+    /// Queue `datagram` on the socket that receives it (`receiver`). Returns the wakers of its readers, or `None` if no socket receives it, its queue is full, or its reads are shut down.
+    pub fn deliver(&mut self, destination: SocketAddr, datagram: Datagram) -> Option<Vec<Waker>> {
+        let index = self.receiver(destination, datagram.source)?;
         let socket = self.slots[index as usize]
             .socket
             .as_mut()
             .expect("`by_port` lists only open sockets");
         let cost = DATAGRAM_COST + datagram.payload.len();
-        if socket.queued + cost > QUEUE_LIMIT {
+        if socket.read_shut || socket.queued + cost > QUEUE_LIMIT {
             return None;
         }
         socket.queued += cost;
@@ -201,14 +239,20 @@ impl UdpSockets {
         Some(core::mem::take(&mut socket.waiters))
     }
 
-    /// The next queued datagram, or, when there is none, `None` after registering `waker` to be woken when one arrives or the socket closes.
+    /// The peer's refusal, once, as `ConnectionRefused`, before anything queued; or the next queued datagram; or, when there is none: `ReadShutDown` once the socket's reads are shut down; or else `None` after registering `waker` to be woken when one arrives, the peer refuses, the reads are shut down, or the socket closes.
     pub fn poll_receive(
         &mut self,
         id: SocketId,
         waker: &Waker,
     ) -> Result<Option<&Datagram>, Error> {
         let socket = self.socket_mut(id)?;
+        if core::mem::take(&mut socket.refused) {
+            return Err(Error::ConnectionRefused);
+        }
         if socket.queue.is_empty() {
+            if socket.read_shut {
+                return Err(Error::ReadShutDown);
+            }
             if !socket.waiters.iter().any(|waiter| waiter.will_wake(waker)) {
                 socket.waiters.push(waker.clone());
             }
@@ -241,6 +285,81 @@ impl UdpSockets {
     /// Seed the choice of ephemeral ports, with a random number, so that they are not predictable (RFC 6056).
     pub fn seed_ephemeral_ports(&mut self, seed: u64) {
         self.random = seed;
+    }
+
+    /// Connect the bound socket to `peer`, whose datagrams alone it then receives, and to which sends without a destination go; again, to another peer. A socket bound to a wildcard sends to the peer from `source`, and receives at it, its local address then (as `connect` sets the source on Linux). A refusal not yet reported is forgotten.
+    pub fn connect(
+        &mut self,
+        id: SocketId,
+        peer: SocketAddr,
+        source: Option<IpAddr>,
+    ) -> Result<(), Error> {
+        let socket = self.socket_mut(id)?;
+        socket.peer = Some(peer);
+        socket.source = source;
+        socket.refused = false;
+        Ok(())
+    }
+
+    /// The peer the socket is connected to, if any.
+    pub fn peer_address(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
+        Ok(self.socket(id)?.peer)
+    }
+
+    /// Shut down the connected socket's reads, writes or both, returning the wakers of its waiting readers if its reads were shut down, so that they find it so. Fails with `NotConnected` for a socket that is not connected, as Linux does.
+    pub fn shutdown(&mut self, id: SocketId, how: Shutdown) -> Result<Vec<Waker>, Error> {
+        let socket = self.socket_mut(id)?;
+        if socket.peer.is_none() {
+            return Err(Error::NotConnected);
+        }
+        let (read, write) = match how {
+            Shutdown::Read => (true, false),
+            Shutdown::Write => (false, true),
+            Shutdown::Both => (true, true),
+        };
+        socket.write_shut |= write;
+        if !read {
+            return Ok(Vec::new());
+        }
+        // Every receive after it completes as shut down, as the scheduler's `SocketReceiveResult::closed` says, so that a refusal not yet reported is not.
+        socket.read_shut = true;
+        socket.refused = false;
+        Ok(core::mem::take(&mut socket.waiters))
+    }
+
+    /// The address the socket sends from, as `local_address`, or `BrokenPipe` once its writes are shut down.
+    pub fn sending_address(&self, id: SocketId) -> Result<Option<SocketAddr>, Error> {
+        let socket = self.socket(id)?;
+        if socket.write_shut {
+            return Err(Error::BrokenPipe);
+        }
+        Ok(socket.address())
+    }
+
+    /// Record that `peer` refused a datagram from `local`, its port being closed, on the socket at `local` that is connected to `peer`, if there is one and its reads are not shut down, returning the wakers of its waiting readers, so that its next receive fails with `ConnectionRefused`. Unconnected sockets learn nothing of it, as on Linux.
+    pub fn refuse(&mut self, local: SocketAddr, peer: SocketAddr) -> Vec<Waker> {
+        let Some(indices) = self.by_port.get(&local.port()) else {
+            return Vec::new();
+        };
+        let found = indices.iter().copied().find(|&index| {
+            let socket = self.slots[index as usize]
+                .socket
+                .as_ref()
+                .expect("`by_port` lists only open sockets");
+            let bound = socket.address().expect("`by_port` lists bound sockets");
+            socket.peer == Some(peer)
+                && !socket.read_shut
+                && address::covers(bound.ip(), local.ip())
+        });
+        let Some(index) = found else {
+            return Vec::new();
+        };
+        let socket = self.slots[index as usize]
+            .socket
+            .as_mut()
+            .expect("`by_port` lists only open sockets");
+        socket.refused = true;
+        core::mem::take(&mut socket.waiters)
     }
 
     /// Remove the next queued datagram.
@@ -388,6 +507,10 @@ mod tests {
         assert_ne!(first, second, "the reused slot has a new generation");
         assert_eq!(sockets.local_address(first), Err(Error::InvalidSocket));
         assert_eq!(sockets.close(first).err(), Some(Error::InvalidSocket));
+        assert_eq!(
+            sockets.connect(first, address([10, 0, 0, 1], 9), None),
+            Err(Error::InvalidSocket)
+        );
         assert_eq!(sockets.take_received(first), Err(Error::InvalidSocket));
         let (_, waker) = waker();
         assert_eq!(

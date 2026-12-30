@@ -216,11 +216,13 @@ pub(crate) fn io_error(error: base_kernel_net::Error) -> io::Error {
         Error::MessageTooLong
         | Error::InvalidSocket
         | Error::InvalidDestination
+        | Error::DestinationRequired
         | Error::AlreadyConnected => io::ErrorKind::InvalidInput,
         Error::ConnectionRefused => io::ErrorKind::ConnectionRefused,
         Error::ConnectionReset => io::ErrorKind::ConnectionReset,
         Error::TimedOut => io::ErrorKind::TimedOut,
-        Error::NotConnected => io::ErrorKind::NotConnected,
+        // A read shutdown, which receives report as `closed` rather than as an error.
+        Error::NotConnected | Error::ReadShutDown => io::ErrorKind::NotConnected,
         Error::BrokenPipe => io::ErrorKind::BrokenPipe,
     };
     io::Error::new(kind, error)
@@ -602,7 +604,7 @@ impl<R: NameResolver> SocketBind for KernelSelector<R> {
 }
 
 impl<R: NameResolver> SocketLocalAddress for KernelSelector<R> {
-    /// The bound address, or the unspecified address and port zero for an unbound socket, as POSIX reports.
+    /// The bound address, or the unspecified address and port zero for an unbound socket, as POSIX reports; for a connected datagram socket bound to a wildcard, the source address taken at connect, as Linux reports (`Stack::connect_udp`).
     fn socket_local_address(&self, socket: &KernelSocket) -> io::Result<SocketAddress> {
         let local = match &socket.kind {
             Kind::Udp(id) => {
@@ -620,11 +622,17 @@ impl<R: NameResolver> SocketLocalAddress for KernelSelector<R> {
 
 impl<R: NameResolver> SocketPeerAddress for KernelSelector<R> {
     fn socket_peer_address(&self, socket: &KernelSocket) -> io::Result<SocketAddress> {
-        let (shard, id) = socket
-            .tcp()
-            .ok_or_else(|| io_error(base_kernel_net::Error::NotConnected))?;
-        let peer = network::with(shard, |network| network.stack().tcp_peer_address(id))
-            .map_err(io_error)?;
+        let peer = match &socket.kind {
+            Kind::Udp(id) => network::with(network::UDP, |network| {
+                network.stack().udp_peer_address(*id)
+            })
+            .and_then(|peer| peer.ok_or(base_kernel_net::Error::NotConnected)),
+            Kind::Tcp(place) => {
+                let (shard, id) = place.get();
+                network::with(shard, |network| network.stack().tcp_peer_address(id))
+            }
+        }
+        .map_err(io_error)?;
         Ok(socket.outward(peer))
     }
 }
@@ -776,7 +784,9 @@ impl<R: NameResolver> SocketAccept for KernelSelector<R> {
 }
 
 impl<R: NameResolver> SocketConnect for KernelSelector<R> {
-    /// Start the handshake, then wait for it to finish. A connect abandoned or cancelled after it started is not undone: the connection goes on being made.
+    /// For TCP, start the handshake, then wait for it to finish. A connect abandoned or cancelled after it started is not undone: the connection goes on being made.
+    ///
+    /// For UDP, set the socket's peer at once (`Stack::connect_udp`), binding an unbound socket to its family's wildcard first: it then receives only the peer's datagrams, writes without a destination go there, and it may be shut down. A socket bound to a wildcard takes the address it sends to the peer from as its local address, as on Linux. It may connect again, to another peer, but not disconnect: the API has no `AF_UNSPEC` to connect to.
     async fn socket_connect(
         &self,
         socket: &KernelSocket,
@@ -785,8 +795,20 @@ impl<R: NameResolver> SocketConnect for KernelSelector<R> {
     ) -> OperationResult<()> {
         cancellation.check()?;
         self.core.check_open()?;
-        let place = socket.require_tcp()?;
         let address = socket.inward(address)?;
+        let place = match &socket.kind {
+            Kind::Udp(id) => {
+                return Ok(network::with(network::UDP, |network| {
+                    let stack = network.stack();
+                    if stack.local_address(*id)?.is_none() {
+                        stack.bind_udp(*id, socket.unspecified())?;
+                    }
+                    stack.connect_udp(*id, address)
+                })
+                .map_err(io_error)?);
+            }
+            Kind::Tcp(place) => place,
+        };
         place
             .settle(None, |(shard, id)| {
                 network::with(shard, |network| {
@@ -816,13 +838,23 @@ fn direction(how: Shutdown) -> tcp::Shutdown {
 }
 
 impl<R: NameResolver> SocketShutdown for KernelSelector<R> {
-    /// Shut down after the owned output already handed over, waiting for it to be copied for sending.
+    /// Shut down a TCP socket after the owned output already handed over, waiting for it to be copied for sending.
+    ///
+    /// Shut down a connected UDP socket at once: after a read shutdown, a read that finds nothing queued completes closed, as do reads then waiting, and datagrams arriving afterwards, and refusals, are dropped; after a write shutdown, writes fail with `BrokenPipe` (see `base_kernel_net`'s UDP sockets). An unconnected one fails with `NotConnected`, as on Linux, though Linux shuts it down too.
     async fn socket_shutdown(&self, socket: &KernelSocket, how: Shutdown) -> io::Result<()> {
         self.core.check_open()?;
-        let place = socket
-            .place()
-            .ok_or_else(|| io_error(base_kernel_net::Error::NotConnected))?;
         let how = direction(how);
+        let place = match &socket.kind {
+            Kind::Udp(id) => {
+                let mut wakers = network::with(network::UDP, |network| {
+                    network.stack().shutdown_udp(*id, how)
+                })
+                .map_err(io_error)?;
+                network::wake(&mut wakers);
+                return Ok(());
+            }
+            Kind::Tcp(place) => place,
+        };
         let result = wait_for(
             &self.core,
             place,
