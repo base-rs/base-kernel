@@ -75,6 +75,9 @@ jobs:
       # The profiler, which no platform builds: alone, and with GCE's.
       - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features profiler -- -D warnings
       - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features platform-gce,profiler -- -D warnings
+      # The heap cache's counts, which no platform builds: alone, and with the profiler, whose report shows them. Images without the cache are those of `all-platforms` alone above, and without a network driver below.
+      - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features heap-statistics -- -D warnings
+      - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features heap-statistics,profiler -- -D warnings
       - name: Check each platform's image, built for it alone
         run: |
           for platform in qemu firecracker cloud-hypervisor gce; do
@@ -114,6 +117,8 @@ jobs:
         run: |
           cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features profiler -- -D warnings
           cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features platform-gce,profiler -- -D warnings
+      - name: Lint the heap cache's counts, in the profiler's report too
+        run: cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features heap-statistics,profiler -- -D warnings
       - name: Boot the examples and conformance suites built for aarch64
         run: ./test.sh --release --aarch64
 
