@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Echo and HTTP benchmark servers, written once against the scheduler capabilities, for comparing guests:

@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! What caches count, for tuning their [`Limit`]: for each class, the allocations, the cache's hits and misses, the bytes asked for, the batches taken and returned and their blocks; the allocations that bypassed the cache, by class or as larger; and the most memory a cache held at once.

@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! aarch64: the CPU's own instructions and registers, and the steps of booting on QEMU's `virt` machine, Firecracker and Cloud Hypervisor, which start the kernel as a Linux arm64 Image (`boot`) with a device tree.

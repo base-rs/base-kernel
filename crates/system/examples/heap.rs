@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! The heap cache's reclaim (`design/per-cpu-heap-cache.md`): a CPU that finds the heap exhausted has the others return the free blocks their caches hold, and takes them. Exits with status 1 if the check fails.

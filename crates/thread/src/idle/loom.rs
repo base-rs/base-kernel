@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Loom's models of a halting CPU's interrupt, and of a request to an idle CPU, as `crate::sync::model` says.

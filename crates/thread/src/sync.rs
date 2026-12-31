@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! The atomics the protocols work on: core's, as the kernel's threads and CPUs keep theirs, or Loom's when the crate's tests are built with `RUSTFLAGS="--cfg loom"`, a dev-dependency, for its model checks. `model` holds what those share.

@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! A sampling profiler: each CPU's performance counter counts the cycles it runs, not halted, and interrupts it every `period` of them with an interrupt that threads take too, whose handler records the instruction it interrupted. Threads run with interrupts disabled, which a timer's interrupt would sample only in the idle loop, while the counter's samples them wherever they are: on x86_64, a non-maskable interrupt (`x86_64`); on aarch64, which has none, an interrupt whose priority is above the mask threads run behind, built with the profiler, IRQs unmasked (`aarch64`, `arch::gic`). A CPU halted counts no cycles, as x86_64's and Neoverse cores do (QEMU's emulated aarch64 counts on, the samples just after its `WFI` then the time it waited), so the samples are of the CPU used, the idle loop's polling included, and none of the time it waited halted.

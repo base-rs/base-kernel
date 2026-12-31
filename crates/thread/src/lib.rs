@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! The protocols by which base-kernel's threads block and are woken: a thread's park and unpark ([`park`]), a futex wait's giving back of the unpark it may have taken ([`futex`]), and the idle states by which giving a CPU work, or asking its idle loop for something, knows whether to interrupt it ([`idle`]).
