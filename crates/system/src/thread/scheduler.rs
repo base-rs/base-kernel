@@ -88,12 +88,12 @@ pub(crate) fn enqueue(thread: Arc<Thread>) {
     }
 }
 
-/// Make CPU `cpu`'s idle loop pass again, as giving it a thread would, without giving it one: a write to its count of threads made ready ends a poll, or a wait in MWAIT, and a halted CPU is interrupted. What the caller stored before, sequentially consistent, the loop sees as it passes, or, about to halt, as it loads it so after storing that it halts.
+/// Make CPU `cpu`'s idle loop pass again, as giving it a thread would, without giving it one: a write to its count of threads made ready ends a poll, or a wait in MWAIT, and a halted CPU is interrupted, as `base_kernel_thread::idle::needs_interrupt` says. That is not under the CPU's ready queue's lock, as `enqueue`'s is: what the caller stored before, sequentially consistent, the loop sees as it passes, or, about to halt, as it loads it so after storing that it halts.
 #[cfg(feature = "heap-cache")]
 pub(crate) fn nudge(cpu: &cpu::Cpu) {
     cpu.wake.enqueued.fetch_add(1, Ordering::Release);
-    if cpu.wake.idle.load(Ordering::SeqCst) == HALTED {
-        arch::send_wake(cpu.hardware_id);
+    if base_kernel_thread::idle::needs_interrupt(&cpu.wake.idle) {
+        send_wake(cpu.hardware_id);
     }
 }
 
