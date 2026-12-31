@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, check the heap cache's kernel parameter, profile one under load, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and by hand, with and without IPv4 built in, and, given the tap device, ping the network example and send UDP bursts from it; and boot the examples and conformance suites built for aarch64 (`aarch64_check`), which `--aarch64` runs alone: test.sh [--release] [--aarch64]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, check the heap cache's kernel parameter, reclaim and statistics, profile one under load, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and by hand, with and without IPv4 built in, and, given the tap device, ping the network example and send UDP bursts from it; and boot the examples and conformance suites built for aarch64 (`aarch64_check`), which `--aarch64` runs alone: test.sh [--release] [--aarch64]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -422,14 +422,18 @@ uefi_check() {
 	platform_check UEFI multi_queue BASE_KERNEL_BOOT=uefi BASE_KERNEL_FEATURES="--no-default-features --features platform-qemu"
 }
 
-# heap_cache_check [ARCHITECTURE]: the heap cache, built for ARCHITECTURE (x86_64 by default): a `heap-cache=` it cannot parse fails the boot with status 71, saying why, on aarch64 too, where the device tree's is read before the console is up, and one it can is said in the boot log.
+# heap_cache_check [ARCHITECTURE]: the heap cache, built for ARCHITECTURE (x86_64 by default): a `heap-cache=` it cannot parse fails the boot with status 71, saying why, on aarch64 too, where the device tree's is read before the console is up, and one it can is said in the boot log; a CPU that finds the heap exhausted takes the free blocks another idle CPU's cache holds (the `heap` example), by default and with the cache off; and an image with `heap-statistics` prints its table at exit.
 heap_cache_check() {
 	local architecture="${1:-x86_64}" where="" check status cpus parameters example features pattern output actual name
 	[ "$architecture" = x86_64 ] || where=" ($architecture)"
 	local checks=(
 		"71|2|heap-cache=bogus|hello||cannot parse heap-cache=bogus: give \`off\`"
 		"0|2|heap-cache=16K|hello||heap cache of blocks up to 16 KiB, at most"
+		"0|2||heap|heap-statistics|heap: cache of blocks up to 64 KiB"
+		"0|2|heap-cache=off|heap||no heap cache, as \`heap-cache=off\` asks"
+		"0|4||heap||ok   reclaim:"
 	)
+	[ "$architecture" = x86_64 ] && checks+=("0|2||heap||ok   reclaim:")
 	for check in "${checks[@]}"; do
 		IFS='|' read -r status cpus parameters example features pattern <<<"$check"
 		name="heap cache$where: $example on $cpus CPUs${parameters:+, $parameters}${features:+, with $features}"
