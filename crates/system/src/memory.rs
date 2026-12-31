@@ -406,15 +406,7 @@ unsafe fn configure_cache(command_line: &[u8]) {
 /// None: as the cached build's, for one call.
 #[cfg(not(feature = "heap-cache"))]
 unsafe fn configure_cache(command_line: &[u8]) {
-    let end = command_line
-        .windows(2)
-        .position(|window| window == b"--")
-        .unwrap_or(command_line.len());
-    if let Some(value) = command_line[..end]
-        .split(u8::is_ascii_whitespace)
-        .filter_map(|word| word.strip_prefix(b"heap-cache="))
-        .next_back()
-        .filter(|value| *value != b"off")
+    if let Some(value) = base_kernel_heap::parameter(command_line).filter(|value| *value != b"off")
     {
         crate::kprintln!(
             "base-kernel: the heap cache is not built in; ignoring heap-cache={}",

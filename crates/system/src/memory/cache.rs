@@ -54,14 +54,7 @@ pub(crate) unsafe fn configure(command_line: &[u8]) {
     if unsafe { CONFIGURED.get().replace(true) } {
         return;
     }
-    let end = command_line
-        .windows(2)
-        .position(|window| window == b"--")
-        .unwrap_or(command_line.len());
-    let value = command_line[..end]
-        .split(u8::is_ascii_whitespace)
-        .filter_map(|word| word.strip_prefix(b"heap-cache="))
-        .next_back();
+    let value = base_kernel_heap::parameter(command_line);
     let limit = match value.map(|value| (value, Limit::parse(value))) {
         None => Limit::DEFAULT,
         Some((_, Ok(Limit::OFF))) => {

@@ -268,6 +268,18 @@ impl Limit {
     }
 }
 
+/// The value of the kernel parameter `heap-cache=` on `command_line`, for [`Limit::parse`]: of the last, if there are several, among the command line's words before `--`, the kernel's parameters, as against the program's arguments after it; words are split at ASCII whitespace.
+pub fn parameter(command_line: &[u8]) -> Option<&[u8]> {
+    let end = command_line
+        .windows(2)
+        .position(|window| window == b"--")
+        .unwrap_or(command_line.len());
+    command_line[..end]
+        .split(u8::is_ascii_whitespace)
+        .filter_map(|word| word.strip_prefix(b"heap-cache="))
+        .next_back()
+}
+
 /// Why a value of a kernel parameter is not a [`Limit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {

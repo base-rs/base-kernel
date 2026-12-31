@@ -7,7 +7,7 @@
 use crate::statistics::{Bytes, Report, Statistics, Totals};
 use crate::{
     ALIGNMENT, Cache, DEFAULT_LARGEST, LARGEST, LARGEST_ALIGNED, Limit, MOST_MOVED, ParseError,
-    Record, Resize, SizeClass, Source,
+    Record, Resize, SizeClass, Source, parameter,
 };
 use core::alloc::Layout;
 use core::ptr::NonNull;
@@ -212,6 +212,28 @@ fn limits_cache_the_classes_up_to_a_size() {
     // Aligned blocks are cached up to the same size.
     assert!(Limit::up_to(64).class(layout(64, 64)).is_some());
     assert_eq!(Limit::up_to(64).class(layout(65, 64)), None);
+}
+
+#[test]
+fn finds_the_last_kernel_parameter_before_the_program_s_arguments() {
+    for (command_line, value) in [
+        ("", None),
+        ("heap-cache=16K", Some("16K")),
+        ("ip=10.0.0.2/24 heap-cache=4K env=A=B", Some("4K")),
+        ("heap-cache=4K heap-cache=off", Some("off")),
+        ("heap-cache=4K\theap-cache=8K\n", Some("8K")),
+        ("heap-cache=4K -- heap-cache=8K", Some("4K")),
+        ("heap-cache=4K --heap-cache=8K", Some("4K")),
+        ("-- heap-cache=8K", None),
+        ("xheap-cache=8K heap-cache", None),
+        ("heap-cache=", Some("")),
+    ] {
+        assert_eq!(
+            parameter(command_line.as_bytes()),
+            value.map(str::as_bytes),
+            "{command_line:?}"
+        );
+    }
 }
 
 #[test]
