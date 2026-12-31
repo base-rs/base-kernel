@@ -216,9 +216,9 @@ fn allocate_from_heap(layout: Layout) -> *mut u8 {
 /// How long a CPU that found the heap exhausted waits for the others to return their free blocks, in turns of a spin loop: a few milliseconds at most.
 const RECLAIM_SPINS: u32 = 1 << 16;
 
-/// Have every CPU return its free blocks to the heap: this one at once, and each other one at its next allocation or free, or pass of its idle loop, for which it is woken if it idles; and wait for them, a while.
+/// Have every CPU return its free blocks to the heap: this one at once, and each other one at its next allocation or free of a cached class's block (with `heap-statistics`, at any allocation, which `with_cache` counts), or pass of its idle loop, for which it is woken if it idles; and wait for them, a while.
 ///
-/// What an allocation that fails after this is sure of: this CPU's free blocks were all returned, and every other CPU's too, unless it neither allocated, freed nor passed through its idle loop within the wait, as a thread that spins without allocating may not, its blocks then staying with it. Blocks in use stay in use.
+/// What an allocation that fails after this is sure of: this CPU's free blocks were all returned, and every other CPU's too, unless it neither allocated nor freed a cached class's block, nor passed through its idle loop, within the wait, as a thread that spins without allocating may not, its blocks then staying with it. Blocks in use stay in use.
 #[cold]
 #[inline(never)]
 fn reclaim() {
