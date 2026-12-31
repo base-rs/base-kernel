@@ -1,9 +1,9 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use core::sync::atomic::Ordering;
+use crate::sync::Ordering;
 
-/// The atomic byte a protocol's state lives in: core's `AtomicU8`, as the kernel's threads and CPUs keep theirs, or Loom's under `cfg(loom)`, for its model checks; or a test's own, which can make a compare-and-swap fail, as another CPU's write would. Each method is the atomic's own, inlined.
+/// The atomic byte a protocol's state lives in: `crate::sync`'s `AtomicU8`: core's, as the kernel's threads and CPUs keep theirs, or Loom's under `cfg(loom)`, for its models; or a test's own, which can make a compare-and-swap fail, as another CPU's write would. Each method is the atomic's own, inlined.
 pub trait AtomicState {
     fn load(&self, order: Ordering) -> u8;
     fn store(&self, value: u8, order: Ordering);
@@ -24,10 +24,7 @@ pub trait AtomicState {
     ) -> Result<u8, u8>;
 }
 
-#[cfg(not(loom))]
-use core::sync::atomic::AtomicU8;
-#[cfg(loom)]
-use loom::sync::atomic::AtomicU8;
+use crate::sync::AtomicU8;
 
 impl AtomicState for AtomicU8 {
     #[inline(always)]

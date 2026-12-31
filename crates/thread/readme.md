@@ -5,5 +5,5 @@ The protocols by which [`base-kernel`](https://github.com/base-rs/base-kernel)'s
 [Loom](https://github.com/tokio-rs/loom) checks them, every interleaving of a few threads within a bound on preemptions:
 
 ```bash
-RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=6 cargo test --release --package base-kernel-thread --test loom
+RUSTFLAGS="--cfg loom" cargo test --release --package base-kernel-thread --lib loom::
 ```

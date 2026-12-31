@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! A thread's park and unpark, with the semantics of `std::thread::park`: one token, which an `unpark` gives and the next `park` takes, returning at once, and the `park` that takes it sees everything written before the `unpark` that gave it.
@@ -6,7 +7,7 @@
 //! A thread's state is `RUNNING`, `PARKED` or `NOTIFIED`. The kernel's `park` takes a notification ([`take_notification`]); or, not notified, and its timed wait queued, marks the thread parked ([`try_park`]) and switches to its CPU's idle loop, unless an `unpark` came in between. The kernel's `unpark` notifies the thread, or ends its park ([`unpark`]), making it ready on its CPU; and its idle loop ends a park whose deadline has passed, or whose thread runs a service, the same way ([`wake_parked`]).
 
 use crate::AtomicState;
-use core::sync::atomic::Ordering;
+use crate::sync::Ordering;
 
 /// Running, or ready to run.
 pub const RUNNING: u8 = 0;
@@ -63,5 +64,7 @@ pub fn wake_parked(state: &impl AtomicState) -> bool {
         .is_ok()
 }
 
+#[cfg(all(test, loom))]
+mod loom;
 #[cfg(all(test, not(loom)))]
 mod tests;

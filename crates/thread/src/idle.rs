@@ -6,7 +6,7 @@
 //! Its idle loop, finding nothing to run under its ready queue's lock, says how it will wait ([`announce`]) before it releases the lock; a CPU that makes a thread ready there, under the same lock, then sees whether the loop is halting ([`needs_interrupt`]), and if so interrupts it once the lock is released. The CPU runs with interrupts masked until it halts, and an interrupt sent meanwhile stays pending and ends the halt at once (x86's `sti; hlt`, aarch64's `wfi`), so that it runs the thread. A polling CPU, or one waiting in MWAIT, sees the write to its count of threads made ready instead, which the kernel keeps beside this state; the loop stores `BUSY` again, outside the lock, once it is done waiting.
 
 use crate::AtomicState;
-use core::sync::atomic::Ordering;
+use crate::sync::Ordering;
 
 /// Running a thread or the idle loop.
 pub const BUSY: u8 = 0;
@@ -36,5 +36,7 @@ pub fn needs_interrupt(idle: &impl AtomicState) -> bool {
     idle.load(Ordering::SeqCst) == HALTED
 }
 
+#[cfg(all(test, loom))]
+mod loom;
 #[cfg(all(test, not(loom)))]
 mod tests;

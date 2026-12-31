@@ -39,21 +39,21 @@ jobs:
           cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
           cargo test --workspace --locked --no-default-features
 
-  # Loom's model checks of `base-kernel-thread`, the protocols by which the kernel's threads block and are woken: every interleaving of a few threads within six preemptions each, which takes about a minute; unbounded, they take several.
+  # Loom's models of `base-kernel-thread`, the protocols by which the kernel's threads block and are woken: every interleaving of a few threads within the bound on preemptions each model sets, which takes about a minute.
   loom:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       RUSTFLAGS: --cfg loom
-      LOOM_MAX_PREEMPTIONS: 6
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: clippy
           cache-shared-key: loom-v1
-      - run: cargo clippy --package base-kernel-thread --all-targets --locked -- -D warnings
-      - run: cargo test --release --package base-kernel-thread --test loom --locked
+      # The tests alone: under `cfg(loom)` the crate's atomics are Loom's, a dev-dependency.
+      - run: cargo clippy --package base-kernel-thread --tests --locked -- -D warnings
+      - run: cargo test --release --package base-kernel-thread --lib --locked loom::
 
   # The kernel on its target: Clippy, then every example booted in QEMU with KVM, including answering pings on a tap device.
   kernel:

@@ -24,5 +24,7 @@ pub fn wait<T>(
     result
 }
 
+#[cfg(all(test, loom))]
+mod loom;
 #[cfg(all(test, not(loom)))]
 mod tests;
