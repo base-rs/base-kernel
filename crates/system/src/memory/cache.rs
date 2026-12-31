@@ -182,7 +182,7 @@ pub fn allocate(layout: Layout) -> *mut u8 {
     }
 }
 
-/// Allocate from the heap itself. If it is exhausted, have every CPU return its cached blocks to it (`reclaim`), and try again, unless the caches are off, and so hold none.
+/// Allocate from the heap itself. If it is exhausted, have every CPU return its cached blocks to it (`reclaim`), and try again: unless the caches are off, and so hold none, or the block is larger than all the heap's memory together, which no blocks returned would make room for.
 #[inline(never)]
 fn allocate_from_heap(layout: Layout) -> *mut u8 {
     if layout.size() == 0 {
@@ -192,7 +192,7 @@ fn allocate_from_heap(layout: Layout) -> *mut u8 {
     let allocate = || unsafe { HEAP.lock().0.allocate(layout) };
     allocate()
         .or_else(|| {
-            if limit() == Limit::OFF {
+            if limit() == Limit::OFF || layout.size() > super::heap_bytes() {
                 return None;
             }
             reclaim();

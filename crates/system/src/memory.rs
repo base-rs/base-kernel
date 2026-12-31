@@ -62,6 +62,26 @@ unsafe impl Send for Heap {}
 #[used]
 static HEAP: Padded<Mutex<Heap>> = Padded(Mutex::new(Heap(Talc::new(Manual))));
 
+/// The memory given to the heap, in bytes, its arenas together, which no block it allocates is larger than: so that no CPU is asked for its cached blocks for a larger one (`cache::allocate_from_heap`). Added to by the boot CPU alone, before any other starts.
+#[cfg(feature = "heap-cache")]
+static HEAP_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The memory given to the heap, as `HEAP_BYTES` says.
+#[cfg(feature = "heap-cache")]
+pub(crate) fn heap_bytes() -> usize {
+    HEAP_BYTES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count `bytes` given to the heap (`HEAP_BYTES`).
+#[cfg(feature = "heap-cache")]
+fn claimed(bytes: usize) {
+    HEAP_BYTES.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Without the cache, nothing counts the heap's memory.
+#[cfg(not(feature = "heap-cache"))]
+fn claimed(_bytes: usize) {}
+
 /// A small arena in the image, for what is allocated before `init`: on aarch64, the device tree, which the console and the memory map are read from, is parsed into vectors first. In the image, so that `init` does not claim it again.
 #[cfg(target_arch = "aarch64")]
 #[repr(C, align(4096))]
@@ -79,11 +99,15 @@ static BOOT_ARENA_CLAIMED: core::sync::atomic::AtomicBool =
 pub fn claim_boot_arena() {
     if !BOOT_ARENA_CLAIMED.swap(true, core::sync::atomic::Ordering::Relaxed) {
         // SAFETY: The arena is the image's, used by nothing else, and claimed once.
-        unsafe {
+        if unsafe {
             HEAP.lock()
                 .0
                 .claim(BOOT_ARENA.get().cast(), core::mem::size_of::<BootArena>())
-        };
+        }
+        .is_some()
+        {
+            claimed(core::mem::size_of::<BootArena>());
+        }
         #[cfg(feature = "heap-cache")]
         if let Some(command_line) = crate::arch::device_tree_command_line() {
             // SAFETY: On the boot CPU, as the first claim is, before any other starts; the parse's vectors, the heap's only blocks, were freed as it returned.
@@ -157,6 +181,7 @@ pub unsafe fn init(info: &BootInfo) -> Result<(), &'static str> {
         }
     }
     drop(heap);
+    claimed(total as usize);
     if total == 0 {
         return Err("the memory map has no usable RAM for the heap");
     }
