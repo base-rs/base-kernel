@@ -8,7 +8,7 @@
 //!
 //! Arguments: `[--tokio] echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
-//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, which allocates nothing, but `GET /work?allocations=N`, which does what a handler that allocates does (see `work`) and answers with JSON, or, for 0, as any other request; `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. On Linux, the same two requests run `perf`, as root, sampling every CPU, kernel and program alike, and the stop answers with `perf report`'s flat profile instead, already named, or 409 where perf is missing or not running. Without either profiler, they answer 404.
+//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, which allocates nothing, but `GET /work?allocations=N`, which does what a handler that allocates does (see `work`) and answers with JSON, or, for 0, as any other request, or, beyond `MOST_ALLOCATIONS`, with 400; `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. On Linux, the same two requests run `perf`, as root, sampling every CPU, kernel and program alike, and the stop answers with `perf report`'s flat profile instead, already named, or 409 where perf is missing or not running. Without either profiler, they answer 404.
 
 // The shared code serves the Linux guest and ours; on the host, this example builds to a message.
 #![cfg_attr(
@@ -172,6 +172,9 @@ where
     }
 }
 
+/// The most fields a `/work` request may ask for: far more than the benchmark's 16 and 64, and so few that the largest request, its fields up to 16 KiB each, holds 16 MiB at most until its log frees it.
+const MOST_ALLOCATIONS: usize = 1024;
+
 /// The start of a `/work` request's line.
 const WORK: &[u8] = b"GET /work?";
 
@@ -181,14 +184,36 @@ fn is_work(request: &[u8]) -> bool {
     request.get(5) == Some(&WORK[5]) && request.starts_with(WORK)
 }
 
-/// How many fields a `/work` request, `request`, asks for: its `allocations`; 0 if it names none. Out of line, out of the connection's poll, which calls it only for a request that begins as `/work`'s do.
+/// How many fields a `/work` request, `request`, asks for: its `allocations`; 0 if it names none, and the most a `usize` holds for a number larger. Out of line, out of the connection's poll, which calls it only for a request that begins as `/work`'s do.
 #[inline(never)]
 fn allocations(request: &[u8]) -> usize {
     request
         .strip_prefix(b"GET /work?allocations=")
         .and_then(|rest| rest.split(|&byte| byte == b' ').next())
-        .and_then(|count| std::str::from_utf8(count).ok()?.parse::<usize>().ok())
+        .and_then(
+            |count| match std::str::from_utf8(count).ok()?.parse::<usize>() {
+                Ok(count) => Some(count),
+                Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => {
+                    Some(usize::MAX)
+                }
+                Err(_) => None,
+            },
+        )
         .unwrap_or(0)
+}
+
+/// Answer a `/work` request for more than `MOST_ALLOCATIONS` fields, into `output`, with 400.
+#[cold]
+#[inline(never)]
+fn too_many(output: &mut Vec<u8>) {
+    let body = format!("at most {MOST_ALLOCATIONS} allocations a request\n");
+    output.extend_from_slice(
+        format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
 }
 
 /// Answer `request`, any but a `/work` request that allocates, into `output`: out of the connection's poll, which answers the requests other than `/cpu` and `/profile/` itself.
@@ -282,7 +307,10 @@ where
             let request = &input[consumed..consumed + end];
             match allocations(request) {
                 0 => answer(request, output),
-                allocations => work(request, allocations, &mut sizes, &log.shared, output),
+                allocations @ 1..=MOST_ALLOCATIONS => {
+                    work(request, allocations, &mut sizes, &log.shared, output)
+                }
+                _ => too_many(output),
             }
             consumed += end + 4;
         }
