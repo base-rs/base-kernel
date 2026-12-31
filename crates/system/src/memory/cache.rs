@@ -182,7 +182,7 @@ pub fn allocate(layout: Layout) -> *mut u8 {
     }
 }
 
-/// Allocate from the heap itself. If it is exhausted, have every CPU return its cached blocks to it (`reclaim`), and try again.
+/// Allocate from the heap itself. If it is exhausted, have every CPU return its cached blocks to it (`reclaim`), and try again, unless the caches are off, and so hold none.
 #[inline(never)]
 fn allocate_from_heap(layout: Layout) -> *mut u8 {
     if layout.size() == 0 {
@@ -192,6 +192,9 @@ fn allocate_from_heap(layout: Layout) -> *mut u8 {
     let allocate = || unsafe { HEAP.lock().0.allocate(layout) };
     allocate()
         .or_else(|| {
+            if limit() == Limit::OFF {
+                return None;
+            }
             reclaim();
             allocate()
         })
@@ -240,8 +243,13 @@ pub(crate) fn idle(cpu: &Cpu) {
 }
 
 /// From CPU `cpu`'s idle loop as it is about to halt or wait, having said so: return its free blocks if another CPU asked (`reclaim`), as it looks sequentially consistently, so that it sees the request, or the CPU asking sees it halting and interrupts it (`base_kernel_thread::idle::asked_before_halting`); and otherwise those beyond one batch of each class, so that a CPU that sleeps keeps little memory from the others (`Cache::trim`).
+///
+/// With the caches off, nothing asks, and there is nothing to trim.
 #[inline]
 pub(crate) fn halting(cpu: &Cpu) {
+    if limit() == Limit::OFF {
+        return;
+    }
     let asked = base_kernel_thread::idle::asked_before_halting(&cpu.heap_cache_reclaimed);
     // If asked, `with_cache` returns them, its own load seeing the flag that this one saw.
     with_cache(|cache| {
