@@ -40,6 +40,8 @@ platform-gce = ["ipv4", "timer-tsc-deadline", "timer-apic-oneshot", "pci-ports",
 
 [dependencies]
 base-kernel-net = { path = "../net", version = "0.1.0", default-features = false }
+# The protocols by which threads block and are woken, which Loom checks on the host.
+base-kernel-thread = { path = "../thread", version = "0.1.0" }
 base-kernel-gvnic = { path = "../gvnic", version = "0.1.0", optional = true }
 # The types of the functions the standard library calls, at the version it was built with.
 hermit-abi = "=0.5.2"

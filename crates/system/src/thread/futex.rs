@@ -48,24 +48,28 @@ pub unsafe fn wait(address: *mut u32, expected: u32, deadline: Option<u64>) -> i
             thread: thread.clone(),
         });
     }
-    // The thread's one unpark token is shared with whatever else unparks it, such as a network shard's interrupt, or the waker of the driver a worker's turn parks in: a park that returns with the thread still waiting, before its deadline, took a token meant for one of those, which is given back once the wait ends, so that their next park returns at once rather than sleep to its deadline, the wake lost. The wait parks again meanwhile, as giving the token back at once would make each of the caller's waits again return at once, spinning until the futex's wake.
-    let result = loop {
-        scheduler::park(deadline);
-        let mut waiters = bucket(key).lock();
-        let Some(index) = waiters
-            .iter()
-            .position(|waiter| Arc::ptr_eq(&waiter.thread, &thread))
-        else {
-            break 0;
-        };
-        if deadline.is_some_and(|deadline| time::monotonic_nanoseconds() >= deadline) {
-            waiters.remove(index);
-            break -errno::ETIMEDOUT;
-        }
-    };
-    // Given back whether or not a park was seen to take another's: an unpark pending as the wait began and the futex's wake before its first park make one token, which that park takes with the thread woken, as if the futex's alone, the other wake otherwise lost. Giving it back always costs at most one extra pass of the thread's next park.
-    scheduler::unpark(&thread);
-    result
+    // Parked until no longer listed, or past the deadline, and the thread's unpark given back as it ends, as `base_kernel_thread::futex::wait` says why: a park that returns with the thread still waiting took a token meant for whatever else unparks it.
+    base_kernel_thread::futex::wait(
+        #[inline(always)]
+        || scheduler::park(deadline),
+        #[inline(always)]
+        || {
+            let mut waiters = bucket(key).lock();
+            let Some(index) = waiters
+                .iter()
+                .position(|waiter| Arc::ptr_eq(&waiter.thread, &thread))
+            else {
+                return Some(0);
+            };
+            if deadline.is_some_and(|deadline| time::monotonic_nanoseconds() >= deadline) {
+                waiters.remove(index);
+                return Some(-errno::ETIMEDOUT);
+            }
+            None
+        },
+        #[inline(always)]
+        || scheduler::unpark(&thread),
+    )
 }
 
 /// Wake up to `count` threads waiting on `address`, in the order they began waiting. Returns how many were woken.

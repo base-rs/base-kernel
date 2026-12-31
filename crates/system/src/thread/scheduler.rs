@@ -18,11 +18,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use hermit_abi::Tid;
 
-/// A CPU's idle states: running a thread or its idle loop, polling for work, for `POLL_NANOSECONDS` at most, halted, or waiting in MWAIT, which a write to its count of threads made ready ends, as it ends a poll.
-pub(crate) const BUSY: u8 = 0;
-pub(crate) const POLLING: u8 = 1;
-pub(crate) const HALTED: u8 = 2;
-pub(crate) const WAITING: u8 = 3;
+/// A CPU's idle states: running a thread or its idle loop, polling for work, for `POLL_NANOSECONDS` at most, halted, or waiting in MWAIT, which a write to its count of threads made ready ends, as it ends a poll (`base_kernel_thread::idle`).
+pub(crate) use base_kernel_thread::idle::{BUSY, HALTED, POLLING, WAITING};
 
 /// How long an idle CPU polls for work before halting, or before it looks again, polling only.
 pub(crate) const POLL_NANOSECONDS: u64 = 50_000;
@@ -60,12 +57,8 @@ pub fn configure<'a>(parameters: impl Iterator<Item = &'a [u8]>) {
     }
 }
 
-/// Running, or ready to run.
-pub(crate) const RUNNING: u8 = 0;
-/// Blocked in `park`, until an `unpark`.
-pub(crate) const PARKED: u8 = 1;
-/// Running, with an `unpark` that the next `park` consumes.
-pub(crate) const NOTIFIED: u8 = 2;
+/// A thread's states: running, parked or notified (`base_kernel_thread::park`).
+pub(crate) use base_kernel_thread::park::RUNNING;
 
 pub(crate) struct Queue {
     ready: VecDeque<Arc<Thread>>,
@@ -88,31 +81,17 @@ pub(crate) fn enqueue(thread: Arc<Thread>) {
     let mut queue = target.wake.queue.lock();
     queue.ready.push_back(thread);
     target.wake.enqueued.fetch_add(1, Ordering::Release);
-    let halted = target.wake.idle.load(Ordering::SeqCst) == HALTED;
+    let halted = base_kernel_thread::idle::needs_interrupt(&target.wake.idle);
     drop(queue);
     if halted {
         send_wake(target.hardware_id);
     }
 }
 
-/// End `thread`'s `park`, or make its next `park` return at once.
-///
-/// The `park` that takes the notification sees everything written before the `unpark`, as with `std::thread::park`. So this writes the state even when the thread is already notified, by an earlier `unpark`: without the write, the `park` could take that one's notification, not see what was written before this one, and leave the thread to park again with nothing to wake it.
+/// End `thread`'s `park`, or make its next `park` return at once, as `base_kernel_thread::park::unpark` says: the `park` that takes the notification sees everything written before the `unpark`, as with `std::thread::park`.
 pub fn unpark(thread: &Arc<Thread>) {
-    let mut state = thread.state.load(Ordering::Acquire);
-    loop {
-        let next = match state {
-            PARKED => RUNNING,
-            _ => NOTIFIED,
-        };
-        match thread
-            .state
-            .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(PARKED) => return enqueue(thread.clone()),
-            Ok(_) => return,
-            Err(actual) => state = actual,
-        }
+    if base_kernel_thread::park::unpark(&thread.state) {
+        enqueue(thread.clone());
     }
 }
 
@@ -123,11 +102,7 @@ pub fn park(deadline: Option<u64>) {
     let cpu = cpu::current();
     // SAFETY: The running thread, which its CPU's idle loop (or, for the main thread, `start_main`) keeps alive while it runs: borrowed, rather than counted, for the park.
     let thread = unsafe { &*cpu.current.get() };
-    if thread
-        .state
-        .compare_exchange(NOTIFIED, RUNNING, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
-    {
+    if base_kernel_thread::park::take_notification(&thread.state) {
         return;
     }
     if deadline.is_some_and(|deadline| time::monotonic_nanoseconds() >= deadline) {
@@ -145,15 +120,9 @@ pub fn park(deadline: Option<u64>) {
             queue.timers.insert((deadline, thread.id), entry);
         }
     }
-    match thread
-        .state
-        .compare_exchange(RUNNING, PARKED, Ordering::AcqRel, Ordering::Acquire)
-    {
-        Ok(_) => switch_to_idle(thread),
-        // An `unpark` arrived in between, and others may have followed it. This reads the last one's write, to see everything written before it.
-        Err(_) => {
-            thread.state.swap(RUNNING, Ordering::Acquire);
-        }
+    // Unless an `unpark` arrived in between, whose notification this takes.
+    if base_kernel_thread::park::try_park(&thread.state) {
+        switch_to_idle(thread);
     }
 }
 
@@ -223,14 +192,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 let next = queue.ready.pop_front();
                 if next.is_none() {
                     // Waiting in MWAIT, a CPU is woken by the count's write, as a polling one is.
-                    cpu.wake.idle.store(
-                        match (polled, mwait) {
-                            (false, _) => POLLING,
-                            (true, false) => HALTED,
-                            (true, true) => WAITING,
-                        },
-                        Ordering::SeqCst,
-                    );
+                    base_kernel_thread::idle::announce(&cpu.wake.idle, polled, mwait);
                 }
                 // The count as the queue was found empty, under its lock, so that a thread made ready since, even before the monitor is armed, ends the wait.
                 let enqueued = cpu.wake.enqueued.load(Ordering::Acquire);
@@ -253,11 +215,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
         if !expired.is_empty() {
             for thread in expired.drain(..) {
                 // A thread woken otherwise since it parked for the deadline, which its wait was kept past (see `park`), sees it pass itself, as it looks again: unparking it too would only end its next park at once.
-                if thread
-                    .state
-                    .compare_exchange(PARKED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
+                if base_kernel_thread::park::wake_parked(&thread.state) {
                     enqueue(thread);
                 }
             }
@@ -273,11 +231,7 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
             super::service::Idle::Claimed(thread) => {
                 cpu.wake.idle.store(BUSY, Ordering::SeqCst);
                 // It waits in `park`, nothing having been ready to run here: run it now, rather than behind a thread made ready here meanwhile, which might stall before it ran.
-                if thread
-                    .state
-                    .compare_exchange(PARKED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
+                if !base_kernel_thread::park::wake_parked(&thread.state) {
                     // Not parked, it is ready to run already.
                     polled = false;
                     continue;

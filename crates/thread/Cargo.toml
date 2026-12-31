@@ -1,0 +1,17 @@
+[package]
+name = "base-kernel-thread"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/base-rs/base-kernel"
+description = "base-kernel's protocols for blocking and waking threads: no_std and independent of the kernel, so that they build and test on the host, and Loom checks them."
+readme = "readme.md"
+include = ["src/**", "Cargo.toml", "readme.md", "license.md"]
+
+# Loom's atomics in place of core's, for its model checks (`tests/loom.rs`), with `RUSTFLAGS="--cfg loom"`.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
