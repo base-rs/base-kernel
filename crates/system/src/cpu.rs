@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Per-CPU data, addressed through a register of each CPU's own (`arch::cpu_base`): x86_64's GS base, aarch64's `TPIDR_EL1`.
@@ -32,6 +33,23 @@ pub struct Cpu {
     /// The time the idle loop has spent waiting for work, polling or halted, in nanoseconds, to the end of its last wait: what of the CPU no thread or device used; and when the wait it is in began, or 0 while it is not waiting. Written by this CPU alone.
     pub(crate) idle_nanoseconds: AtomicU64,
     pub(crate) idle_since: AtomicU64,
+    /// Memory this CPU freed and can allocate again without the heap's lock (`memory::cache`). Use it through `memory::cache::with_cache`.
+    #[cfg(feature = "heap-cache")]
+    pub(crate) free_blocks: UnsafeCell<crate::memory::cache::FreeBlocks>,
+    /// Marked by another CPU that found the heap exhausted, so that this one returns its free blocks, and by this one's idle loop as it waits, so that the other knows it answers once the wait ends (`memory::cache::reclaim`, `base_kernel_thread::idle`).
+    #[cfg(feature = "heap-cache")]
+    pub(crate) heap_cache_request: AtomicU8,
+    /// Whether this CPU is using its cache, so that a debug build stops at a handler that allocates or frees meanwhile.
+    #[cfg(all(feature = "heap-cache", debug_assertions))]
+    pub(crate) heap_cache_entered: Cell<bool>,
+    /// The requests for this CPU's free blocks, counted by the CPUs that make them, and the latest it has answered, by that count (`base_kernel_thread::idle::answer`).
+    #[cfg(feature = "heap-cache")]
+    pub(crate) heap_cache_requests: AtomicU64,
+    #[cfg(feature = "heap-cache")]
+    pub(crate) heap_cache_answered: AtomicU64,
+    /// What this CPU's cache has done, for tuning it; written by this CPU alone, and read by any, beside the cache (`memory::cache::statistics`).
+    #[cfg(feature = "heap-statistics")]
+    pub(crate) heap_statistics: base_kernel_heap::statistics::Statistics,
     /// The thread to wake, or handler to run, for each device vector.
     pub(crate) interrupt_threads:
         Mutex<[Option<crate::interrupt::Target>; crate::interrupt::DEVICE_VECTORS]>,
@@ -48,7 +66,7 @@ pub(crate) struct Wake {
     pub(crate) idle: AtomicU8,
 }
 
-// SAFETY: `idle_stack_pointer` and `current` are accessed only by their own CPU; everything else is synchronized.
+// SAFETY: `idle_stack_pointer`, `current`, `free_blocks` and `heap_cache_entered` are accessed only by their own CPU; everything else is synchronized.
 unsafe impl Sync for Cpu {}
 
 // SAFETY: As for `Sync`: the table is built on the boot CPU, and each CPU uses its own cells.
@@ -77,6 +95,18 @@ pub fn init(hardware_ids: Vec<u32>) {
                 late_eoi: AtomicU64::new(0),
                 idle_nanoseconds: AtomicU64::new(0),
                 idle_since: AtomicU64::new(0),
+                #[cfg(feature = "heap-cache")]
+                free_blocks: UnsafeCell::new(crate::memory::cache::free_blocks()),
+                #[cfg(feature = "heap-cache")]
+                heap_cache_request: AtomicU8::new(0),
+                #[cfg(all(feature = "heap-cache", debug_assertions))]
+                heap_cache_entered: Cell::new(false),
+                #[cfg(feature = "heap-cache")]
+                heap_cache_requests: AtomicU64::new(0),
+                #[cfg(feature = "heap-cache")]
+                heap_cache_answered: AtomicU64::new(0),
+                #[cfg(feature = "heap-statistics")]
+                heap_statistics: base_kernel_heap::statistics::Statistics::new(),
                 interrupt_threads: Mutex::new([const { None }; crate::interrupt::DEVICE_VECTORS]),
             })
             .collect()

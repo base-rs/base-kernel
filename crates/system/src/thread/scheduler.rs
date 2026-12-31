@@ -88,6 +88,15 @@ pub(crate) fn enqueue(thread: Arc<Thread>) {
     }
 }
 
+/// Make CPU `cpu`'s idle loop pass again, as giving it a thread would, without giving it one: a write to its count of threads made ready ends a poll, or a wait in MWAIT, and a halted CPU is interrupted, as `base_kernel_thread::idle::needs_interrupt` says. That is not under the CPU's ready queue's lock, as `enqueue`'s is: a request the caller marked before (`base_kernel_thread::idle::ask`) the loop sees as its wait ends, if it was in one, as it would otherwise begin one, or as it next passes. One that finds the loop in a wait sees it halting, if it halts, as the loop announced it before it began the wait.
+#[cfg(feature = "heap-cache")]
+pub(crate) fn nudge(cpu: &cpu::Cpu) {
+    cpu.wake.enqueued.fetch_add(1, Ordering::Release);
+    if base_kernel_thread::idle::needs_interrupt(&cpu.wake.idle) {
+        send_wake(cpu.hardware_id);
+    }
+}
+
 /// End `thread`'s `park`, or make its next `park` return at once, as `base_kernel_thread::park::unpark` says: the `park` that takes the notification sees everything written before the `unpark`, as with `std::thread::park`.
 pub fn unpark(thread: &Arc<Thread>) {
     if base_kernel_thread::park::unpark(&thread.state) {
@@ -177,6 +186,9 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
         crate::profile::attend(index);
         // Device interrupts raised since the last pass wake their threads onto this queue.
         crate::interrupt::dispatch(cpu);
+        // Another CPU that found the heap exhausted may have asked for this one's free blocks.
+        #[cfg(feature = "heap-cache")]
+        crate::memory::cache::idle(cpu);
         let now = time::monotonic_nanoseconds();
         let (next, deadline, enqueued, leaves) = {
             let mut queue = cpu.wake.queue.lock();
@@ -267,6 +279,8 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                     cpu.wake.enqueued.load(Ordering::Acquire) == enqueued
                         && cpu.interrupts.load(Ordering::Relaxed) == 0
                 };
+                #[cfg(feature = "heap-cache")]
+                crate::memory::cache::begin_wait(cpu);
                 let since = cpu.begin_idle();
                 arch::enable_interrupts();
                 while quiet() && time::monotonic_nanoseconds() < end {
@@ -274,16 +288,23 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                 }
                 arch::disable_interrupts();
                 cpu.end_idle(since);
+                #[cfg(feature = "heap-cache")]
+                crate::memory::cache::end_wait(cpu);
                 // Polling only, it polls again, never halting, once it has looked for timers due and work.
                 polled = quiet() && !poll;
                 cpu.wake.idle.store(BUSY, Ordering::SeqCst);
             }
             None if mwait => {
+                // Having polled, and so idle a while: keeping little of the heap from the others.
+                #[cfg(feature = "heap-cache")]
+                crate::memory::cache::halting();
                 // Having polled: until work arrives, a device interrupts, or a timer is due, the monitor armed first, so that a write after the check below still ends the wait.
                 let longest = time::monotonic_nanoseconds() + MWAIT_NANOSECONDS;
                 set_deadline(Some(
                     deadline.map_or(longest, |deadline| deadline.min(longest)),
                 ));
+                #[cfg(feature = "heap-cache")]
+                crate::memory::cache::begin_wait(cpu);
                 let since = cpu.begin_idle();
                 arch::monitor((&raw const cpu.wake.enqueued).cast());
                 if cpu.wake.enqueued.load(Ordering::Acquire) == enqueued
@@ -292,15 +313,24 @@ pub(crate) extern "C" fn idle_entry(index: usize) -> ! {
                     arch::wait_for_write_or_interrupt();
                 }
                 cpu.end_idle(since);
+                #[cfg(feature = "heap-cache")]
+                crate::memory::cache::end_wait(cpu);
                 // Woken, it polls first again when next idle, as after halting.
                 polled = false;
                 cpu.wake.idle.store(BUSY, Ordering::SeqCst);
             }
             None => {
+                // As before waiting in MWAIT.
+                #[cfg(feature = "heap-cache")]
+                crate::memory::cache::halting();
                 set_deadline(deadline);
+                #[cfg(feature = "heap-cache")]
+                crate::memory::cache::begin_wait(cpu);
                 let since = cpu.begin_idle();
                 arch::wait_for_interrupt();
                 cpu.end_idle(since);
+                #[cfg(feature = "heap-cache")]
+                crate::memory::cache::end_wait(cpu);
                 polled = false;
                 cpu.wake.idle.store(BUSY, Ordering::SeqCst);
             }

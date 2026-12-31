@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Echo and HTTP benchmark servers, written once against the scheduler capabilities, for comparing guests:
@@ -8,7 +9,7 @@
 //!
 //! Arguments: `[--tokio] echo|http|both PORT [ADDRESS/PREFIX]`; `both` serves echo on PORT and HTTP on the next. The address is used only by the Linux init; our kernel takes its address from the kernel parameter `ip=`.
 //!
-//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, but `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. On Linux, the same two requests run `perf`, as root, sampling every CPU, kernel and program alike, and the stop answers with `perf report`'s flat profile instead, already named, or 409 where perf is missing or not running. Without either profiler, they answer 404.
+//! `echo` returns every byte it reads, for the `base-scheduler-benchmark-echo` client. `http` answers every HTTP/1.1 request on a kept-alive connection with a fixed "Hello, world!" response, which allocates nothing, but `GET /work?allocations=N`, which does what a handler that allocates does (see `work`) and answers with JSON, or, for 0, as any other request, or, beyond `MOST_ALLOCATIONS`, with 400; `GET /cpu`, which it answers with how long the CPUs have been idle, as JSON: `{"cpus": N, "now_ns": T, "idle_ns": I, "steal_ns": S}`, the idle time all told, the time now, by a monotonic clock, and, on Linux, the time the hypervisor took, so that a client that asks before and after a measurement knows how busy the CPUs were through it, on either kernel; and, on our kernel built with the `profiler` feature, `GET /profile/start?rate=N`, which begins sampling each CPU N times a second of the cycles it runs, and `GET /profile/stop`, which ends it and answers with what it found, as text: `rate`, `nanoseconds`, a `cpu INDEX SAMPLES DROPPED STRAY` line for each CPU, and then a `0xADDRESS[,0xCALLER...] COUNT` line for each stack sampled, the interrupted instruction and its callers' return addresses, as far as frame pointers give them, the most sampled first, for `bench/profile.py` to name with the program's ELF. On Linux, the same two requests run `perf`, as root, sampling every CPU, kernel and program alike, and the stop answers with `perf report`'s flat profile instead, already named, or 409 where perf is missing or not running. Without either profiler, they answer 404.
 
 // The shared code serves the Linux guest and ours; on the host, this example builds to a message.
 #![cfg_attr(
@@ -22,11 +23,12 @@ use base_scheduler::{
     SocketStreamWriting, SocketType, Spawn, TcpNoDelay,
 };
 use std::{
-    future::Future,
+    fmt::Write,
+    future::{Future, poll_fn},
     io,
     pin::Pin,
-    sync::Arc,
-    task::{Context, Waker},
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
 };
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -103,18 +105,223 @@ where
     }
 }
 
-async fn http<S>(scheduler: &S, socket: &S::Socket) -> io::Result<()>
+/// A connection's HTTP future, an `async` block: an `async fn` copies its arguments into locals of its own, and would keep `scheduler` twice, since it is used after awaiting.
+#[allow(
+    clippy::manual_async_fn,
+    reason = "an `async fn` would keep `scheduler` twice in every connection's future"
+)]
+fn http<'a, S>(scheduler: &'a S, socket: &'a S::Socket) -> impl Future<Output = io::Result<()>> + 'a
 where
-    S: SocketStreamReading + SocketStreamWriting,
+    S: SocketStreamReading + SocketStreamWriting + Spawn,
     S::Socket: 'static,
 {
+    async move {
+        let never = Cancellation::never();
+        let mut reader = scheduler.socket_stream_reader(socket)?;
+        let mut writer = scheduler.socket_stream_writer(socket)?;
+        let mut input = vec![0; BUFFER_SIZE];
+        let mut filled = 0;
+        let mut output = Vec::new();
+        'connection: loop {
+            if filled == input.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request headers too large",
+                ));
+            }
+            let count = reader.read_into(&mut input[filled..], &never).await?;
+            if count == 0 {
+                return Ok(());
+            }
+            filled += count;
+            // Answer each complete request; requests without bodies end with an empty line.
+            let mut consumed = 0;
+            while let Some(end) = input[consumed..filled]
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let request = &input[consumed..consumed + end];
+                if request.starts_with(b"GET /cpu ") || request.starts_with(b"GET /profile/") {
+                    answer(request, &mut output);
+                } else if is_work(request) && allocations(request) != 0 {
+                    input.copy_within(consumed..filled, 0);
+                    filled -= consumed;
+                    break 'connection;
+                } else {
+                    output.extend_from_slice(RESPONSE);
+                }
+                consumed += end + 4;
+            }
+            input.copy_within(consumed..filled, 0);
+            filled -= consumed;
+            let mut sent = 0;
+            while sent < output.len() {
+                sent += writer.write(&output[sent..], &never).await?;
+            }
+            output.clear();
+        }
+        // The rest of the connection, from its first `/work` request, in a future of its own, so that a connection that never asks for work holds none of its state. It borrows what it needs: moving it there would give this future flags for what it moved.
+        working(
+            scheduler,
+            &mut reader,
+            &mut writer,
+            &mut input,
+            filled,
+            &mut output,
+        )
+        .await
+    }
+}
+
+/// The most fields a `/work` request may ask for: far more than the benchmark's 16 and 64, and so few that the largest request, its fields up to 16 KiB each, holds 16 MiB at most until its log frees it.
+const MOST_ALLOCATIONS: usize = 1024;
+
+/// The start of a `/work` request's line.
+const WORK: &[u8] = b"GET /work?";
+
+/// Whether `request` begins as a `/work` request does. Every request the benchmark sends begins `GET /`, so the byte after it is tested first, and a request for `/` costs one comparison.
+#[inline]
+fn is_work(request: &[u8]) -> bool {
+    request.get(5) == Some(&WORK[5]) && request.starts_with(WORK)
+}
+
+/// How many fields a `/work` request, `request`, asks for: its `allocations`; 0 if it names none, and the most a `usize` holds for a number larger. Out of line, out of the connection's poll, which calls it only for a request that begins as `/work`'s do.
+#[inline(never)]
+fn allocations(request: &[u8]) -> usize {
+    request
+        .strip_prefix(b"GET /work?allocations=")
+        .and_then(|rest| rest.split(|&byte| byte == b' ').next())
+        .and_then(
+            |count| match std::str::from_utf8(count).ok()?.parse::<usize>() {
+                Ok(count) => Some(count),
+                Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => {
+                    Some(usize::MAX)
+                }
+                Err(_) => None,
+            },
+        )
+        .unwrap_or(0)
+}
+
+/// Answer a `/work` request for more than `MOST_ALLOCATIONS` fields, into `output`, with 400.
+#[cold]
+#[inline(never)]
+fn too_many(output: &mut Vec<u8>) {
+    let body = format!("at most {MOST_ALLOCATIONS} allocations a request\n");
+    output.extend_from_slice(
+        format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+}
+
+/// Answer `request`, any but a `/work` request that allocates, into `output`: out of the connection's poll, which answers the requests other than `/cpu` and `/profile/` itself.
+#[inline(never)]
+fn answer(request: &[u8], output: &mut Vec<u8>) {
+    if request.starts_with(b"GET /cpu ") {
+        let body = cpu_times();
+        output.extend_from_slice(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+    } else if request.starts_with(b"GET /profile/") {
+        let (status, body) = profile(request);
+        output.extend_from_slice(
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+    } else {
+        output.extend_from_slice(RESPONSE);
+    }
+}
+
+/// The rest of a connection that asked for work, from the first such request, at the start of `input`'s `filled` bytes, with `output` holding the answers not yet sent to the requests before it: boxed, out of the connection's own future, whose poll calls `Working`'s rather than holding its code.
+#[inline(never)]
+fn working<'a, S, R, W>(
+    scheduler: &'a S,
+    reader: &'a mut R,
+    writer: &'a mut W,
+    input: &'a mut [u8],
+    filled: usize,
+    output: &'a mut Vec<u8>,
+) -> Working<impl Future<Output = io::Result<()>> + 'a>
+where
+    S: Spawn,
+    R: SocketStreamReader,
+    W: SocketStreamWriter,
+{
+    Working(Box::pin(serve_working(
+        scheduler, reader, writer, input, filled, output,
+    )))
+}
+
+/// A connection's future from its first `/work` request (`working`).
+struct Working<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for Working<F> {
+    type Output = F::Output;
+
+    #[inline(never)]
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
+        self.0.as_mut().poll(context)
+    }
+}
+
+async fn serve_working<S, R, W>(
+    scheduler: &S,
+    reader: &mut R,
+    writer: &mut W,
+    input: &mut [u8],
+    mut filled: usize,
+    output: &mut Vec<u8>,
+) -> io::Result<()>
+where
+    S: Spawn,
+    R: SocketStreamReader,
+    W: SocketStreamWriter,
+{
     let never = Cancellation::never();
-    let mut reader = scheduler.socket_stream_reader(socket)?;
-    let mut writer = scheduler.socket_stream_writer(socket)?;
-    let mut input = vec![0; BUFFER_SIZE];
-    let mut filled = 0;
-    let mut output = Vec::new();
+    // The connection's log and its task, begun here, and the state of its field sizes.
+    let shared = Arc::new(Mutex::new(Log::default()));
+    let task = scheduler
+        .spawn(keep_log(shared.clone()))
+        .map_err(io::Error::other)?;
+    let log = LogTask {
+        shared,
+        _task: task,
+    };
+    let mut sizes = SIZES_SEED;
     loop {
+        let mut consumed = 0;
+        while let Some(end) = input[consumed..filled]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let request = &input[consumed..consumed + end];
+            match allocations(request) {
+                0 => answer(request, output),
+                allocations @ 1..=MOST_ALLOCATIONS => {
+                    work(request, allocations, &mut sizes, &log.shared, output)
+                }
+                _ => too_many(output),
+            }
+            consumed += end + 4;
+        }
+        input.copy_within(consumed..filled, 0);
+        filled -= consumed;
+        let mut sent = 0;
+        while sent < output.len() {
+            sent += writer.write(&output[sent..], &never).await?;
+        }
+        output.clear();
         if filled == input.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -126,43 +333,163 @@ where
             return Ok(());
         }
         filled += count;
-        // Answer each complete request; requests without bodies end with an empty line.
-        let mut consumed = 0;
-        while let Some(end) = input[consumed..filled]
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-        {
-            let request = &input[consumed..consumed + end];
-            if request.starts_with(b"GET /cpu ") {
-                let body = cpu_times();
-                output.extend_from_slice(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-            } else if request.starts_with(b"GET /profile/") {
-                let (status, body) = profile(request);
-                output.extend_from_slice(
-                    format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-            } else {
-                output.extend_from_slice(RESPONSE);
+    }
+}
+
+/// The state from which each connection draws its `/work` fields' sizes, the same for every connection, so that every run makes the same sizes.
+const SIZES_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// The size of the next field a `/work` request decodes, drawn from `state`, a xorshift generator: mostly small blocks, as a handler's strings and buffers are, half of them 16 to 64 bytes, five in sixteen up to 512, five in thirty-two up to 4 KiB, and one in thirty-two up to 16 KiB, each uniform within its range, about 800 bytes on average.
+fn field_size(state: &mut u64) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    let (low, high) = match *state % 64 {
+        0..32 => (16, 64),
+        32..52 => (64, 512),
+        52..62 => (512, 4096),
+        _ => (4096, 16384),
+    };
+    low + (*state >> 8) as usize % (high - low + 1)
+}
+
+/// A request as a handler owns it: its method and target, and its headers, each name lowercased.
+struct Request {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+}
+
+impl Request {
+    /// Parse `head`, a request's line and headers, without the empty line that ends them, into owned strings.
+    fn parse(head: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(head);
+        let mut lines = text.split("\r\n");
+        let mut words = lines.next().unwrap_or("").split(' ');
+        let method = words.next().unwrap_or("").to_owned();
+        let target = words.next().unwrap_or("").to_owned();
+        let headers = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+            .collect();
+        Self {
+            method,
+            target,
+            headers,
+        }
+    }
+}
+
+/// What a connection hands its log: each request it answered, and the fields decoded from it, which the log's task frees, on whichever worker runs it, as a handler's access log or a request's follow-up work would.
+#[derive(Default)]
+struct Log {
+    entries: Vec<(Request, Vec<Vec<u8>>)>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+/// A connection's log and the task that keeps it, closed and so ended when the connection ends.
+struct LogTask<T> {
+    shared: Arc<Mutex<Log>>,
+    _task: T,
+}
+
+impl<T> Drop for LogTask<T> {
+    fn drop(&mut self) {
+        let waker = {
+            let mut log = self
+                .shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            log.closed = true;
+            log.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Keep `log`: take what the connection hands it, count it, and free it, until the connection closes it.
+async fn keep_log(log: Arc<Mutex<Log>>) {
+    let mut bytes = 0usize;
+    poll_fn(|context| {
+        loop {
+            let entries = {
+                let mut log = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if log.entries.is_empty() {
+                    if log.closed {
+                        return Poll::Ready(());
+                    }
+                    if !log
+                        .waker
+                        .as_ref()
+                        .is_some_and(|waker| waker.will_wake(context.waker()))
+                    {
+                        log.waker = Some(context.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+                std::mem::take(&mut log.entries)
+            };
+            for (request, fields) in &entries {
+                bytes += request.target.len() + fields.iter().map(Vec::len).sum::<usize>();
             }
-            consumed += end + 4;
+            drop(entries);
         }
-        input.copy_within(consumed..filled, 0);
-        filled -= consumed;
-        let mut sent = 0;
-        while sent < output.len() {
-            sent += writer.write(&output[sent..], &never).await?;
+    })
+    .await;
+    std::hint::black_box(bytes);
+}
+
+/// Answer `GET /work?allocations=N`, `head`, as a handler that allocates does, into `output`: parse the request into owned strings; decode `allocations` fields from it, each a buffer of its own, of the sizes `field_size` draws from `sizes`, filled with the request's bytes; sum them; write a JSON body that grows as it is written, naming each field's size, and a response head by `format!`; and hand the request and its fields to `log`, whose task frees them. Beyond the fields, the parse, the body's growth, the list of fields and the log's own growth make a few more allocations, the same for every request.
+fn work(head: &[u8], allocations: usize, sizes: &mut u64, log: &Mutex<Log>, output: &mut Vec<u8>) {
+    let request = Request::parse(head);
+    let mut fields = Vec::with_capacity(allocations);
+    for _ in 0..allocations {
+        let size = field_size(sizes);
+        let mut field = Vec::with_capacity(size);
+        while field.len() < size {
+            let take = head.len().min(size - field.len());
+            field.extend_from_slice(&head[..take]);
         }
-        output.clear();
+        fields.push(field);
+    }
+    let checksum = fields.iter().fold(0u64, |sum, field| {
+        field[..field.len().min(64)].iter().fold(sum, |sum, &byte| {
+            (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        })
+    });
+    let mut body = String::new();
+    let _ = write!(
+        body,
+        "{{\"method\": \"{}\", \"target\": \"{}\", \"headers\": {}, \"checksum\": {checksum}, \"fields\": [",
+        request.method,
+        request.target,
+        request.headers.len()
+    );
+    for (index, field) in fields.iter().enumerate() {
+        let _ = write!(
+            body,
+            "{}{}",
+            if index == 0 { "" } else { ", " },
+            field.len()
+        );
+    }
+    body.push_str("]}");
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    output.extend_from_slice(head.as_bytes());
+    output.extend_from_slice(body.as_bytes());
+    let waker = {
+        let mut log = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        log.entries.push((request, fields));
+        log.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
     }
 }
 
@@ -210,7 +537,6 @@ where
 #[cfg(all(target_os = "hermit", feature = "profiler"))]
 fn profile(request: &[u8]) -> (&'static str, String) {
     use base_kernel_system::profile;
-    use std::fmt::Write;
     let line = std::str::from_utf8(request)
         .unwrap_or("")
         .lines()
@@ -254,6 +580,8 @@ fn profile(request: &[u8]) -> (&'static str, String) {
             .collect();
         let _ = writeln!(body, "{} {count}", addresses.join(","));
     }
+    // With `heap-statistics`, the heap's caches' counts, which `bench/profile.py` shows as they are.
+    body.push_str(report.heap.as_deref().unwrap_or_default());
     ("200 OK", body)
 }
 

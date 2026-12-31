@@ -6,3 +6,10 @@
 path = "crates/thread/src/park.rs"
 time = 2026-12-30T21:31:02Z
 author = { name = "Elijah McPherson", email = "elijahmcpherson21@gmail.com" }
+
+# The kernel's side of the per-CPU heap cache moved out of `crates/system/src/memory.rs`, where Elijah McPherson's commit 293081d added it (base-rs/base-kernel#113), into a file of its own, which Git sees as new: its heap source, its use of each CPU's cache, and its allocation, release and reallocation through the cache and around it.
+
+[[contribution]]
+path = "crates/system/src/memory/cache.rs"
+time = 2026-12-29T15:13:10-07:00
+author = { name = "Elijah McPherson", email = "elijahmcpherson21@gmail.com" }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, profile one under load, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and by hand, with and without IPv4 built in, and, given the tap device, ping the network example and send UDP bursts from it; and boot the examples and conformance suites built for aarch64 (`aarch64_check`), which `--aarch64` runs alone: test.sh [--release] [--aarch64]
+# Run the protocol tests on the host, boot our kernel's examples in QEMU and check their exit statuses, check the heap cache's kernel parameter, reclaim and statistics, profile one under load, lease an address by DHCP on QEMU's user-mode network, stop examples with the power button and Ctrl-C, echo TCP through a lossy path to Linux in a user namespace, autoconfigure IPv6 from a router advertisement there, and by hand, with and without IPv4 built in, and, given the tap device, ping the network example and send UDP bursts from it; and boot the examples and conformance suites built for aarch64 (`aarch64_check`), which `--aarch64` runs alone: test.sh [--release] [--aarch64]
 # Requires rustup's `cargo` on the PATH.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -422,6 +422,34 @@ uefi_check() {
 	platform_check UEFI multi_queue BASE_KERNEL_BOOT=uefi BASE_KERNEL_FEATURES="--no-default-features --features platform-qemu"
 }
 
+# heap_cache_check [ARCHITECTURE]: the heap cache, built for ARCHITECTURE (x86_64 by default): a `heap-cache=` it cannot parse fails the boot with status 71, saying why, on aarch64 too, where the device tree's is read before the console is up, and one it can is said in the boot log; a CPU that finds the heap exhausted takes the free blocks another idle CPU's cache holds (the `heap` example), by default and with the cache off; and an image with `heap-statistics` prints its table at exit.
+heap_cache_check() {
+	local architecture="${1:-x86_64}" where="" check status cpus parameters example features pattern output actual name
+	[ "$architecture" = x86_64 ] || where=" ($architecture)"
+	local checks=(
+		"71|2|heap-cache=bogus|hello||cannot parse heap-cache=bogus: give \`off\`"
+		"0|2|heap-cache=16K|hello||heap cache of blocks up to 16 KiB, at most"
+		"0|2||heap|heap-statistics|heap: cache of blocks up to 64 KiB"
+		"0|2|heap-cache=off|heap||no heap cache, as \`heap-cache=off\` asks"
+		"0|4||heap||ok   reclaim:"
+	)
+	[ "$architecture" = x86_64 ] && checks+=("0|2||heap||ok   reclaim:")
+	for check in "${checks[@]}"; do
+		IFS='|' read -r status cpus parameters example features pattern <<<"$check"
+		name="heap cache$where: $example on $cpus CPUs${parameters:+, $parameters}${features:+, with $features}"
+		output=$(BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_PARAMETERS="$parameters" timeout 300 \
+			cargo run -q ${PROFILE:-} --target "$architecture-unknown-hermit" -p base-kernel-system ${features:+--features "$features"} --example "$example" 2>&1)
+		actual=$?
+		if [ "$actual" -eq "$status" ] && grep -qF -- "$pattern" <<<"$output"; then
+			echo "ok   $name: status $actual"
+		else
+			echo "FAIL $name: status $actual, expected $status, with \"$pattern\""
+			echo "$output" | tail -20 | sed 's/^/     /'
+			failures=$((failures + 1))
+		fi
+	done
+}
+
 # image_check: make a disk image of `hello` (crates/image), and check its partition with `fsck.fat`, where it is found, as firmware and other tools would read it.
 image_check() {
 	if ! command -v fsck.fat >/dev/null; then
@@ -479,6 +507,7 @@ aarch64_check() {
 			failures=$((failures + 1))
 		fi
 	done
+	heap_cache_check aarch64
 	# The network, from the PCI device whose BARs the kernel placed, its MSI-X through the ITS.
 	CHECK_TARGET=aarch64-unknown-hermit dhcp_check "aarch64" "BARs placed in the host bridge's windows"
 	# The profiler, its interrupt as the device tree names it, threads behind the priority mask.
@@ -666,6 +695,7 @@ else
 	failures=$((failures + 1))
 fi
 
+heap_cache_check
 dhcp_check
 # As GCP's E2 machines are: without an MCFG (i440FX), so PCI is found through the legacy ports, with a legacy virtio-net device without ANY_LAYOUT, as GCP's, so that each frame's header goes in a descriptor of its own, here without mergeable buffers too, for the shorter header, and received headers in their own descriptors, and without the TSC-deadline timer.
 dhcp_check "as on GCE" "legacy configuration ports|virtio-net: a legacy device, without ANY_LAYOUT|runs one-shot" \

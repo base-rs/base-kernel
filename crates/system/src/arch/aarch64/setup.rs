@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! The aarch64 steps of booting, which `kernel_main` takes in turn: the exception vectors; the device tree, for the memory map, the command line, PSCI, the timer, the wall clock, the GIC and the CPUs; and each CPU's GIC redistributor and interface.
@@ -34,6 +35,13 @@ pub(super) fn tree() -> Result<DeviceTree<'static>, &'static str> {
     // SAFETY: The boot code stored the device tree's address, which the identity map maps as RAM, and nothing changes it.
     unsafe { DeviceTree::from_address(BOOT_DEVICE_TREE.load(Ordering::Relaxed) as usize) }
         .map_err(|_| "the boot code was given no device tree it can read")
+}
+
+#[cfg(feature = "heap-cache")]
+/// The kernel's command line, the device tree's `bootargs`, if the boot code received a tree: borrowed from the tree's memory, which is reserved, and so never part of the heap; the parse of it, and its vectors, freed before this returns.
+pub(crate) fn device_tree_command_line() -> Option<&'static [u8]> {
+    let tree = tree().ok()?;
+    Some(tree.bootargs().unwrap_or(&[]))
 }
 
 /// Make the boot CPU's own state usable before anything else runs: its exception vectors.
