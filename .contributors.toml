@@ -1,5 +1,12 @@
 # Contributions made outside this repository's Git history, which `cargo bake license:update` counts like commits: one naming a `path` adds to that file's copyright header, and every entry adds to `license.md`.
 
+# A thread's park and unpark moved out of `crates/system/src/thread/scheduler.rs`, where Elijah McPherson's commit 1344391 made them see every unpark (base-rs/base-kernel#112), into a crate of its own, which Git sees as new: the unpark that writes the state even when the thread is notified already, and the park that swaps it back to running when an unpark came in between.
+
+[[contribution]]
+path = "crates/thread/src/park.rs"
+time = 2026-12-30T21:31:02Z
+author = { name = "Elijah McPherson", email = "elijahmcpherson21@gmail.com" }
+
 # The kernel's side of the per-CPU heap cache moved out of `crates/system/src/memory.rs`, where Elijah McPherson's commit 293081d added it (base-rs/base-kernel#113), into a file of its own, which Git sees as new: its heap source, its use of each CPU's cache, and its allocation, release and reallocation through the cache and around it.
 
 [[contribution]]
