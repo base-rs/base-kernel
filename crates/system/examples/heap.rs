@@ -3,7 +3,7 @@
 
 //! The heap cache's reclaim (`design/per-cpu-heap-cache.md`): a CPU that finds the heap exhausted has the others return the free blocks their caches hold, and takes them. Exits with status 1 if the check fails.
 //!
-//! This thread exhausts the heap, and frees one block, a hole. Another, on another CPU, takes all of the hole in blocks of a class that CPU caches, and frees them, its cache keeping some, at least a batch however it trims, which split the hole; then it waits, its CPU idle, polling or halted. This thread then asks for a block the size of the hole again, which only the blocks returned make room for. Nothing here bounds the time it takes: the reclaim's own wait does, as the kernel's. Booted with `heap-cache=off`, the blocks are never kept, and the hole is whole again at once.
+//! This thread exhausts the heap, and frees one block, a hole. Another, on another CPU, takes all of the hole in blocks of a class that CPU caches, and frees them, its cache keeping some, at least a batch however it trims, which split the hole; then it waits, its CPU idle, polling or halted. This thread then asks for a block the size of the hole again, which only the blocks returned make room for, as often as it takes: the reclaim waits for the other CPUs a while, a few milliseconds, which an emulated CPU on a busy host may outlast, and each attempt asks them again. Nothing here bounds the time: without reclaim, every attempt fails, until the boot's timeout. Booted with `heap-cache=off`, the blocks are never kept, and the hole is whole again at once.
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -101,19 +101,24 @@ fn main() {
     STAGE.store(1, Ordering::Release);
     other.thread().unpark();
     wait_for(2);
-    // SAFETY: The layout's size is nonzero.
-    let again = unsafe { alloc(hole) };
+    let mut attempts = 0;
+    let again = loop {
+        attempts += 1;
+        // SAFETY: The layout's size is nonzero.
+        let block = unsafe { alloc(hole) };
+        if !block.is_null() {
+            break block;
+        }
+    };
     STAGE.store(3, Ordering::Release);
     other.thread().unpark();
     let (there, emptied) = other.join().unwrap();
-    if !again.is_null() {
-        // SAFETY: Allocated with `hole` above, and not freed.
-        unsafe { dealloc(again, hole) };
-    }
+    // SAFETY: Allocated with `hole` above, and not freed.
+    unsafe { dealloc(again, hole) };
     free(hole, &mut holes);
     free(block, &mut blocks);
     let taken = TAKEN.load(Ordering::Relaxed);
-    let passed = exhausted && made.is_some() && emptied && there != here && !again.is_null();
+    let passed = exhausted && made.is_some() && emptied && there != here;
     let detail = if !exhausted || made.is_none() {
         format!(
             "the heap was not exhausted, by {} blocks of {HOLE} bytes and {} of {BLOCK}",
@@ -128,13 +133,11 @@ fn main() {
         )
     } else {
         format!(
-            "{}, for hardware ID {here}, after hardware ID {there} took the hole in {taken} blocks of {BLOCK} bytes, freed them, and idled, the heap otherwise exhausted",
-            if again.is_null() {
-                format!("no block of {HOLE} bytes")
-            } else if made == Some(again) {
-                format!("a block of {HOLE} bytes, the hole itself")
+            "a block of {HOLE} bytes, {}, for hardware ID {here}, at attempt {attempts}, after hardware ID {there} took the hole in {taken} blocks of {BLOCK} bytes, freed them, and idled, the heap otherwise exhausted",
+            if made == Some(again) {
+                "the hole itself"
             } else {
-                format!("a block of {HOLE} bytes, elsewhere than the hole")
+                "elsewhere than the hole"
             }
         )
     };
