@@ -10,8 +10,6 @@ use crate::thread::scheduler::Queue;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
-#[cfg(feature = "heap-cache")]
-use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
@@ -38,12 +36,17 @@ pub struct Cpu {
     /// Memory this CPU freed and can allocate again without the heap's lock (`memory::cache`). Use it through `memory::cache::with_cache`.
     #[cfg(feature = "heap-cache")]
     pub(crate) free_blocks: UnsafeCell<crate::memory::cache::FreeBlocks>,
-    /// Set by another CPU that found the heap exhausted, so that this one returns its free blocks, and cleared by this one once it has (`memory::cache::reclaim`).
+    /// Marked by another CPU that found the heap exhausted, so that this one returns its free blocks, and by this one's idle loop as it waits, so that the other knows it answers once the wait ends (`memory::cache::reclaim`, `base_kernel_thread::idle`).
     #[cfg(feature = "heap-cache")]
-    pub(crate) heap_cache_reclaimed: AtomicBool,
+    pub(crate) heap_cache_request: AtomicU8,
     /// Whether this CPU is using its cache, so that a debug build stops at a handler that allocates or frees meanwhile.
     #[cfg(all(feature = "heap-cache", debug_assertions))]
     pub(crate) heap_cache_entered: Cell<bool>,
+    /// The requests for this CPU's free blocks, counted by the CPUs that make them, and the latest it has answered, by that count (`base_kernel_thread::idle::answer`).
+    #[cfg(feature = "heap-cache")]
+    pub(crate) heap_cache_requests: AtomicU64,
+    #[cfg(feature = "heap-cache")]
+    pub(crate) heap_cache_answered: AtomicU64,
     /// What this CPU's cache has done, for tuning it; written by this CPU alone, and read by any, beside the cache (`memory::cache::statistics`).
     #[cfg(feature = "heap-statistics")]
     pub(crate) heap_statistics: base_kernel_heap::statistics::Statistics,
@@ -95,9 +98,13 @@ pub fn init(hardware_ids: Vec<u32>) {
                 #[cfg(feature = "heap-cache")]
                 free_blocks: UnsafeCell::new(crate::memory::cache::free_blocks()),
                 #[cfg(feature = "heap-cache")]
-                heap_cache_reclaimed: AtomicBool::new(false),
+                heap_cache_request: AtomicU8::new(0),
                 #[cfg(all(feature = "heap-cache", debug_assertions))]
                 heap_cache_entered: Cell::new(false),
+                #[cfg(feature = "heap-cache")]
+                heap_cache_requests: AtomicU64::new(0),
+                #[cfg(feature = "heap-cache")]
+                heap_cache_answered: AtomicU64::new(0),
                 #[cfg(feature = "heap-statistics")]
                 heap_statistics: base_kernel_heap::statistics::Statistics::new(),
                 interrupt_threads: Mutex::new([const { None }; crate::interrupt::DEVICE_VECTORS]),

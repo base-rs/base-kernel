@@ -12,9 +12,9 @@ use super::HEAP;
 use crate::cpu::Cpu;
 use base_kernel_heap::statistics::Bytes;
 use base_kernel_heap::{Cache, Limit, Resize, SizeClass, Source};
+use base_kernel_thread::idle;
 use core::alloc::Layout;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::Ordering;
 
 /// What each CPU's cache counts: nothing, or, with `heap-statistics`, its CPU's `Cpu::heap_statistics`.
 #[cfg(not(feature = "heap-statistics"))]
@@ -146,7 +146,7 @@ fn with_cache<T>(operation: impl FnOnce(&mut FreeBlocks) -> T) -> Option<T> {
     }
     // SAFETY: Nothing else uses the cache at the same time. Only this function reaches it, on its own CPU, and `operation` neither blocks nor allocates. Threads run with interrupts masked until they block, and the idle loop takes them only as it waits, outside any allocation; and no interrupt or exception handler allocates or frees (`context/architecture.md`): not the profiler's, which threads take too, as x86_64's non-maskable interrupt and aarch64's above the priority mask that threads then run behind; which `entered_again` checks in a debug build.
     let cache = unsafe { &mut *cpu.free_blocks.get() };
-    if cpu.heap_cache_reclaimed.load(Ordering::Relaxed) {
+    if idle::asked(&cpu.heap_cache_request) {
         give_back(cpu, cache);
     }
     let result = operation(cache);
@@ -167,12 +167,19 @@ fn entered_again(cpu: &Cpu) -> ! {
     crate::exit::exit(crate::exit::FAULT_STATUS)
 }
 
-/// Return every block of `cache`, `cpu`'s, to the heap, as another CPU that found it exhausted asked (`reclaim`), and say so.
+/// Return every block of `cache`, `cpu`'s, to the heap, as another CPU that found it exhausted asked (`reclaim`), taking the request, and say so.
 #[cold]
 #[inline(never)]
 fn give_back(cpu: &Cpu, cache: &mut FreeBlocks) {
-    cache.clear();
-    cpu.heap_cache_reclaimed.store(false, Ordering::Release);
+    idle::take(&cpu.heap_cache_request);
+    answer(cpu, cache);
+}
+
+/// Having taken a request for `cpu`'s free blocks, return them all to the heap from `cache`, its, and record the answer (`base_kernel_thread::idle::answer`).
+fn answer(cpu: &Cpu, cache: &mut FreeBlocks) {
+    idle::answer(&cpu.heap_cache_requests, &cpu.heap_cache_answered, || {
+        cache.clear()
+    });
 }
 
 /// Allocate memory. Returns null when there is none left.
@@ -213,62 +220,106 @@ fn allocate_from_heap(layout: Layout) -> *mut u8 {
         .map_or(ptr::null_mut(), NonNull::as_ptr)
 }
 
-/// How long a CPU that found the heap exhausted waits for the others to return their free blocks, in turns of a spin loop: a few milliseconds at most.
+/// How long a CPU that found the heap exhausted waits, as best effort, for the others that were not in a wait, running a thread, to return their free blocks, in turns of a spin loop: a few milliseconds at most. A running thread that allocates or frees a cached class's block within it answers; one that does not keeps its CPU's blocks, and the allocation can still fail. Those that were in a wait it waits for as long as they take (`reclaim`).
 const RECLAIM_SPINS: u32 = 1 << 16;
 
-/// Have every CPU return its free blocks to the heap: this one at once, and each other one at its next allocation or free of a cached class's block (with `heap-statistics`, at any allocation, which `with_cache` counts), or pass of its idle loop, for which it is woken if it idles; and wait for them, a while.
+/// How many CPUs a CPU that found the heap exhausted asks at once, before waiting for them: as many as a word has bits, one for each, to say which it waits for without end, so that it allocates nothing.
+const ASKED_AT_ONCE: usize = u64::BITS as usize;
+
+/// Have every CPU return its free blocks to the heap: this one at once, and each other one as its idle loop ends the wait it is in, if it is in one, or else at its next allocation or free of a cached class's block (with `heap-statistics`, at any allocation, which `with_cache` counts), or pass of its idle loop, or wait it tries to begin; and wait for them: for those in a wait, however long they take to answer, as they answer before they run anything else, and take no lock until then; and for the rest, running a thread, which may never allocate or free, a few milliseconds, as best effort (`RECLAIM_SPINS`).
 ///
-/// What an allocation that fails after this is sure of: this CPU's free blocks were all returned, and every other CPU's too, unless it neither allocated nor freed a cached class's block, nor passed through its idle loop, within the wait, as a thread that spins without allocating may not, its blocks then staying with it. Blocks in use stay in use.
+/// A virtual CPU the host has not run for a while, as under a busy host's steal time, keeps its blocks until it runs: an idle one is waited for, so that an allocation does not fail, and the program abort, while the heap has memory to give it. What an allocation that fails after this is sure of: this CPU's free blocks were all returned, and the free blocks of each other CPU that was in a wait when asked, or that allocated or freed a cached class's block, passed through its idle loop or tried to begin a wait within the wait for the rest. Blocks in use stay in use.
+///
+/// A CPU that asks runs a thread, so it is never in a wait, and two that ask each other never wait for each other without end; each looks for requests of its own as it waits (`with_cache`), and so answers the other's.
 #[cold]
 #[inline(never)]
 fn reclaim() {
     with_cache(FreeBlocks::clear);
     // Null early in boot, before this CPU has an entry, when it is the only CPU anyway.
     let current = crate::arch::cpu_base() as *const Cpu;
-    let others = || {
-        crate::cpu::all()
-            .iter()
-            .filter(move |cpu| !ptr::eq(*cpu, current))
-    };
-    for cpu in others() {
-        base_kernel_thread::idle::ask(&cpu.heap_cache_reclaimed);
-        crate::thread::scheduler::nudge(cpu);
-    }
-    for _ in 0..RECLAIM_SPINS {
-        if others().all(|cpu| !cpu.heap_cache_reclaimed.load(Ordering::Acquire)) {
-            return;
+    let mut spins = RECLAIM_SPINS;
+    for cpus in crate::cpu::all().chunks(ASKED_AT_ONCE) {
+        // Each request's number, or 0 for this CPU, and which of them were in a wait.
+        let mut numbers = [0; ASKED_AT_ONCE];
+        let mut waiting = 0u64;
+        for (index, cpu) in cpus.iter().enumerate() {
+            if ptr::eq(cpu, current) {
+                continue;
+            }
+            numbers[index] = idle::number(&cpu.heap_cache_requests);
+            if idle::ask(&cpu.heap_cache_request) {
+                waiting |= 1 << index;
+            }
+            crate::thread::scheduler::nudge(cpu);
         }
-        // Another CPU out of memory may be waiting for this one's.
-        with_cache(|_| ());
-        core::hint::spin_loop();
+        loop {
+            let unanswered = |index: usize, cpu: &Cpu| {
+                numbers[index] != 0 && !idle::answered(&cpu.heap_cache_answered, numbers[index])
+            };
+            let waits = cpus.iter().enumerate().any(|(index, cpu)| {
+                unanswered(index, cpu) && (waiting & 1 << index != 0 || spins > 0)
+            });
+            if !waits {
+                break;
+            }
+            spins = spins.saturating_sub(1);
+            // Another CPU out of memory may be waiting for this one's.
+            with_cache(|_| ());
+            core::hint::spin_loop();
+        }
     }
 }
 
 /// From CPU `cpu`'s idle loop, on each pass: return its free blocks if another CPU asked (`reclaim`).
 ///
-/// Relaxed: a request made before a poll, or a wait in MWAIT, that its nudge ended (`thread::scheduler::nudge`) is seen by the pass after, which follows the loop's acquiring load of the count that saw the nudge; one made while it halts, by `halting`, or the pass after the interrupt that ends the halt (`base_kernel_thread::idle::asked_before_halting`).
+/// A relaxed look: one it misses, it sees on a later pass, or as it tries to begin a wait (`begin_wait`).
 #[inline]
 pub(crate) fn idle(cpu: &Cpu) {
-    if cpu.heap_cache_reclaimed.load(Ordering::Relaxed) {
+    if idle::asked(&cpu.heap_cache_request) {
         with_cache(|_| ());
     }
 }
 
-/// From CPU `cpu`'s idle loop as it is about to halt or wait, having said so: return its free blocks if another CPU asked (`reclaim`), as it looks sequentially consistently, so that it sees the request, or the CPU asking sees it halting and interrupts it (`base_kernel_thread::idle::asked_before_halting`); and otherwise those beyond one batch of each class, so that a CPU that sleeps keeps little memory from the others (`Cache::trim`).
+/// From this CPU's idle loop as it is about to halt or wait in MWAIT, having polled: return its free blocks beyond one batch of each class, so that a CPU that sleeps keeps little of the heap from the others; or all of them, if another CPU asked (`reclaim`).
 ///
-/// With the caches off, nothing asks, and there is nothing to trim.
+/// With the caches off, there is nothing to trim.
 #[inline]
-pub(crate) fn halting(cpu: &Cpu) {
+pub(crate) fn halting() {
     if limit() == Limit::OFF {
         return;
     }
-    let asked = base_kernel_thread::idle::asked_before_halting(&cpu.heap_cache_reclaimed);
-    // If asked, `with_cache` returns them, its own load seeing the flag that this one saw.
-    with_cache(|cache| {
-        if !asked {
-            cache.trim();
-        }
-    });
+    with_cache(|cache| cache.trim());
+}
+
+/// From CPU `cpu`'s idle loop, about to wait, polling, halting or in MWAIT, having announced how, with nothing left to do before the wait: mark the wait (`base_kernel_thread::idle::begin_wait`), so that a CPU that finds the heap exhausted meanwhile waits for this one's free blocks, which it returns as the wait ends (`end_wait`); or, if one asked already, return them first.
+///
+/// With the caches off, nothing asks.
+#[inline]
+pub(crate) fn begin_wait(cpu: &Cpu) {
+    if limit() == Limit::OFF {
+        return;
+    }
+    while !idle::begin_wait(&cpu.heap_cache_request) {
+        with_cache(|_| ());
+    }
+}
+
+/// From CPU `cpu`'s idle loop, as soon as a wait it marked (`begin_wait`) ends: return its free blocks if another CPU asked meanwhile, which may be waiting for them (`reclaim`), before the loop does anything else.
+#[inline]
+pub(crate) fn end_wait(cpu: &Cpu) {
+    if limit() == Limit::OFF {
+        return;
+    }
+    if idle::end_wait(&cpu.heap_cache_request) {
+        answer_after_waiting(cpu);
+    }
+}
+
+/// Return CPU `cpu`'s free blocks, asked for while it waited, and record the answer.
+#[cold]
+#[inline(never)]
+fn answer_after_waiting(cpu: &Cpu) {
+    with_cache(|cache| answer(cpu, cache));
 }
 
 /// # Safety
