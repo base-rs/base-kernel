@@ -53,7 +53,14 @@ jobs:
           cache-shared-key: loom-v1
       # The tests alone: under `cfg(loom)` the crate's atomics are Loom's, a dev-dependency.
       - run: cargo clippy --package base-kernel-thread --tests --locked -- -D warnings
-      - run: cargo test --release --package base-kernel-thread --lib --locked 'loom::'
+      - name: Run every model
+        run: |
+          # As many as the crate's Loom modules declare tests, so that a filter or a `cfg` that leaves a model out fails the job rather than passing it.
+          expected=$(cat crates/thread/src/*/loom.rs | grep -c '^#\[test\]$')
+          listed=$(cargo test --release --package base-kernel-thread --lib --locked 'loom::' -- --list | grep -c ': test$')
+          echo "$listed models listed, of $expected declared"
+          test "$expected" -gt 0 && test "$listed" -eq "$expected"
+          cargo test --release --package base-kernel-thread --lib --locked 'loom::'
 
   # The kernel on its target: Clippy, then every example booted in QEMU with KVM, including answering pings on a tap device.
   kernel:
