@@ -148,7 +148,7 @@ fn idle_loop(
     })
 }
 
-/// A CPU that found the heap exhausted, asking CPU `cpu`, whose idle loop is `thread`, for its blocks, as the kernel's `reclaim` does: it numbers the request and marks it, learning whether the loop is in a wait; writes the count, so that a poll ends, and interrupts the CPU if it finds it halting. If the loop was in a wait, it waits for the answer, however long it takes, looking for requests made of its own CPU, `own`, meanwhile; otherwise it looks for the answer `tries` times at most, as the kernel's does for a while. Returns whether it was answered.
+/// A CPU that found the heap exhausted, asking CPU `cpu`, whose idle loop is `thread`, for its blocks, as the kernel's `reclaim` does: it numbers the request and marks it, learning whether the loop is in a wait; writes the count, so that a poll ends, and interrupts the CPU if it finds it halting. If the loop was in a wait, it waits for the answer, however long it takes, looking for requests made of its own CPU, `own`, meanwhile; otherwise it looks for the answer `tries` times at most, as the kernel's does for a while. Once answered, it sees the CPU's blocks returned since it asked, as it read their count before numbering the request, so that an answer is to its request, not an earlier one. Returns the request's number, for `answered_if_taken`.
 ///
 /// Where the kernel's spins, this one parks between looks, and each answer unparks it, so that an answer that never comes leaves it blocked, which Loom reports as a deadlock: a spin, which Loom would have to run again and again, it may not run the answering loop beside within its bound on preemptions. The unpark orders nothing the answer's record does not: the look is still at the record (`idle::answered`).
 fn reclaim(
@@ -157,8 +157,9 @@ fn reclaim(
     own: &Cpu,
     mut tries: usize,
     protocol: Protocol,
-) -> bool {
+) -> u64 {
     cpu.waiting.lock().unwrap().push(thread::current());
+    let before = cpu.returned.load(Ordering::Relaxed);
     let number = idle::number(&cpu.requests);
     let waiting = idle::ask(&cpu.request);
     cpu.enqueued.fetch_add(1, Ordering::Release);
@@ -168,14 +169,14 @@ fn reclaim(
     loop {
         if (protocol.answered)(cpu, number) {
             assert!(
-                cpu.returned.load(Ordering::Relaxed) > 0,
-                "answered, but nothing done"
+                cpu.returned.load(Ordering::Relaxed) > before,
+                "answered, but nothing done since the request"
             );
-            return true;
+            return number;
         }
         if !waiting {
             if tries == 0 {
-                return false;
+                return number;
             }
             tries -= 1;
         }
@@ -189,22 +190,32 @@ fn reclaim(
 }
 
 /// A CPU that found the heap exhausted asks another, whose idle loop is about to wait, halting or polling, then runs a thread that never looks for a request again: if the loop was in a wait when asked, it answers before it runs the thread, however long its CPU takes, and the asking CPU, which waits for that answer without end, has it; otherwise the asking CPU waits a while, and may go without. Not checked: waiting in MWAIT, whose monitor Loom cannot model, the timer that ends a halt, and what the request asks for. A halting loop that answered before its wait, and that the asking CPU then did not interrupt, as it need not, is ended by Loom's unpark at the end, as a later interrupt would end it.
+///
+/// A request made before the loop began its wait, which the asking CPU waits for a while only, the loop takes at the top of its pass or as it tries to begin the wait, and answers then (`answered_if_taken`).
 fn a_cpu_in_a_wait_answers(halting: bool, protocol: Protocol) {
     model(4, move || {
         let cpu = Cpu::new();
         let idle = idle_loop(cpu.clone(), halting, protocol, |_| ());
-        asking(&cpu, idle.thread(), protocol).join().unwrap();
+        let number = asking(&cpu, idle.thread(), protocol).join().unwrap();
         idle.thread().unpark();
         idle.join().unwrap();
+        answered_if_taken(&cpu, number);
     });
 }
 
+/// Once every thread has finished: CPU `cpu` answered request `number`, or a request is still marked in its word, not taken. A loop that takes a request, between waits (`idle::take`) or as a wait ends, answers it, whether or not the asking CPU still waits for the answer; which, for a CPU not in a wait when asked, it may not, so that it is checked here instead. The loop's look must see the request's number, which the asking CPU's mark orders before it: the order the take acquires, and the wait's end too. Loom's joins order these loads after everything, so that they may be relaxed.
+fn answered_if_taken(cpu: &Cpu, number: u64) {
+    assert!(
+        cpu.answered.load(Ordering::Relaxed) >= number
+            || cpu.request.load(Ordering::Relaxed) & idle::ASKED != 0,
+        "a request taken but not answered"
+    );
+}
+
 /// A thread of its own that asks CPU `cpu`, whose idle loop is `idle`, as `reclaim` says, so that the unparks that end its waits, any still pending as it ends, go with it, rather than being taken by a join.
-fn asking(cpu: &Arc<Cpu>, idle: &thread::Thread, protocol: Protocol) -> thread::JoinHandle<()> {
+fn asking(cpu: &Arc<Cpu>, idle: &thread::Thread, protocol: Protocol) -> thread::JoinHandle<u64> {
     let (cpu, idle) = (cpu.clone(), idle.clone());
-    thread::spawn(move || {
-        reclaim(&cpu, Some(&idle), &Cpu::new(), 1, protocol);
-    })
+    thread::spawn(move || reclaim(&cpu, Some(&idle), &Cpu::new(), 1, protocol))
 }
 
 #[test]
@@ -245,10 +256,12 @@ fn two_cpus_asking_one(protocol: Protocol) {
             asking(&cpu, idle.thread(), protocol),
             asking(&cpu, idle.thread(), protocol),
         );
-        first.join().unwrap();
-        second.join().unwrap();
+        let numbers = [first.join().unwrap(), second.join().unwrap()];
         idle.thread().unpark();
         idle.join().unwrap();
+        for number in numbers {
+            answered_if_taken(&cpu, number);
+        }
     });
 }
 
