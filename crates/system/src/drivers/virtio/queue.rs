@@ -5,6 +5,8 @@
 //!
 //! Each descriptor is paired permanently with one buffer, so posting buffer `i` is writing `i` into the available ring, and the used ring returns `i` with the length the device wrote. Memory is identity-mapped, so buffer addresses are the device's addresses too.
 //!
+//! The queue keeps which buffers it has posted and the device has yet to return, and hands on only those the used ring names: an entry naming another, out of range, a split chain's second descriptor, or one returned already, is dropped and counted (`refused`), as gVNIC's driver drops a completion naming a buffer not posted, so that nothing the device writes reaches a buffer, a descriptor or a driver's free list that is not its own to return.
+//!
 //! A queue's rings lie in one region, from a page: the descriptors, then the available ring, and the used ring from the next page, as a legacy device requires (virtio 1.x, section 2.7.2) and a modern one allows.
 
 #[cfg(virtio_legacy)]
@@ -53,6 +55,10 @@ pub const MOST_BUFFERS: u16 = 1024;
 pub struct Queue {
     pub size: u16,
     buffered: u16,
+    /// The buffers posted and not yet returned, a bit each.
+    posted: [u64; MOST_BUFFERS as usize / 64],
+    /// Used-ring entries dropped, as naming no buffer the device held.
+    refused: u64,
     descriptors: *mut Descriptor,
     /// flags, index, ring[size], used_event
     available: *mut u16,
@@ -114,6 +120,8 @@ impl Queue {
         Some(Self {
             size,
             buffered: buffered as u16,
+            posted: [0; MOST_BUFFERS as usize / 64],
+            refused: 0,
             descriptors,
             available,
             used,
@@ -219,6 +227,7 @@ impl Queue {
 
     /// Buffer `index`'s memory.
     pub fn buffer(&mut self, index: u16) -> &mut [u8] {
+        debug_assert!(index < self.buffered, "a buffer the queue does not have");
         // SAFETY: Buffer `index` lies within the buffer allocation; the caller owns it while the device does not.
         unsafe {
             core::slice::from_raw_parts_mut(
@@ -254,6 +263,10 @@ impl Queue {
 
     /// Give buffer `index` to the device, `length` bytes of it, its header's included, for the device to read (ignored for device-written buffers). Takes effect at the next `publish`.
     pub fn post(&mut self, index: u16, length: u32) {
+        debug_assert!(index < self.buffered, "a buffer the queue does not have");
+        let (word, bit) = (usize::from(index / 64), 1 << (index % 64));
+        debug_assert!(self.posted[word] & bit == 0, "a buffer posted twice");
+        self.posted[word] |= bit;
         let (_, rest) = self.pair(index);
         let (first, header) = match self.split {
             Some(header) => (2 * index, header),
@@ -290,32 +303,65 @@ impl Queue {
         }
     }
 
-    /// The next buffer the device has returned, if any.
+    /// The next buffer the device has returned, if any, past entries that name none it held, which are dropped (`refused`).
     pub fn take_used(&mut self) -> Option<Used> {
         // SAFETY: The used ring's index field.
         let device_index = unsafe { read_volatile(self.used.add(1)) };
         if device_index == self.used_index {
             return None;
         }
-        // Read the entry only after seeing the index that covers it.
+        // Read the entries only after seeing the index that covers them.
         fence(Ordering::Acquire);
-        let slot = usize::from(self.used_index % self.size);
-        // SAFETY: Ring entries are 8 bytes, after the 4-byte header.
-        let (id, length) = unsafe {
-            let entry = self.used.add(2).cast::<u32>().add(slot * 2);
-            (read_volatile(entry), read_volatile(entry.add(1)))
-        };
-        self.used_index = self.used_index.wrapping_add(1);
-        // A split chain's first descriptor, `2k`, names its buffer, `k`.
-        let id = if self.split.is_some() { id / 2 } else { id };
-        debug_assert!(
-            id < u32::from(self.buffered),
-            "the device returned a buffer not posted"
-        );
-        Some(Used {
-            index: id as u16,
-            length,
-        })
+        loop {
+            let slot = usize::from(self.used_index % self.size);
+            // SAFETY: Ring entries are 8 bytes, after the 4-byte header.
+            let (id, length) = unsafe {
+                let entry = self.used.add(2).cast::<u32>().add(slot * 2);
+                (read_volatile(entry), read_volatile(entry.add(1)))
+            };
+            self.used_index = self.used_index.wrapping_add(1);
+            // A split chain's first descriptor, `2k`, names its buffer, `k`; an odd one, a chain's second, is rotated beyond any buffer.
+            let index = if self.split.is_some() {
+                id.rotate_right(1)
+            } else {
+                id
+            };
+            // SECURITY: The device chooses `id`. Only a buffer posted and not yet returned is handed on, to be read, posted again or freed: one out of range would reach outside the queue's buffers and descriptors, and one returned twice would be posted again, or put on a free list twice, while the device still holds it.
+            let bit = 1 << (index % 64);
+            if let Some(word) = self.posted.get_mut((index / 64) as usize)
+                && *word & bit != 0
+            {
+                *word &= !bit;
+                return Some(Used {
+                    index: index as u16,
+                    length,
+                });
+            }
+            self.refuse(id);
+            if self.used_index == device_index {
+                return None;
+            }
+        }
+    }
+
+    /// Drop a used-ring entry naming descriptor `id`, which names no buffer the device held: counted, and said the first time, the tenth, the hundredth and so on, as the device's fault, which the driver can do nothing about but ignore.
+    #[cold]
+    #[inline(never)]
+    fn refuse(&mut self, id: u32) {
+        self.refused += 1;
+        let number = self.refused;
+        if number == 10u64.pow(number.ilog10()) {
+            crate::kprintln!(
+                "base-kernel: virtio: a device has returned {number} buffer{} not posted to it, which were dropped, the last as descriptor {id} of a queue of {}",
+                if number == 1 { "" } else { "s" },
+                self.size,
+            );
+        }
+    }
+
+    /// How many used-ring entries were dropped, as naming no buffer the device held.
+    pub fn refused(&self) -> u64 {
+        self.refused
     }
 
     /// Whether the device has returned buffers not yet taken.
