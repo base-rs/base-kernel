@@ -39,47 +39,66 @@ static LIMIT: crate::BootCell<Limit> = crate::BootCell::new(Limit::OFF);
 /// Whether `configure` has fixed `LIMIT`.
 static CONFIGURED: crate::BootCell<bool> = crate::BootCell::new(false);
 
+/// The value of the `heap-cache=` that `configure` fixed `LIMIT` by, if any, for `report`.
+static PARAMETER: crate::BootCell<Option<&'static [u8]>> = crate::BootCell::new(None);
+
 #[inline]
 fn limit() -> Limit {
     // SAFETY: Written by `configure` alone, on the boot CPU, before any other starts.
     unsafe { *LIMIT.get() }
 }
 
-/// Fix the caches' limit, from the last `heap-cache=` of the kernel parameters, the words before `--` of `command_line`: by default, blocks up to 64 KiB; `off`, none; or a largest block, up to 128 KiB. The first call fixes it, and later ones do nothing. A value it cannot parse fails the boot.
+/// Fix the caches' limit, from the last `heap-cache=` of the kernel parameters, the words before `--` of `command_line` (`base_kernel_heap::parameter`): by default, blocks up to 64 KiB; `off`, none; or a largest block, up to 128 KiB. The first call fixes it, and later ones do nothing. `report` says what it chose, as the console may not be up yet, and fails the boot for a value it cannot parse, the caches off until then.
 ///
 /// # Safety
 /// Call on the boot CPU, before any other starts, and before the heap holds any block that outlives the call: until then, nothing is cached or rounded, and after it a cached layout's block has its class's size, which a block allocated before would not.
-pub(crate) unsafe fn configure(command_line: &[u8]) {
+pub(crate) unsafe fn configure(command_line: &'static [u8]) {
     // SAFETY: Upheld by the caller.
     if unsafe { CONFIGURED.get().replace(true) } {
         return;
     }
     let value = base_kernel_heap::parameter(command_line);
-    let limit = match value.map(|value| (value, Limit::parse(value))) {
+    let limit = match value.map(Limit::parse) {
         None => Limit::DEFAULT,
-        Some((_, Ok(Limit::OFF))) => {
-            crate::kprintln!("base-kernel: no heap cache, as `heap-cache=off` asks");
-            Limit::OFF
-        }
-        Some((value, Ok(limit))) => {
-            crate::kprintln!(
-                "base-kernel: heap cache of blocks up to {}, at most {} a CPU, as `heap-cache={}` asks",
-                Bytes(limit.largest() as u64),
-                Bytes(limit.most_bytes() as u64),
-                value.escape_ascii()
-            );
-            limit
-        }
-        Some((value, Err(error))) => {
+        Some(Ok(limit)) => limit,
+        Some(Err(_)) => Limit::OFF,
+    };
+    // SAFETY: Upheld by the caller.
+    unsafe {
+        PARAMETER.get().write(value);
+        LIMIT.get().write(limit);
+    }
+}
+
+/// Say what `configure` chose for a `heap-cache=`, once the console is up, which it may not have been then: on aarch64, booted with a device tree, `configure` runs as the console looks for its UART in the tree. For a value it could not parse, say why, and fail the boot.
+///
+/// # Safety
+/// Call once, on the boot CPU, after `configure`, before the heap is given the RAM that the command line may lie in, as on x86_64's PVH, which does not reserve it.
+#[inline(never)]
+pub(crate) unsafe fn report() {
+    // SAFETY: Upheld by the caller: `configure` wrote it, on this CPU, and the command line is still as it was.
+    let Some(value) = (unsafe { *PARAMETER.get() }) else {
+        return;
+    };
+    match Limit::parse(value) {
+        Ok(Limit::OFF) => crate::kprintln!(
+            "base-kernel: no heap cache, as `heap-cache={}` asks",
+            value.escape_ascii()
+        ),
+        Ok(limit) => crate::kprintln!(
+            "base-kernel: heap cache of blocks up to {}, at most {} a CPU, as `heap-cache={}` asks",
+            Bytes(limit.largest() as u64),
+            Bytes(limit.most_bytes() as u64),
+            value.escape_ascii()
+        ),
+        Err(error) => {
             crate::kprintln!(
                 "base-kernel: cannot parse heap-cache={}: {error}",
                 value.escape_ascii()
             );
             crate::exit::exit(crate::exit::ABORT_STATUS)
         }
-    };
-    // SAFETY: Upheld by the caller.
-    unsafe { LIMIT.get().write(limit) };
+    }
 }
 
 /// The heap, as the source of each CPU's cache. Its lock is held only to hand blocks over: the cache links a batch it takes, and gathers one it returns, outside it.

@@ -141,9 +141,14 @@ pub fn image() -> (u64, u64) {
 /// # Safety
 /// Call once, on the boot CPU, before any other CPU starts or the heap is used.
 pub unsafe fn init(info: &BootInfo) -> Result<(), &'static str> {
-    // Before the heap has any RAM, and so any block, but those of the boot arena's, if it fixed the limit first.
+    // Before the heap has any RAM, and so any block, but those of the boot arena's, if it fixed the limit first; and said so, the console up, before the RAM the command line may lie in is the heap's.
     // SAFETY: Upheld by the caller.
     unsafe { configure_cache(info.command_line) };
+    // SAFETY: Once, on the boot CPU, after `configure_cache`, and before the heap has the RAM.
+    #[cfg(feature = "heap-cache")]
+    unsafe {
+        cache::report();
+    }
     // RAM, and the first 4 GiB, which hold the devices below 4 GiB. Device memory elsewhere is mapped when its device is found.
     let end = info
         .memory_map
@@ -395,7 +400,7 @@ pub use cache::{allocate, deallocate, reallocate};
 /// # Safety
 /// As for `cache::configure`: on the boot CPU, before any other starts, and before the heap holds any block that outlives the call.
 #[cfg(feature = "heap-cache")]
-unsafe fn configure_cache(command_line: &[u8]) {
+unsafe fn configure_cache(command_line: &'static [u8]) {
     // SAFETY: Upheld by the caller.
     unsafe { cache::configure(command_line) };
 }
