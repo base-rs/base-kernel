@@ -216,7 +216,7 @@ fn reclaim() {
             .filter(move |cpu| !ptr::eq(*cpu, current))
     };
     for cpu in others() {
-        cpu.heap_cache_reclaimed.store(true, Ordering::SeqCst);
+        base_kernel_thread::idle::ask(&cpu.heap_cache_reclaimed);
         crate::thread::scheduler::nudge(cpu);
     }
     for _ in 0..RECLAIM_SPINS {
@@ -229,17 +229,26 @@ fn reclaim() {
     }
 }
 
-/// From CPU `cpu`'s idle loop, on each pass, and, `halting`, as it is about to halt or wait: return its free blocks if another CPU asked (`reclaim`); and, about to halt, those beyond one batch of each class, so that a CPU that sleeps keeps little memory from the others (`Cache::trim`).
+/// From CPU `cpu`'s idle loop, on each pass: return its free blocks if another CPU asked (`reclaim`).
+///
+/// Relaxed: a request made before a poll, or a wait in MWAIT, that its nudge ended (`thread::scheduler::nudge`) is seen by the pass after, which follows the loop's acquiring load of the count that saw the nudge; one made while it halts, by `halting`, or the pass after the interrupt that ends the halt (`base_kernel_thread::idle::asked_before_halting`).
 #[inline]
-pub(crate) fn idle(cpu: &Cpu, halting: bool) {
-    // Sequentially consistent, after the loop stored its idle state so: a CPU that asks after this load sees that state, and wakes this one (`thread::scheduler::nudge`).
-    if halting || cpu.heap_cache_reclaimed.load(Ordering::SeqCst) {
-        with_cache(|cache| {
-            if halting {
-                cache.trim();
-            }
-        });
+pub(crate) fn idle(cpu: &Cpu) {
+    if cpu.heap_cache_reclaimed.load(Ordering::Relaxed) {
+        with_cache(|_| ());
     }
+}
+
+/// From CPU `cpu`'s idle loop as it is about to halt or wait, having said so: return its free blocks if another CPU asked (`reclaim`), as it looks sequentially consistently, so that it sees the request, or the CPU asking sees it halting and interrupts it (`base_kernel_thread::idle::asked_before_halting`); and otherwise those beyond one batch of each class, so that a CPU that sleeps keeps little memory from the others (`Cache::trim`).
+#[inline]
+pub(crate) fn halting(cpu: &Cpu) {
+    let asked = base_kernel_thread::idle::asked_before_halting(&cpu.heap_cache_reclaimed);
+    // If asked, `with_cache` returns them, its own load seeing the flag that this one saw.
+    with_cache(|cache| {
+        if !asked {
+            cache.trim();
+        }
+    });
 }
 
 /// # Safety

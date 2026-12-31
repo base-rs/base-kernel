@@ -4,8 +4,8 @@
 //! Loom's model of a halting CPU's interrupt, as `crate::sync::model` says.
 
 use crate::idle;
-use crate::sync::model::model;
-use crate::sync::{AtomicU8, Ordering};
+use crate::sync::model::{fails, model};
+use crate::sync::{AtomicBool, AtomicU8, Ordering};
 use loom::sync::atomic::AtomicU64;
 use loom::sync::{Arc, Mutex};
 use loom::thread;
@@ -59,4 +59,61 @@ fn a_cpu_about_to_halt_is_interrupted_for_a_thread_made_ready() {
         }
         giver.join().unwrap();
     });
+}
+
+/// How a CPU's idle loop about to halt looks at a request: the kernel's (`idle::asked_before_halting`), or, to show that the check finds the request lost, as before it, a relaxed load, the one each use of the cache makes.
+type Looked = fn(&AtomicBool) -> bool;
+
+/// Asking a CPU's idle loop for something, as a CPU that found the heap exhausted asks the others for their free blocks: a CPU about to halt sees the request, or is interrupted for it.
+///
+/// The asker flags the request (`idle::ask`), counts it as a thread made ready, so that a poll ends, and interrupts the CPU if it finds it halting (`idle::needs_interrupt`), without the ready queue's lock. The idle loop, as the kernel's, a thread of its own, so that an interrupt it did not need, still pending as it stops, goes with it, as a CPU's pending interrupt is harmless, rather than being taken by a join: at the top of each pass it looks at the flag, relaxed; then, under its lock, says how it will wait and reads its count; polling is one look at the count, as in `a_cpu_about_to_halt_is_interrupted_for_a_thread_made_ready`; about to halt, it looks at the flag again (`looked`), then halts, Loom's park, which the interrupt ends. The loop must see the request. The flag and idle state are sequentially consistent in the kernel, which Loom checks with fences in their place (`idle::ask`). Not checked: waiting in MWAIT, whose monitor Loom cannot model, the timer that ends a halt, and what the request asks for.
+fn request_seen(looked: Looked) {
+    model(6, move || {
+        let asked = Arc::new(AtomicBool::new(false));
+        let enqueued = Arc::new(AtomicU64::new(0));
+        let state = Arc::new(AtomicU8::new(idle::BUSY));
+        let cpu = {
+            let (asked, enqueued, state) = (asked.clone(), enqueued.clone(), state.clone());
+            thread::spawn(move || {
+                let lock = Mutex::new(());
+                let mut polled = false;
+                while !asked.load(Ordering::Relaxed) {
+                    let count = {
+                        let _queue = lock.lock().unwrap();
+                        idle::announce(&*state, polled, false);
+                        enqueued.load(Ordering::Acquire)
+                    };
+                    if !polled {
+                        polled = enqueued.load(Ordering::Acquire) == count;
+                    } else {
+                        if looked(&asked) {
+                            break;
+                        }
+                        thread::park();
+                        polled = false;
+                    }
+                    state.store(idle::BUSY, Ordering::SeqCst);
+                }
+            })
+        };
+        idle::ask(&asked);
+        enqueued.fetch_add(1, Ordering::Release);
+        if idle::needs_interrupt(&*state) {
+            cpu.thread().unpark();
+        }
+        cpu.join().unwrap();
+    });
+}
+
+#[test]
+fn a_cpu_about_to_halt_sees_a_request_or_is_interrupted_for_it() {
+    request_seen(idle::asked_before_halting);
+}
+
+#[test]
+fn before_the_halting_load_a_cpu_could_halt_without_seeing_a_request() {
+    fails(
+        "idle::loom::before_the_halting_load_a_cpu_could_halt_without_seeing_a_request",
+        || request_seen(|asked| asked.load(Ordering::Relaxed)),
+    );
 }
