@@ -7,7 +7,7 @@
 fn main() {
     use base_kernel_system::drivers::virtio::queue::Queue;
 
-    /// Return the descriptors `ids` through `queue`'s used ring, as its device would, each with a length of its own, after those returned before; `returned` counts them.
+    /// Return the descriptors `ids` through `queue`'s used ring, as its device would, each with a length of its own, 100 more than it (wrapping), after those returned before; `returned` counts them.
     fn device_returns(queue: &Queue, returned: &mut u16, ids: &[u32]) {
         let (_, _, used) = queue.addresses();
         let used = used as *mut u16;
@@ -17,7 +17,7 @@ fn main() {
             unsafe {
                 let entry = used.add(2).cast::<u32>().add(slot * 2);
                 entry.write_volatile(id);
-                entry.add(1).write_volatile(100 + id);
+                entry.add(1).write_volatile(id.wrapping_add(100));
             }
             *returned = returned.wrapping_add(1);
         }

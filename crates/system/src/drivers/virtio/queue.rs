@@ -352,7 +352,7 @@ impl Queue {
         let number = self.refused;
         if number == 10u64.pow(number.ilog10()) {
             crate::kprintln!(
-                "base-kernel: virtio: a device has returned {number} buffer{} not posted to it, which were dropped, the last as descriptor {id} of a queue of {}",
+                "base-kernel: virtio: a device has returned a buffer not posted to it {number} time{}, each dropped, the last as descriptor {id} of a queue of {}",
                 if number == 1 { "" } else { "s" },
                 self.size,
             );
