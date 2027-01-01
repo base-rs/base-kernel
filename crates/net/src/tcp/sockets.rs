@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! TCP sockets: binding, listening and accepting, connecting, and the connections they own, found by their addresses when segments arrive.
 //!

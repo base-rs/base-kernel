@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! UDP and TCP over IPv6: routing to neighbors and through routers, loopback, dual-stack sockets, segmentation offload, and steering between shards.
 

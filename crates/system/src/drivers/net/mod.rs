@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! Network device drivers, and the queue pairs the network's shards use, whichever driver's they are.
 //!

@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
+// Copyright, 2027, by Elijah McPherson.
 
 //! Threads that each own a shard of the network, with an event loop of their own instead of a scheduler. A failed check panics, which ends the program with an error status.
 //!

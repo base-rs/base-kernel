@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! The admin queue, which configures the device (Linux's `gve_adminq.c`): a page of 64 commands of 64 bytes, each a big-endian opcode, a status the device writes, and up to 56 bytes of what the command takes. The driver writes a command at its count of those it made, rings the admin queue's doorbell with that count, and polls the device's count of those it finished, one command at a time.
 

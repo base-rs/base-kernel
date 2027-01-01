@@ -1,6 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
-// Copyright, 2026-2027, by Elijah McPherson.
+// Copyright, 2027, by Elijah McPherson.
 
 //! The network: a shard for each of the network device's queue pairs (one per CPU, as far as the device allows), or one per CPU, for loopback, without a device. Each shard is an IPv4 and IPv6 stack (`base_kernel_net::Stack`) and its queue pair behind its own lock.
 //!

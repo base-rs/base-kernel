@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026-2027, by Elijah McPherson.
+// Copyright, 2027, by Elijah McPherson.
 
 //! Resetting the device while its shards have exclusive owners.
 //!

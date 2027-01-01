@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
+// Copyright, 2027, by Elijah McPherson.
 
 //! Tests of receive-side scaling (`Admin::configure_rss`), against the model of the device.
 

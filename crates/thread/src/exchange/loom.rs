@@ -90,11 +90,11 @@ fn resets(resets: usize, preemptions: usize) {
 
 #[test]
 fn a_reset_replaces_every_pair() {
-    resets(1, 4);
+    resets(1, 8);
 }
 
 /// The second begins while an owner may not have taken its pair from the first, and while signals from the first are still to come.
 #[test]
 fn a_reset_right_after_another_replaces_every_pair() {
-    resets(2, 3);
+    resets(2, 4);
 }

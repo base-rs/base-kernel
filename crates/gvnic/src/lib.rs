@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! gVNIC, Google's virtual NIC, as Google Compute Engine's machines have it: configured through its admin queue (`admin`), and with GQI queues and queue page lists (GQI_QPL, `queue`), which its second-generation machines, such as E2 and N2, use. Not yet DQO's queues, which later machines, such as C3, use alone.
 //!

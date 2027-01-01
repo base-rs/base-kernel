@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! The device's descriptor, which `DESCRIBE_DEVICE` has it write (Linux's `struct gve_device_descriptor`): 40 bytes, big-endian, then its options, each an 8-byte header, its ID, its length and the features it requires, then that many bytes. Options name the queue formats the device has. The driver uses DQO's with raw addressing (DQO_RDA), if the device names them, as Linux does first, and machines from C3 on have alone; or else GQI's with queue page lists (GQI_QPL), the one Linux uses when the device names no other, with any of GQI's, as Linux's elder drivers and others did; and refuses a device with DQO's queues with queue page lists alone.
 

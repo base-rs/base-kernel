@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! A model of the device, for tests, there being no emulator of gVNIC: its registers, its admin queue's commands, its doorbells, and its queues' rings, as Linux's driver expects of the device, at bus addresses of its own, which it reaches the driver's memory through, so that an address the driver gives the device that is not one is caught.
 //!

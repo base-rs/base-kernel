@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! Memory the device reaches, shared with it: read and written volatile, within its bounds, its integers big-endian, as GQI's and the admin queue's are, or little-endian, as DQO's are.
 

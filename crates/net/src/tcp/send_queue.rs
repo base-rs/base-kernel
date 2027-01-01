@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! A connection's send queue: the bytes sent and not yet acknowledged, and those yet to be sent, in chunks that a device may transmit from directly, holding them until it is done with them.
 //!

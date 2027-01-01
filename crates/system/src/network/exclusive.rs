@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026-2027, by Elijah McPherson.
+// Copyright, 2027, by Elijah McPherson.
 
 //! Shards with exclusive owners. Each belongs to one thread for as long as the program runs, and that thread uses it without its lock.
 //!

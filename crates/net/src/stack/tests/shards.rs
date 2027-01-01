@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! A host's stacks as shards: steering received frames, partitioning ephemeral ports, and learning neighbors from ARP that another shard handled.
 

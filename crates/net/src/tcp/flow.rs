@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026-2027, by Elijah McPherson.
+// Copyright, 2027, by Elijah McPherson.
 
 //! Maps each TCP connection to the shard that owns it.
 //!

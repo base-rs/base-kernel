@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026-2027, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 use super::*;
 use alloc::vec;
