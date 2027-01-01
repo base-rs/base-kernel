@@ -1220,7 +1220,7 @@ fn ignores_sack_blocks_that_span_half_the_sequence_space() {
     deliver(&mut server, &segments[1..2], 0);
     let mut acknowledgment = emitted(&mut server, 0);
     assert_eq!(blocks(&acknowledgment), [edges(&segments[1])]);
-    // A block from a quarter of the space beyond to more than half; and one from the highest sequence number sent to half the space beyond it, as far behind it as beyond.
+    // A block from a sixteenth of the space beyond to more than half; and one from the highest sequence number sent to half the space beyond it, as far behind it as beyond.
     let sack = &mut acknowledgment[0].0.options.sack;
     sack.push(unacknowledged + 0x1000_0000, unacknowledged + 0x8800_0000);
     sack.push(high, high + 0x8000_0000);
@@ -1229,7 +1229,7 @@ fn ignores_sack_blocks_that_span_half_the_sequence_space() {
     assert_eq!(client.recovery, None);
 }
 
-/// Such a block, taken, would have counted half the sequence space as held by the peer, and the pipe as nearly all of it, so that recovery began and sent nothing.
+/// Such a block, taken, would have counted half the sequence space as held by the peer, and the pipe as nearly all of it, so that recovery began, retransmitted the first segment, and sent nothing more.
 #[test]
 fn keeps_sending_after_a_sack_block_that_spans_half_the_sequence_space() {
     let (mut client, mut server) = pair_with(false, true);

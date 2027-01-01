@@ -855,6 +855,7 @@ impl Connection {
     }
 
     /// Whether a SYN may reopen this connection's addresses: a SYN beyond its sequence numbers, while it waits out TIME-WAIT (RFC 6191).
+    // SECURITY: The SYN's sequence number may be any, and is ordered against `receive_next`, which compares numbers only within half the sequence space: one fewer than 2^31 beyond it is beyond it, and one exactly 2^31 away is not, which is safe, as that SYN is refused as one behind is, and the connection waits out TIME-WAIT.
     pub fn accepts_new_syn(&self, segment: &Header) -> bool {
         self.state == State::TimeWait
             && segment.flags.contains(Flags::SYN)
@@ -1165,7 +1166,7 @@ impl Connection {
     /// Handle an acceptable segment's acknowledgment and window. Returns whether to go on to its payload.
     fn receive_acknowledgment(&mut self, segment: &Header, payload: &[u8], now: u64) -> bool {
         let acknowledgment = segment.acknowledgment;
-        // SECURITY: These checks order the peer's acknowledgment, which may be any number, against `high` and `unacknowledged`, though the order compares numbers only within half the sequence space. They are exact: together they take an acknowledgment exactly when it is from `largest_window` before `unacknowledged` up to `high`, as what is in flight and the largest window are together far less than half the space. So are the handshake's checks of its acknowledgment, in `receive` and `receive_in_syn_sent`, against a flight of one sequence number, the SYN. A SACK block's two edges are not, and are checked as distances (`take_sack`).
+        // SECURITY: These checks order the peer's acknowledgment, which may be any number, against `high` and `unacknowledged`, though the order compares numbers only within half the sequence space. They are exact: together they take an acknowledgment exactly when it is from `largest_window` before `unacknowledged` up to `high`, as what is in flight, at most `BUFFER_LIMIT` and a FIN, and the largest window, at most `u16::MAX << 14`, are together less than half the space. So are the handshake's checks of its acknowledgment, in `receive` and `receive_in_syn_sent`, against a flight of one sequence number, the SYN; and, once an acknowledgment is taken, its comparisons with `recovery`, `recover`, `timed_out_to` and the sample's end, which are within what was sent. The window's update compares the segment's numbers with those of the segment that last updated it, which decides only whether the peer's own window is taken; `receive_payload` orders only a segment that `acceptable` found in the window, by `within`; and the update of TS.Recent orders such a segment's number against `last_acknowledgment`, which is within half the space of `receive_next` while acknowledgments are sent (#120). A SACK block's two edges are not ordered, but checked as distances (`take_sack`); and `accepts_new_syn` has its own comment.
         if acknowledgment > self.high {
             // It acknowledges something not yet sent.
             self.acknowledge_invalid(now);
