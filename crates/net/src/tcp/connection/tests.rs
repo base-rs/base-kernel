@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use super::*;
 use alloc::vec;
@@ -1209,6 +1209,80 @@ fn reports_held_data_in_sack_blocks_latest_first() {
     );
 }
 
+/// A block whose edges are each within half the sequence space of the first byte unacknowledged, the highest sent and each other may still span more than half of it, as a confused or hostile peer may send: it is beyond what was sent, and ignored.
+#[test]
+fn ignores_sack_blocks_that_span_half_the_sequence_space() {
+    let (mut client, mut server) = pair_with(false, true);
+    client.write([&vec![7; 10 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 10);
+    let (unacknowledged, high) = (client.unacknowledged, client.high);
+    deliver(&mut server, &segments[1..2], 0);
+    let mut acknowledgment = emitted(&mut server, 0);
+    assert_eq!(blocks(&acknowledgment), [edges(&segments[1])]);
+    // A block from a sixteenth of the space beyond to more than half; and one from the highest sequence number sent to half the space beyond it, as far behind it as beyond.
+    let sack = &mut acknowledgment[0].0.options.sack;
+    sack.push(unacknowledged + 0x1000_0000, unacknowledged + 0x8800_0000);
+    sack.push(high, high + 0x8000_0000);
+    deliver(&mut client, &acknowledgment, 0);
+    assert_eq!(client.sacked, [edges(&segments[1])]);
+    assert_eq!(client.recovery, None);
+}
+
+/// Such a block, taken, would have counted half the sequence space as held by the peer, and the pipe as nearly all of it, so that recovery began, retransmitted the first segment, and sent nothing more.
+#[test]
+fn keeps_sending_after_a_sack_block_that_spans_half_the_sequence_space() {
+    let (mut client, mut server) = pair_with(false, true);
+    client.set_nodelay(true);
+    client.write([&vec![7; 12 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 10, "the initial window");
+    let unacknowledged = client.unacknowledged;
+    deliver(&mut server, &segments[..2], 0);
+    let mut acknowledgment = emitted(&mut server, 0);
+    assert_eq!(acknowledgment[0].0.acknowledgment, edges(&segments[1]).1);
+    acknowledgment[0]
+        .0
+        .options
+        .sack
+        .push(unacknowledged + 0x1000_0000, unacknowledged + 0x8800_0000);
+    deliver(&mut client, &acknowledgment, 0);
+    // The two segments acknowledged make room for two new ones, which go.
+    let first_new = edges(&segments[9]).1;
+    assert_eq!(
+        emitted(&mut client, 0)
+            .iter()
+            .map(|(header, _)| header.sequence)
+            .collect::<Vec<_>>(),
+        [first_new, first_new + SEGMENT as u32]
+    );
+    assert!(client.sacked.is_empty());
+    assert_eq!(client.recovery, None);
+    assert_eq!(client.pipe(), 10 * SEGMENT);
+}
+
+/// Nagle's algorithm holds a short segment while an earlier one is unacknowledged. Once acknowledged, the earlier one is forgotten: remembered through more than half the sequence space sent since in full segments, it would read as ahead of what is acknowledged, and hold every short segment from then on, with nothing in flight to release it.
+#[test]
+fn sends_a_short_segment_after_half_the_sequence_space_of_full_ones() {
+    let (mut client, mut server) = pair();
+    client.write([&[1u8; 100][..]]).unwrap();
+    server.quick_acks = 1;
+    deliver(&mut server, &emitted(&mut client, 0), 0);
+    let mut acknowledgment = emitted(&mut server, 0);
+    deliver(&mut client, &acknowledgment, 0);
+    assert_eq!(client.unacknowledged, client.high);
+    // Three quarters of the sequence space, sent as full segments and acknowledged a quarter at a time.
+    for _ in 0..3 {
+        client.next = client.high + 0x4000_0000;
+        client.high = client.next;
+        acknowledgment[0].0.acknowledgment = client.high;
+        deliver(&mut client, &acknowledgment, 0);
+        assert_eq!(client.unacknowledged, client.high);
+    }
+    client.write([&[2u8; 100][..]]).unwrap();
+    assert_eq!(lengths(&emitted(&mut client, 0)), [100]);
+}
+
 #[test]
 fn retransmits_every_lost_hole_at_once_with_sack() {
     let (mut client, mut server) = pair_with(false, true);
@@ -1376,6 +1450,21 @@ fn counts_no_duplicate_that_reports_nothing_new() {
     for _ in 0..3 {
         client.receive(&duplicate, &[], 0);
     }
+    assert!(client.recovery.is_some());
+}
+
+/// A peer may send duplicate acknowledgments for as long as it likes, which only new data acknowledged or a timeout stops counting: the count saturates rather than overflowing.
+#[test]
+fn counts_duplicates_without_overflowing() {
+    let (mut client, mut server) = pair();
+    client.write([&vec![9; 4 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    deliver(&mut server, &segments[1..2], 0);
+    let duplicate = emitted(&mut server, 0);
+    assert_eq!(duplicate[0].0.acknowledgment, client.unacknowledged);
+    client.duplicates = u32::MAX;
+    deliver(&mut client, &duplicate, 0);
+    assert_eq!(client.duplicates, u32::MAX);
     assert!(client.recovery.is_some());
 }
 
@@ -1578,6 +1667,22 @@ fn counts_no_reads_from_before_the_first_round_trip_towards_growth() {
         0,
         "the minute's reads are not one round trip's"
     );
+}
+
+/// A peer can stretch the receiver's round trip as far as it likes, as by sending a segment without a timestamp, which measures it by the window's arrival, and the next a day later, so that the application may read any amount in one: what it asks for saturates, within `BUFFER_LIMIT`, rather than overflowing.
+#[test]
+fn asks_for_no_more_than_the_limit_however_much_is_read_in_a_round_trip() {
+    // After a round trip whose read was a buffer's, so that the product saturates; and after one whose read was a byte, so that the growth it divides by that also saturates.
+    for (space, read) in [(BUFFER, 1 << 41), (1, 1 << 40)] {
+        let (_, mut server) = pair();
+        server.receive_round_trip = Some(86_400 * 1_000_000_000);
+        server.space_since = (0, 0);
+        server.space = space;
+        server.read_total = read;
+        server.adjust_receive_space(86_400 * 1_000_000_000);
+        assert_eq!(server.receive_wanted, BUFFER_LIMIT);
+        assert_eq!(server.space, read as usize);
+    }
 }
 
 #[test]
