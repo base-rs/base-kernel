@@ -700,6 +700,36 @@ fn probes_a_closed_window_until_it_opens() {
     assert_eq!(read_all(&mut server).len(), BUFFER - 100_000 + 10_000);
 }
 
+/// A peer that acknowledges none of the data in flight, but closes its window and opens it again before each retransmission deadline, no longer puts the deadline off: the timer fires, and a connection whose socket is closed gives up after its retransmissions, as on Linux, where only an acknowledgment of new data restarts it.
+#[test]
+fn gives_up_on_a_peer_that_only_closes_and_reopens_its_window() {
+    let (mut client, _) = pair();
+    client.write([&[7; 4 * SEGMENT][..]]).unwrap();
+    assert_eq!(emitted(&mut client, 0).len(), 4);
+    client.close(0);
+    emitted(&mut client, 0);
+    assert!(client.is_orphaned());
+    let window = |client: &Connection, window: u16| Header {
+        sequence: client.receive_next,
+        acknowledgment: client.unacknowledged,
+        flags: Flags::ACK,
+        window,
+        ..Header::default()
+    };
+    for _ in 0..100 {
+        let Some(deadline) = client.next_deadline() else {
+            break;
+        };
+        client.receive(&window(&client, 0), &[], deadline - 1);
+        client.receive(&window(&client, 64), &[], deadline - 1);
+        client.poll(deadline);
+        emitted(&mut client, deadline);
+    }
+    assert_eq!(client.state(), State::Closed);
+    assert_eq!(client.error(), Some(Error::TimedOut));
+    assert_eq!(client.statistics().timeouts, u64::from(RETRANSMISSIONS) + 1);
+}
+
 #[test]
 fn takes_acknowledgments_while_its_own_window_is_closed() {
     let (mut client, mut server) = pair();
