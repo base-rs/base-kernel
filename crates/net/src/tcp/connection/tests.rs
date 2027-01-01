@@ -1672,14 +1672,17 @@ fn counts_no_reads_from_before_the_first_round_trip_towards_growth() {
 /// A peer can stretch the receiver's round trip as far as it likes, as by sending a segment without a timestamp, which measures it by the window's arrival, and the next a day later, so that the application may read any amount in one: what it asks for saturates, within `BUFFER_LIMIT`, rather than overflowing.
 #[test]
 fn asks_for_no_more_than_the_limit_however_much_is_read_in_a_round_trip() {
-    let (_, mut server) = pair();
-    server.receive_round_trip = Some(86_400 * 1_000_000_000);
-    server.space_since = (0, 0);
-    server.space = BUFFER;
-    server.read_total = 1 << 41;
-    server.adjust_receive_space(86_400 * 1_000_000_000);
-    assert_eq!(server.receive_wanted, BUFFER_LIMIT);
-    assert_eq!(server.space, 1 << 41);
+    // After a round trip whose read was a buffer's, so that the product saturates; and after one whose read was a byte, so that the growth it divides by that also saturates.
+    for (space, read) in [(BUFFER, 1 << 41), (1, 1 << 40)] {
+        let (_, mut server) = pair();
+        server.receive_round_trip = Some(86_400 * 1_000_000_000);
+        server.space_since = (0, 0);
+        server.space = space;
+        server.read_total = read;
+        server.adjust_receive_space(86_400 * 1_000_000_000);
+        assert_eq!(server.receive_wanted, BUFFER_LIMIT);
+        assert_eq!(server.space, read as usize);
+    }
 }
 
 #[test]
