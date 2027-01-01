@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Samuel Williams.
 
 //! Check that a virtqueue hands on only the buffers its device holds (`drivers::virtio::queue`): this example writes the used ring as a device would, returning buffers posted, a buffer never posted, one beyond the queue's, one twice, and, in a queue whose headers have descriptors of their own, a chain's second descriptor; each that names no buffer the device held must be dropped and counted, and the rest handed on in order, and posted again. No device is involved: the queue is never published, so that nothing is notified. Panics, failing the boot, if a check fails.
 
