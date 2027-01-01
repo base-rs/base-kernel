@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 //! One connection's state machine (RFC 9293, section 3.10), with copying send and receive buffers.
 //!
@@ -1165,6 +1165,7 @@ impl Connection {
     /// Handle an acceptable segment's acknowledgment and window. Returns whether to go on to its payload.
     fn receive_acknowledgment(&mut self, segment: &Header, payload: &[u8], now: u64) -> bool {
         let acknowledgment = segment.acknowledgment;
+        // SECURITY: These checks order the peer's acknowledgment, which may be any number, against `high` and `unacknowledged`, though the order compares numbers only within half the sequence space. They are exact: together they take an acknowledgment exactly when it is from `largest_window` before `unacknowledged` up to `high`, as what is in flight and the largest window are together far less than half the space. So are the handshake's checks of its acknowledgment, in `receive` and `receive_in_syn_sent`, against a flight of one sequence number, the SYN. A SACK block's two edges are not, and are checked as distances (`take_sack`).
         if acknowledgment > self.high {
             // It acknowledges something not yet sent.
             self.acknowledge_invalid(now);
@@ -1482,8 +1483,11 @@ impl Connection {
     /// Take an acknowledgment's SACK blocks into the scoreboard: those beyond `unacknowledged` and within what was sent; others, from a duplicate's report (RFC 2883), a reordered acknowledgment, or a confused or hostile peer, are ignored. Returns how many sequence numbers they newly acknowledged.
     fn take_sack(&mut self, blocks: &SackBlocks) -> usize {
         let mut newly = 0;
+        let sent = self.high - self.unacknowledged;
         for (start, end) in blocks.iter() {
-            if self.unacknowledged < start && start < end && end <= self.high {
+            // As distances from `unacknowledged`, not by the order of sequence numbers, which compares two only within half the sequence space: a block whose edges are each within half of it from `unacknowledged`, `high` and each other may still span more than half, as `unacknowledged < start && start < end && end <= high` let through, and the scoreboard, out of order, would have `mark_sacked` slice backwards, and panic.
+            let (from, to) = (start - self.unacknowledged, end - self.unacknowledged);
+            if 0 < from && from < to && to <= sent {
                 newly += self.mark_sacked(start, end);
             }
         }

@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 use super::*;
 use alloc::vec;
@@ -1206,6 +1206,57 @@ fn reports_held_data_in_sack_blocks_latest_first() {
     assert_eq!(
         blocks(&emitted(&mut server, 0)),
         [7, 5, 3].map(|index| edges(&segments[index]))
+    );
+}
+
+/// A block whose edges are each within half the sequence space of the first byte unacknowledged, the highest sent and each other may still span more than half of it, as a confused or hostile peer may send: it is beyond what was sent, and ignored.
+#[test]
+fn ignores_sack_blocks_that_span_half_the_sequence_space() {
+    let (mut client, mut server) = pair_with(false, true);
+    client.write([&vec![7; 10 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 10);
+    let (unacknowledged, high) = (client.unacknowledged, client.high);
+    deliver(&mut server, &segments[1..2], 0);
+    let mut acknowledgment = emitted(&mut server, 0);
+    assert_eq!(blocks(&acknowledgment), [edges(&segments[1])]);
+    // A block from a quarter of the space beyond to more than half; and one from the highest sequence number sent to half the space beyond it, as far behind it as beyond.
+    let sack = &mut acknowledgment[0].0.options.sack;
+    sack.push(unacknowledged + 0x1000_0000, unacknowledged + 0x8800_0000);
+    sack.push(high, high + 0x8000_0000);
+    deliver(&mut client, &acknowledgment, 0);
+    assert_eq!(client.sacked, [edges(&segments[1])]);
+    assert_eq!(client.recovery, None);
+}
+
+/// Such a block, taken, would have counted half the sequence space as held by the peer, and the pipe as nearly all of it, so that recovery began and sent nothing.
+#[test]
+fn keeps_sending_after_a_sack_block_that_spans_half_the_sequence_space() {
+    let (mut client, mut server) = pair_with(false, true);
+    client.set_nodelay(true);
+    client.write([&vec![7; 12 * SEGMENT][..]]).unwrap();
+    let segments = emitted(&mut client, 0);
+    assert_eq!(segments.len(), 10, "the initial window");
+    let unacknowledged = client.unacknowledged;
+    deliver(&mut server, &segments[..2], 0);
+    let mut acknowledgment = emitted(&mut server, 0);
+    assert_eq!(acknowledgment[0].0.acknowledgment, edges(&segments[1]).1);
+    acknowledgment[0]
+        .0
+        .options
+        .sack
+        .push(unacknowledged + 0x1000_0000, unacknowledged + 0x8800_0000);
+    deliver(&mut client, &acknowledgment, 0);
+    assert!(client.sacked.is_empty());
+    assert_eq!(client.recovery, None);
+    assert_eq!(client.pipe(), 8 * SEGMENT);
+    let first_new = edges(&segments[9]).1;
+    assert_eq!(
+        emitted(&mut client, 0)
+            .iter()
+            .map(|(header, _)| header.sequence)
+            .collect::<Vec<_>>(),
+        [first_new, first_new + SEGMENT as u32]
     );
 }
 
