@@ -1277,12 +1277,13 @@ impl Connection {
         {
             if window > 0 {
                 self.probes = 0;
-                // A closed window opens: the probes' backoff ends, and data in flight is timed afresh, as Linux does; and the time it was closed, which the peer limited, does not count in CUBIC's epoch.
+                // A closed window opens: the time it was closed, which the peer limited, does not count in CUBIC's epoch; and with nothing in flight, the persist timer's probes end, and their backoff. Data in flight keeps its retransmission timer, with its backoff and count, which only an acknowledgment of new data restarts (`acknowledge`), as on Linux: restarted here, it would let a peer that acknowledges nothing, but closes and reopens its window before each deadline, keep it from ever firing, and a connection whose socket is closed from ever giving up (#122).
                 if self.window == 0 {
                     self.cubic.resume(now);
-                    self.timeout = self.base_timeout();
-                    self.retransmit_deadline =
-                        (self.high != self.unacknowledged).then(|| now + self.timeout);
+                    if self.high == self.unacknowledged {
+                        self.timeout = self.base_timeout();
+                        self.retransmit_deadline = None;
+                    }
                 }
             }
             self.window = window;
