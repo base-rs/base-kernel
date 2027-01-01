@@ -1,5 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! The admin queue, which configures the device (Linux's `gve_adminq.c`): a page of 64 commands of 64 bytes, each a big-endian opcode, a status the device writes, and up to 56 bytes of what the command takes. The driver writes a command at its count of those it made, rings the admin queue's doorbell with that count, and polls the device's count of those it finished, one command at a time.
 
@@ -12,6 +13,7 @@ pub(crate) const CONFIGURE_DEVICE_RESOURCES: u32 = 0x2;
 pub(crate) const REGISTER_PAGE_LIST: u32 = 0x3;
 pub(crate) const CREATE_TRANSMIT_QUEUE: u32 = 0x5;
 pub(crate) const CREATE_RECEIVE_QUEUE: u32 = 0x6;
+pub(crate) const CONFIGURE_RSS: u32 = 0xA;
 pub(crate) const VERIFY_DRIVER_COMPATIBILITY: u32 = 0xF;
 
 /// The status of a command the device finished well.
@@ -39,6 +41,7 @@ pub(crate) fn name(command: u32) -> &'static str {
         REGISTER_PAGE_LIST => "REGISTER_PAGE_LIST",
         CREATE_TRANSMIT_QUEUE => "CREATE_TX_QUEUE",
         CREATE_RECEIVE_QUEUE => "CREATE_RX_QUEUE",
+        CONFIGURE_RSS => "CONFIGURE_RSS",
         VERIFY_DRIVER_COMPATIBILITY => "VERIFY_DRIVER_COMPATIBILITY",
         _ => "an admin command",
     }
@@ -253,5 +256,30 @@ impl AdminQueue {
             .u16(46, RECEIVE_BUFFER)
             .u16(48, queue.buffers);
         self.run(hardware, CREATE_RECEIVE_QUEUE, payload)
+    }
+
+    /// Configure receive-side scaling: choose the receive queue of each TCP and UDP packet by a Toeplitz hash of its addresses and ports. `table` holds `entries` queue indices of 32 bits each.
+    pub fn configure_rss<H: Hardware>(
+        &mut self,
+        hardware: &H,
+        key: &Memory,
+        key_length: u16,
+        table: &Memory,
+        entries: u16,
+    ) -> Result<(), Error> {
+        // As in Linux's `enum gve_rss_hash_type`, and `ETH_RSS_HASH_TOP`.
+        const TCP_IPV4: u16 = 1 << 1;
+        const TCP_IPV6: u16 = 1 << 4;
+        const UDP_IPV4: u16 = 1 << 6;
+        const UDP_IPV6: u16 = 1 << 7;
+        const TOEPLITZ: u8 = 1;
+        let payload = Payload::new()
+            .u16(0, TCP_IPV4 | TCP_IPV6 | UDP_IPV4 | UDP_IPV6)
+            .u8(2, TOEPLITZ)
+            .u16(4, key_length)
+            .u16(6, entries)
+            .u64(8, key.address())
+            .u64(16, table.address());
+        self.run(hardware, CONFIGURE_RSS, payload)
     }
 }

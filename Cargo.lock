@@ -286,6 +286,7 @@ dependencies = [
  "base-kernel-heap",
  "base-kernel-net",
  "base-kernel-thread",
+ "concurrent-queue",
  "hermit-abi",
  "spin",
  "talc",

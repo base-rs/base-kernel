@@ -1,5 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! How the interface is to be configured, from the kernel's boot parameters, for each family:
 //!
@@ -8,6 +9,7 @@
 //!
 //! - `dns=ADDRESS[,ADDRESS...]` names the DNS servers to ask, of either family, before any that DHCP or routers name: for an interface configured by hand, which learns of none.
 //! - `offload=off` has the device complete no checksums nor cut any TCP segments, the kernel doing both: for a device whose offloads are suspect. `offload=on` is the default.
+//! - `queues=COUNT` limits the device to COUNT queue pairs, at least one, and so the network to as many shards. The default is one for each CPU. It is for a program that gives each of its event loops a shard of its own (`network::exclusive` in `base-kernel-system`), and has fewer of them than CPUs.
 //! - `interrupt-intervals=RECEIVE,TRANSMIT` spaces the device's interrupts, of its receive and transmit queues, at least so many microseconds apart, up to `INTERRUPT_INTERVAL_LIMIT` each, where it can: gVNIC's DQO queues, in 2 µs units, by default 20 and 50, as Linux's driver spaces them. `interrupt-intervals=0,0` has them come at once.
 //!
 //! So one image serves every setup: a cloud that leases IPv4 addresses, a virtual machine monitor that assigns them, or a network of one family alone. Where a parameter is given more than once, the last is used, as Linux uses it, so that a later one overrides. A value that cannot be parsed is a mistake to be fixed, not guessed at: the interface is then left unconfigured. A router that cannot be parsed is left out, with a warning; one beyond the address's network, or, for IPv6, neither link-local nor in the address's prefix, is used, reached on the link, with a warning, since it is often a typing mistake.
@@ -51,6 +53,8 @@ pub struct Parameters {
     pub dns: Vec<IpAddr>,
     /// Whether the device may complete checksums and cut TCP segments, if it can.
     pub offload: bool,
+    /// The most queue pairs to set up. `None` means one for each CPU.
+    pub queues: Option<usize>,
     /// The least time between the device's interrupts, of its receive and its transmit queues, in microseconds, if given; otherwise its driver's.
     pub interrupt_intervals: Option<(u32, u32)>,
 }
@@ -72,6 +76,7 @@ impl Default for Parameters {
             ipv6: Ipv6::Slaac,
             dns: Vec::new(),
             offload: true,
+            queues: None,
             interrupt_intervals: None,
         }
     }
@@ -183,6 +188,15 @@ impl Parameters {
             Some("off") => false,
             Some(text) => return Err(format!("cannot parse offload={text}")),
         };
+        let queues = match value("queues") {
+            None => None,
+            Some(text) => Some(
+                text.parse()
+                    .ok()
+                    .filter(|&queues| queues > 0)
+                    .ok_or_else(|| format!("cannot parse queues={text}"))?,
+            ),
+        };
         let interrupt_intervals = match value("interrupt-intervals") {
             None => None,
             Some(text) => {
@@ -206,6 +220,7 @@ impl Parameters {
                 ipv6,
                 dns,
                 offload,
+                queues,
                 interrupt_intervals,
             },
             warnings,
@@ -238,6 +253,7 @@ mod tests {
             },
             dns: Vec::new(),
             offload: true,
+            queues: None,
             interrupt_intervals: None,
         }
     }
@@ -390,6 +406,16 @@ mod tests {
     }
 
     #[test]
+    fn limits_the_queue_pairs() {
+        assert_eq!(parse(&[]).unwrap().0.queues, None);
+        assert_eq!(parse(&["queues=12"]).unwrap().0.queues, Some(12));
+        assert_eq!(parse(&["queues=12", "queues=1"]).unwrap().0.queues, Some(1));
+        for text in ["queues=0", "queues=-1", "queues=many", "queues="] {
+            assert_eq!(parse(&[text]), Err(format!("cannot parse {text}")));
+        }
+    }
+
+    #[test]
     fn turns_families_off() {
         let (parameters, _) = parse(&["ip=off", "ipv6=off"]).unwrap();
         assert_eq!(
@@ -399,6 +425,7 @@ mod tests {
                 ipv6: Ipv6::Off,
                 dns: Vec::new(),
                 offload: true,
+                queues: None,
                 interrupt_intervals: None,
             }
         );
@@ -471,6 +498,7 @@ mod tests {
                     ipv6: Ipv6::Slaac,
                     dns: Vec::new(),
                     offload: true,
+                    queues: None,
                     interrupt_intervals: None,
                 },
                 vec![]

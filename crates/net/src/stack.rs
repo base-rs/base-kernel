@@ -1,5 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! One host's IPv4 and IPv6 stack: an optional Ethernet interface, loopback, the neighbor tables, and the UDP and TCP sockets.
 //!
@@ -400,9 +401,21 @@ impl Stack {
         self.tcp.set_partition(index as u16, count as u16);
     }
 
+    /// Give each TCP connection to the shard that `key` maps its addresses to, whichever shard receives its packets.
+    ///
+    /// Every shard then knows a connection's owner without asking the others. Give all of them the same key, before any has connections, and listen on the same addresses in all of them: a shard that is not listening refuses the connections that map to it. A socket bound to another shard's port cannot connect.
+    pub fn set_flow_key(&mut self, key: tcp::FlowKey) {
+        self.tcp.set_flow_key(key);
+    }
+
+    /// Whether the stack has a socket, or a TCP connection that is still finishing after its socket was closed.
+    pub fn has_sockets(&self) -> bool {
+        !(self.sockets.is_empty() && self.tcp.is_empty())
+    }
+
     /// Which shard should handle `frame`, as received by this one: decided from its headers alone, verifying no checksum but the IPv4 header's, so that frames are verified once, by the shard that handles them.
     ///
-    /// A SYN opening a connection is handled by the shard that receives it, if that shard listens, without asking the others whether they have the connection already: so a device must deliver each flow's segments to one queue, until it transmits on another, as a tap device does. One that spread a flow over queues could make two shards answer it.
+    /// A SYN opening a connection is handled by the shard that receives it, if that shard listens, without asking the others whether they have the connection already: so a device must deliver each flow's segments to one queue, until it transmits on another, as a tap device does. One that spread a flow over queues could make two shards answer it. With a flow key (`set_flow_key`), the key decides instead.
     pub fn steer(&self, frame: &[u8]) -> Steering {
         let shards = self.shards.max(1);
         if shards == 1 {
@@ -465,7 +478,15 @@ impl Stack {
                 let flags = tcp::header::Flags(segment[13]);
                 let opening = flags.contains(tcp::header::Flags::SYN)
                     && !flags.contains(tcp::header::Flags::ACK);
-                if self.tcp.has_connection(local, remote) || (opening && self.tcp.listens(local)) {
+                if self.tcp.has_connection(local, remote) {
+                    Steering::Here
+                } else if let Some(owner) = self.tcp.owner(local, remote) {
+                    if owner == self.shard {
+                        Steering::Here
+                    } else {
+                        Steering::Shard(owner)
+                    }
+                } else if opening && self.tcp.listens(local) {
                     Steering::Here
                 } else {
                     Steering::Connection {
@@ -931,6 +952,17 @@ impl Stack {
                 emit,
             )
         })
+    }
+
+    /// Read from a TCP connection without a buffer: `take` is lent the received bytes, and returns how many of them it took (see `tcp::Connection::read_with`). It runs while the stack is borrowed, so it cannot use the stack.
+    pub fn tcp_read_with(
+        &mut self,
+        id: tcp::SocketId,
+        take: impl FnMut(&[u8]) -> usize,
+        now: u64,
+        sink: &mut impl FrameSink,
+    ) -> Result<usize, Error> {
+        self.tcp(now, sink, |tcp, emit| tcp.read_with(id, take, now, emit))
     }
 
     /// Write what fits of the concatenation of `pieces` to a TCP connection.

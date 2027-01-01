@@ -1,16 +1,24 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! A host's stacks as shards: steering received frames, partitioning ephemeral ports, and learning neighbors from ARP that another shard handled.
 
 use super::tcp::{listener, neighborly_stack, sent_tcp, tcp_frame};
 use super::*;
-use crate::tcp::{Flags, Header, Sequence};
+use crate::tcp::{Flags, FlowKey, Header, Sequence};
 
 /// Shard `index` of `count`, knowing the peer's link address.
 fn shard(index: usize, count: usize) -> Stack {
     let mut stack = neighborly_stack();
     stack.set_shard(index, count);
+    stack
+}
+
+/// Shard `index` of `count`, which gives connections to shards by `key`.
+fn keyed_shard(index: usize, count: usize, key: FlowKey) -> Stack {
+    let mut stack = shard(index, count);
+    stack.set_flow_key(key);
     stack
 }
 
@@ -124,6 +132,84 @@ fn chooses_ephemeral_ports_from_its_own_partition() {
         stack.tcp_connect(client, peer(80), 0, &mut frames).unwrap();
         let local = stack.tcp_local_address(client).unwrap().unwrap();
         assert_eq!(local.port() % 4, 2, "a connection's port names its shard");
+    }
+}
+
+#[test]
+fn a_flow_key_gives_a_connection_the_same_owner_in_every_shard() {
+    let key = flow_key();
+    let owner = key.shard(ours(80), peer(PEER_PORT), 3);
+    let opening = tcp_frame(&syn(80), &[]);
+    let data = tcp_frame(
+        &Header {
+            flags: Flags::ACK,
+            ..syn(80)
+        },
+        b"data",
+    );
+    for index in 0..3 {
+        let mut stack = keyed_shard(index, 3, key);
+        listener(&mut stack, ours(80));
+        // Not even a listener keeps another shard's connection.
+        let expected = if index == owner {
+            Steering::Here
+        } else {
+            Steering::Shard(owner)
+        };
+        assert_eq!(stack.steer(&opening), expected);
+        assert_eq!(stack.steer(&data), expected);
+    }
+    let mut stack = keyed_shard(owner, 3, key);
+    listener(&mut stack, ours(80));
+    stack.receive(&opening, 0, &mut Frames::default(), &mut Vec::new());
+    assert!(stack.has_tcp_connection(ours(80), peer(PEER_PORT)));
+    assert_eq!(stack.steer(&data), Steering::Here);
+}
+
+#[test]
+fn with_a_flow_key_connections_start_from_ports_that_map_to_their_shard() {
+    let key = flow_key();
+    let mut stack = keyed_shard(1, 4, key);
+    let other = keyed_shard(3, 4, key);
+    let mut frames = Frames::default();
+    let ports: Vec<u16> = (0..16)
+        .map(|_| {
+            let id = stack.tcp_open();
+            stack
+                .tcp_connect(id, peer(PEER_PORT), 0, &mut frames)
+                .unwrap();
+            stack.tcp_local_address(id).unwrap().unwrap().port()
+        })
+        .collect();
+    for &port in &ports {
+        let mut reply = syn(port);
+        reply.flags = Flags::SYN | Flags::ACK;
+        let reply = tcp_frame(&reply, &[]);
+        assert_eq!(stack.steer(&reply), Steering::Here);
+        assert_eq!(other.steer(&reply), Steering::Shard(1));
+    }
+    // The key replaces the partition of the ports by their remainder.
+    assert!(ports.iter().any(|port| port % 4 != 1));
+}
+
+#[test]
+fn with_a_flow_key_a_socket_cannot_connect_from_another_shards_port() {
+    let key = flow_key();
+    let mut frames = Frames::default();
+    let owner = key.shard(ours(80), peer(PEER_PORT), 4);
+    for index in 0..4 {
+        let mut stack = keyed_shard(index, 4, key);
+        let id = stack.tcp_open();
+        stack.tcp_bind(id, ours(80)).unwrap();
+        let sent = frames.sent.len();
+        let connected = stack.tcp_connect(id, peer(PEER_PORT), 0, &mut frames);
+        if index == owner {
+            assert_eq!(connected, Ok(()));
+        } else {
+            assert_eq!(connected, Err(Error::AddressNotAvailable));
+            assert_eq!(frames.sent.len(), sent);
+            assert_eq!(stack.tcp_local_address(id), Ok(Some(ours(80))));
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! The base-kernel kernel: boot, memory, threads, time and devices, compiled into the application for `x86_64-unknown-hermit`.
 //!
@@ -161,7 +162,13 @@ fn start_network<'a>(parameters: impl Iterator<Item = &'a [u8]> + Clone) {
     {
         drivers::net::set_interrupt_intervals(*receive, *transmit);
     }
-    let Some((mac, pairs)) = drivers::net::probe(&drivers::pci::functions(), cpu::count()) else {
+    // A queue pair for each CPU, or fewer if `queues=` says so.
+    let limit = match &parsed {
+        Ok((parameters, _)) => parameters.queues.unwrap_or(usize::MAX),
+        Err(_) => usize::MAX,
+    };
+    let most = cpu::count().min(limit);
+    let Some((mac, pairs)) = drivers::net::probe(&drivers::pci::functions(), most) else {
         network::init(None);
         return;
     };

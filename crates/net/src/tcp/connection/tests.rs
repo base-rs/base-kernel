@@ -1,5 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026-2027, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 use super::*;
 use alloc::vec;
@@ -2424,6 +2425,40 @@ fn shuts_down_reading_and_unfinished_connections() {
         State::FinWait2,
         "shutting down twice changes nothing"
     );
+}
+
+#[test]
+fn lends_its_buffered_data_a_run_at_a_time() {
+    let (_, mut server) = pair();
+    // A buffer whose data goes around its end, and so is in two runs.
+    server.receive_buffer = VecDeque::with_capacity(8);
+    let before = server.receive_buffer.capacity() - 2;
+    server.receive_buffer.extend(vec![0; before]);
+    server.receive_buffer.extend(b"ab");
+    server.receive_buffer.drain(..before);
+    server.receive_buffer.extend(b"cde");
+    assert_eq!(server.receive_buffer.as_slices(), (&b"ab"[..], &b"cde"[..]));
+    let mut lend = |most: usize| {
+        let mut lent = Vec::new();
+        let taken = server.read_with(|bytes| {
+            lent.push(bytes.to_vec());
+            most.min(bytes.len())
+        });
+        (taken, lent)
+    };
+    assert_eq!(lend(0), (Ok(0), vec![b"ab".to_vec()]), "nothing is taken");
+    assert_eq!(lend(1), (Ok(1), vec![b"ab".to_vec()]), "nor lent more");
+    assert_eq!(lend(2), (Ok(3), vec![b"b".to_vec(), b"cde".to_vec()]));
+    assert_eq!(lend(2), (Ok(1), vec![b"e".to_vec()]));
+    assert_eq!(lend(2), (Err(Error::WouldBlock), vec![]));
+}
+
+#[test]
+#[should_panic(expected = "took more than it was lent")]
+fn takes_no_more_than_it_was_lent() {
+    let (_, mut server) = pair();
+    server.receive_buffer.extend(b"abc");
+    let _ = server.read_with(|_| 4);
 }
 
 #[test]

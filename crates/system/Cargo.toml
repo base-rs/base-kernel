@@ -51,6 +51,8 @@ base-kernel-gvnic = { path = "../gvnic", version = "0.1.0", optional = true }
 base-kernel-heap = { path = "../heap", version = "0.1.0" }
 # The types of the functions the standard library calls, at the version it was built with.
 hermit-abi = "=0.5.2"
+# The inboxes that exclusive owners receive each other's packets in.
+concurrent-queue = { version = "2.5", default-features = false }
 talc = { version = "5.2", default-features = false }
 spin = { version = "0.12", default-features = false, features = ["spin_mutex", "once"] }
 

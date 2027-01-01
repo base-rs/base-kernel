@@ -1,5 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! gVNIC, Google Compute Engine's virtual NIC (`base_kernel_gvnic`), on the kernel's PCI, memory and time: its registers and doorbells mapped from its BARs, the memory it reaches from the heap, which is identity-mapped, and its notification blocks' MSI-X entries routed to the shard's owner, both of a queue pair's to the same vector.
 //!
@@ -15,6 +16,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base_kernel_gvnic::{self as gvnic, Hardware, Memory};
+use base_kernel_net::tcp::FlowKey;
 use base_kernel_net::tcp::send_queue::{Chunk, FRAGMENTS, Fragment};
 use core::alloc::Layout;
 use core::ptr::{read_volatile, write_volatile};
@@ -29,6 +31,8 @@ struct Device {
     pairs: usize,
     intervals: gvnic::Intervals,
     management: Option<(u32, u32)>,
+    /// The admin queue. `None` while the device is being reset, and if it could not be set up again.
+    admin: Mutex<Option<gvnic::Admin<Bars>>>,
 }
 
 /// The least time between the queues' interrupts, which `set_interrupt_intervals` may change before the device is set up.
@@ -237,6 +241,7 @@ pub fn start(function: Function, pairs: usize) -> Result<Gvnic, String> {
         pairs: device.pairs.len(),
         intervals,
         management,
+        admin: Mutex::new(Some(device.admin)),
     });
     Ok(Gvnic {
         mac: device.description.mac,
@@ -263,6 +268,21 @@ fn management() {
 /// Whether a gVNIC device was set up, which `restart` can reset.
 pub fn resettable() -> bool {
     DEVICE.get().is_some()
+}
+
+/// Configure receive-side scaling with `key`, so that the device delivers each connection's packets to the queue pair of the shard that owns it (`FlowKey::shard`). A reset clears this. If the device does not support it, say so and carry on.
+pub fn set_flow_key(key: &FlowKey) {
+    let Some(device) = DEVICE.get() else {
+        return;
+    };
+    let mut admin = device.admin.lock();
+    let Some(admin) = admin.as_mut() else {
+        return;
+    };
+    match admin.configure_rss(key.bytes(), FlowKey::BUCKETS) {
+        Ok(()) => kprintln!("base-kernel: gVNIC: RSS uses the network's key"),
+        Err(error) => kprintln!("base-kernel: gVNIC: RSS keeps the device's own key: {error}"),
+    }
 }
 
 /// Route the device's management interrupt, its MSI-X entry after its notification blocks', to `(hardware_id, vector)`.
@@ -293,6 +313,9 @@ pub fn reset_requested() -> bool {
 /// Reset the device, free the memory it was given, which it reaches no more, and set it up again: its new queue pairs, which take the old ones' places, with their interrupts routed as theirs were. The old pairs, `pairs`, go with their memory: dropped, and the memory they keep for frames in flight, such as send queues' chunks, released, once the device is reset; or forgotten, with it, if the device did not say it was, as it may still read it: the owners of output their frames were read from, which those frames' connections, or the socket table, keep until the device lets them go, are then never released.
 pub fn restart(pairs: Vec<super::QueuePair>) -> Result<Vec<QueuePair>, String> {
     let device = DEVICE.get().ok_or("no gVNIC device was set up")?;
+    // The admin queue's memory is freed with the rest.
+    let mut admin = device.admin.lock();
+    *admin = None;
     let old = core::mem::take(&mut *ALLOCATIONS.lock());
     // Reset first, within `restart`, so that the old memory is free to go once it returns, whether or not the device then sets up.
     let started = gvnic::restart(
@@ -315,6 +338,7 @@ pub fn restart(pairs: Vec<super::QueuePair>) -> Result<Vec<QueuePair>, String> {
         }
     }
     let started = started.map_err(|error| alloc::format!("{error}"))?;
+    *admin = Some(started.admin);
     // Routed again, as Linux requests it again, though the device's reset leaves its MSI-X table as it was.
     if let Some(route) = device.management {
         route_management(&device.msix, started.blocks, route);

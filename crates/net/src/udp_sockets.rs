@@ -1,5 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! The UDP socket table: bindings, peers, receive queues, and the wakers of readers waiting on them.
 //!
@@ -79,6 +80,10 @@ pub struct UdpSockets {
 }
 
 impl UdpSockets {
+    pub fn is_empty(&self) -> bool {
+        self.free.len() == self.slots.len()
+    }
+
     pub fn open(&mut self) -> SocketId {
         let index = match self.free.pop() {
             Some(index) => index,

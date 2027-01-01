@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/base-rs/base-kernel"
-description = "base-kernel's protocols for blocking and waking threads: no_std and independent of the kernel, so that they build and test on the host, and Loom checks them."
+description = "base-kernel's protocols for blocking and waking threads, and for what event loops share: no_std and independent of the kernel, so that they build and test on the host, and Loom checks them."
 readme = "readme.md"
 include = ["src/**", "Cargo.toml", "readme.md", "license.md"]
 

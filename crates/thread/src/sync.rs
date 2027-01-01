@@ -1,14 +1,14 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Elijah McPherson.
 
 //! The atomics the protocols work on: core's, as the kernel's threads and CPUs keep theirs, or Loom's when the crate's tests are built with `RUSTFLAGS="--cfg loom"`, a dev-dependency, for its model checks. `model` holds what those share.
 
 #[cfg(not(loom))]
-pub(crate) use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+pub(crate) use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(loom)]
-pub(crate) use loom::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+pub(crate) use loom::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// What Loom's models share: a bounded exploration; a check that a model fails, for the logic before a fix; and a thread, as the kernel's scheduler sees it. Run the models with `RUSTFLAGS="--cfg loom" cargo test --release --package base-kernel-thread --lib loom::`.
 ///

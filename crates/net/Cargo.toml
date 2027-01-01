@@ -17,3 +17,6 @@ ipv4 = []
 [dependencies]
 # The connection table's hash table, without std or its default hasher: the table hashes address pairs with a key of its own.
 hashbrown = { version = "0.17", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

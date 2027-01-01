@@ -1,9 +1,12 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! gVNIC, Google's virtual NIC, as Google Compute Engine's machines have it: configured through its admin queue (`admin`), and with GQI queues and queue page lists (GQI_QPL, `queue`), which its second-generation machines, such as E2 and N2, use. Not yet DQO's queues, which later machines, such as C3, use alone.
 //!
 //! Independent of the kernel, so that it builds and tests on the host, against a model of the device, there being no emulator of gVNIC: the kernel gives it the device's registers and doorbells, memory the device reaches, and a pause between polls (`Hardware`). Google publishes no specification of the device; this follows Linux's driver (`drivers/net/ethernet/google/gve`), its structures and its order of operations.
+//!
+//! The device chooses a receive queue for each packet by receive-side scaling (RSS). It has a hash key of its own, which the kernel can replace once the device is set up (`Admin::configure_rss`).
 //!
 //! The device has three memory BARs: its registers (BAR 0), big-endian; its MSI-X table (BAR 1); and its doorbells (BAR 2), 32 bits each, the queues' and the interrupts', which it says the indices of. Its admin queue's commands and GQI's descriptors are big-endian too.
 
@@ -27,8 +30,10 @@ mod model;
 mod tests;
 #[cfg(test)]
 mod tests_dqo;
+#[cfg(test)]
+mod tests_rss;
 
-pub use description::{Description, Format};
+pub use description::{Description, Format, RssSizes};
 pub use dqo::Gathered;
 
 /// Memory a frame's payload is read from where it is, which its transmitter keeps until the device completes the frame (`Transmitter::send_gathered`): any shared owner, which dropping releases.
@@ -168,6 +173,49 @@ pub struct Gvnic<H> {
     pub blocks: u16,
     pub link: bool,
     pub pairs: Vec<QueuePair<H>>,
+    pub admin: Admin<H>,
+}
+
+/// The device's admin queue, for configuring it after setup.
+///
+/// Resetting the device ends its use. Setting the device up again gives a new one.
+pub struct Admin<H> {
+    hardware: H,
+    queue: AdminQueue,
+    rss: Option<RssSizes>,
+    pairs: usize,
+}
+
+impl<H: Hardware> Admin<H> {
+    /// Set the hash key for receive-side scaling, and assign `buckets` to the queue pairs in turn.
+    ///
+    /// From then on, the device hashes each TCP or UDP packet's source address, destination address, source port and destination port with the Toeplitz hash. The hash's low bits choose the bucket, and so the queue pair. `buckets` must be a power of two.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the device does not support this, needs a key of another length, has a table that is not a multiple of `buckets`, or refuses the command. The device then keeps its current configuration.
+    pub fn configure_rss(&mut self, key: &[u8], buckets: usize) -> Result<(), Error> {
+        let sizes = self.rss.ok_or(Error::Unusable(
+            "the device does not let the driver configure RSS",
+        ))?;
+        let table_length = usize::from(sizes.table);
+        if key.len() != usize::from(sizes.key)
+            || table_length == 0
+            || !table_length.is_multiple_of(buckets)
+        {
+            return Err(Error::Unusable(
+                "the device's RSS key or table has an unsupported size",
+            ));
+        }
+        let key_memory = allocate(&self.hardware, key.len())?;
+        key_memory.copy_from(0, key);
+        let table = allocate(&self.hardware, table_length * 4)?;
+        for entry in 0..table_length {
+            table.write32(entry * 4, (entry % buckets % self.pairs) as u32);
+        }
+        self.queue
+            .configure_rss(&self.hardware, &key_memory, sizes.key, &table, sizes.table)
+    }
 }
 
 /// The least time between a DQO queue pair's interrupts, of each queue, in microseconds, in the device's units of 2 µs, the odd one less: frames, or completions, that come within it of the last interrupt wait for the next, so that a busy queue's owner is woken for more of them at once. GQI's queues take none.
@@ -239,7 +287,7 @@ pub fn start_with<H: Hardware + Clone>(
         hardware.write32(ADMIN_QUEUE_BASE_LOW, (memory.address() as u32).to_be());
         hardware.write32(DRIVER_STATUS, DRIVER_RUN.to_be());
     }
-    let mut admin = AdminQueue::new(memory);
+    let admin = AdminQueue::new(memory);
     let limits = Limits {
         transmit_queues,
         receive_queues,
@@ -247,7 +295,7 @@ pub fn start_with<H: Hardware + Clone>(
         pairs,
         intervals,
     };
-    configure(&hardware, &mut admin, limits).inspect_err(|_| {
+    configure(&hardware, admin, limits).inspect_err(|_| {
         reset(&hardware, revision);
     })
 }
@@ -265,10 +313,10 @@ struct Limits {
 /// Describe the device, give it its resources, and create its queue pairs.
 fn configure<H: Hardware + Clone>(
     hardware: &H,
-    admin: &mut AdminQueue,
+    mut admin: AdminQueue,
     limits: Limits,
 ) -> Result<Gvnic<H>, Error> {
-    let description = describe(hardware, admin)?;
+    let description = describe(hardware, &mut admin)?;
     let blocks = limits.blocks;
     let gqi = description.format == Format::Gqi;
     // For GQI, each pair's transmit queue's pages, and its receive queue's, one for each of its descriptors, within the most the device registers; DQO registers none.
@@ -333,7 +381,7 @@ fn configure<H: Hardware + Clone>(
         let addresses = allocate(hardware, most * 8)?;
         for receive in [false, true] {
             for pair in &pairs {
-                pair.register(admin, &addresses, receive)?;
+                pair.register(&mut admin, &addresses, receive)?;
             }
         }
         pairs.into_iter().map(QueuePair::Gqi).collect::<Vec<_>>()
@@ -352,12 +400,18 @@ fn configure<H: Hardware + Clone>(
             .collect::<Result<Vec<_>, _>>()?
     };
     for pair in &mut pairs {
-        pair.create_transmit(admin, &counters, description.counters)?;
+        pair.create_transmit(&mut admin, &counters, description.counters)?;
     }
     for pair in &mut pairs {
-        pair.create_receive(admin)?;
+        pair.create_receive(&mut admin)?;
     }
     Ok(Gvnic {
+        admin: Admin {
+            hardware: hardware.clone(),
+            queue: admin,
+            rss: description.rss,
+            pairs: pairs.len(),
+        },
         description,
         blocks,
         link,
@@ -437,6 +491,8 @@ fn reset<H: Hardware>(hardware: &H, revision: u8) -> bool {
     };
     for _ in 0..POLLS {
         if done(hardware) {
+            // Before the memory that the device reached is used for anything else, on this CPU or another, as Linux's `readl` orders it.
+            barrier::order_reads();
             return true;
         }
         hardware.pause();

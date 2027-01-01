@@ -1,5 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! UDP and TCP over IPv6: routing to neighbors and through routers, loopback, dual-stack sockets, segmentation offload, and steering between shards.
 
@@ -621,6 +622,36 @@ fn hands_ipv6_bursts_to_a_device_that_segments() {
 #[should_panic(expected = "does not fit an IPv6 packet")]
 fn refuses_ipv6_bursts_larger_than_a_packet() {
     Stack::default().set_segmentation(65_535 - crate::tcp::header::HEADER_LIMIT + 1, true);
+}
+
+#[test]
+fn with_a_flow_key_the_bound_address_decides_the_shard() {
+    let key = flow_key();
+    let peer = at(PEER_GLOBAL, PEER_PORT);
+    // A port that maps to different shards for this host's two addresses.
+    let port = (1024..2048)
+        .find(|&port| {
+            key.shard(at(LINK_LOCAL, port), peer, 3) != key.shard(at(GLOBAL, port), peer, 3)
+        })
+        .unwrap();
+    for index in 0..3 {
+        let (mut stack, now) = routed();
+        stack.set_shard(index, 3);
+        stack.set_flow_key(key);
+        // A socket bound to the wildcard address connects from the route's address, which is the global one.
+        for (bound, local) in [(LINK_LOCAL, LINK_LOCAL), (Ipv6Addr::UNSPECIFIED, GLOBAL)] {
+            let id = stack.tcp_open();
+            stack.tcp_bind(id, at(bound, port)).unwrap();
+            let expected = if key.shard(at(local, port), peer, 3) == index {
+                Ok(())
+            } else {
+                Err(Error::AddressNotAvailable)
+            };
+            let connected = stack.tcp_connect(id, peer, now, &mut Frames::default());
+            assert_eq!(connected, expected);
+            stack.tcp_close(id, now, &mut Frames::default()).unwrap();
+        }
+    }
 }
 
 #[test]

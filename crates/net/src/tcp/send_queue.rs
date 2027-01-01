@@ -1,5 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2027, by Elijah McPherson.
 
 //! A connection's send queue: the bytes sent and not yet acknowledged, and those yet to be sent, in chunks that a device may transmit from directly, holding them until it is done with them.
 //!
@@ -10,7 +11,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
 /// A kernel buffer's largest size, a burst's, so that a burst seldom spans two; and its smallest. Each is sized to what the queue holds, rounded up to a power of two between them, so that a connection sending little keeps little.
 pub const CHUNK: usize = 64 * 1024;
@@ -28,7 +29,7 @@ pub struct Chunk {
     filled: AtomicUsize,
 }
 
-// SAFETY: The bytes are read only below `filled` and written only above it, by the queue holding the chunk, which its `&mut` makes one at a time; an owner is only read through `start`, fixed as it was adopted, and dropped. A kernel buffer is written from its start again, once recycled, only when the queue sees itself its sole holder, by `Arc::strong_count`, a relaxed load: what orders that after a device's last read is that the device's clone is dropped, as it completes the frame, under the same shard's lock that the queue is used under (and a reset holds every shard's).
+// SAFETY: The bytes are read only below `filled` and written only above it, by the queue holding the chunk, which its `&mut` makes one at a time; an owner is only read through `start`, fixed as it was adopted, and dropped. A kernel buffer is written from its start again, once recycled, only when the queue sees itself its sole holder, by `Arc::strong_count`. That is after a device's last read. A device's clone is dropped only once the device has said that it is done, with the frame or, having been reset, with everything it was given; the drop is a release, and `recycle` has the acquire that pairs with it. So it does not matter which CPU drops the clone: the queue's own, as the frame completes, or, where shards have exclusive owners, another that resets the device while the queue goes on.
 unsafe impl Send for Chunk {}
 // SAFETY: As for `Send`.
 unsafe impl Sync for Chunk {}
@@ -334,6 +335,8 @@ impl SendQueue {
         if !chunk.kernel {
             self.released.push(owner(chunk));
         } else if self.spare.is_none() {
+            // Before anything is written here again, all that came before the device's clone was dropped, perhaps on another CPU (see `Send`).
+            fence(Ordering::Acquire);
             chunk.filled.store(0, Ordering::Relaxed);
             self.spare = Some(chunk);
         }
@@ -362,6 +365,8 @@ pub fn release_held(held: &mut Vec<Arc<Chunk>>, released: &mut Vec<Owner>) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use alloc::vec;
 
@@ -404,6 +409,32 @@ mod tests {
         );
         queue.clear();
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn reuses_a_buffer_only_after_another_cpu_is_done_with_it() {
+        // As when another shard's owner resets the device, and drops what the device held, while this queue goes on. The thread's read stands for the device's last. Run this under Miri, which finds a write that is not ordered after it.
+        let mut queue = SendQueue::default();
+        queue.extend(&[1; SMALLEST_CHUNK]);
+        queue.extend(b"more");
+        let held = queue.payload(0, 1).fragments()[0].chunk.unwrap().clone();
+        queue.drain(SMALLEST_CHUNK);
+        assert!(queue.is_held(), "acknowledged, but the device holds it");
+        std::thread::scope(|scope| {
+            scope.spawn(move || assert!(held.bytes().iter().all(|&byte| byte == 1)));
+            while queue.is_held() {
+                std::thread::yield_now();
+                queue.release();
+            }
+            let again = queue.spare.as_ref().unwrap().start;
+            // More than the last buffer has room for, so that the rest goes to the one that was released.
+            queue.extend(&[2; 3 * SMALLEST_CHUNK]);
+            assert_eq!(queue.chunks[1].start, again);
+        });
+        assert_eq!(
+            bytes(&queue.payload(4, 3 * SMALLEST_CHUNK)),
+            [2; 3 * SMALLEST_CHUNK]
+        );
     }
 
     #[test]
