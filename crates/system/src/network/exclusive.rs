@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
+// Copyright, 2026-2027, by Elijah McPherson.
 
 //! Shards with exclusive owners. Each belongs to one thread for as long as the program runs, and that thread uses it without its lock.
 //!
@@ -19,20 +19,22 @@
 //! Every shard finds a connection's owner by hashing its addresses with the same key (`tcp::FlowKey`), so no shard has to look into another. If the device can use the key too, it delivers each packet to its owner's queue pair. Otherwise the shard that receives a packet puts a copy in the owner's inbox. A packet is dropped if the inbox is full, and TCP sends it again.
 
 use super::{BATCH, Forward, Polled, Shard, Sink, Wait};
+use crate::drivers::net::QueuePair;
 use crate::padded::Padded;
 use crate::thread::{self, Thread, scheduler};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use base_kernel_net::tcp::{FlowKey, Owner};
 use base_kernel_net::{Stack, Steering};
+use base_kernel_thread::exchange::Exchange;
+use base_kernel_thread::signals;
 use concurrent_queue::ConcurrentQueue;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::AtomicUsize;
 use core::task::Waker;
 use spin::{Mutex, MutexGuard, Once};
 
 mod reset;
-use reset::Reset;
 pub use reset::reset_device;
 
 // The signals for an owner, as bits.
@@ -66,7 +68,7 @@ struct Inbox {
 impl Inbox {
     /// Leave the owner a signal, after storing what it is about. The first one since the owner last polled unparks it.
     fn notify(&self, signal: usize) {
-        if self.signals.fetch_or(signal, Ordering::AcqRel) == 0
+        if signals::leave(&self.signals, signal)
             && let Some(owner) = self.owner.get()
         {
             scheduler::unpark(owner);
@@ -87,7 +89,8 @@ impl Inbox {
 struct Owners {
     key: FlowKey,
     inboxes: Vec<Padded<Inbox>>,
-    reset: Mutex<Reset>,
+    /// A reset of the device, which replaces every queue pair.
+    reset: Mutex<Exchange<QueuePair>>,
 }
 
 static OWNERS: Once<Owners> = Once::new();
@@ -138,7 +141,7 @@ pub fn claim() -> Result<Vec<Assignment>, &'static str> {
                 })
             })
             .collect(),
-        reset: Mutex::new(Reset::new(shards.len())),
+        reset: Mutex::new(Exchange::new(shards.len())),
     });
     crate::drivers::net::set_flow_key(&key);
     let assign = |shard| {
@@ -170,8 +173,8 @@ impl Assignment {
         shard.enter()?;
         let inbox = &owners.inboxes[shard.index];
         inbox.owner.call_once(thread::current);
-        // `Inbox::notify` changes the signals and then looks for the owner. This is the reverse, so either it finds the owner, or the owner's first poll finds the signal.
-        inbox.signals.fetch_or(0, Ordering::AcqRel);
+        // `Inbox::notify` leaves a signal and then looks for the owner.
+        signals::enter(&inbox.signals);
         Ok(ExclusiveShard {
             shard,
             owners,
@@ -260,11 +263,7 @@ impl ExclusiveShard {
             owners.reset_if_requested();
         }
         let inbox = &owners.inboxes[shard.index];
-        // Nearly every poll finds no signal, and then writes nothing that other CPUs read.
-        let signals = match inbox.signals.load(Ordering::Acquire) {
-            0 => 0,
-            _ => inbox.signals.swap(0, Ordering::AcqRel),
-        };
+        let signals = signals::take(&inbox.signals);
         if signals & RESET != 0 && owners.exchange_queue_pair(shard) {
             counters.resets += 1;
         }
@@ -325,7 +324,7 @@ impl ExclusiveShard {
             return Polled::Nothing;
         }
         // The inbox is looked at once more after asking for interrupts. Anything later unparks the thread.
-        if shard.prepare_wait() && inbox.signals.load(Ordering::Acquire) == 0 {
+        if shard.prepare_wait() && !signals::any(&inbox.signals) {
             return Polled::Prepared(shard.next_deadline());
         }
         shard.finish_wait();

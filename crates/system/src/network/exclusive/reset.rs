@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
+// Copyright, 2026-2027, by Elijah McPherson.
 
 //! Resetting the device while its shards have exclusive owners.
 //!
@@ -10,47 +10,24 @@
 //! 3. Every owner is notified again. When it next polls, it takes its new queue pair, and sends what was kept back.
 //!
 //! Only the last owner waits for the device, which takes gVNIC about half a second. No owner waits for another. But if one stops polling, the reset never finishes, and no shard has a queue pair.
+//!
+//! `base_kernel_thread::exchange` decides whose turn does what, and Loom checks it there.
 
 use super::{OWNERS, Owners, RESET, Shard};
-use crate::drivers::net::{self, QueuePair};
+use crate::drivers::net;
 use crate::kprintln;
 use crate::network::{ATTENTION, reset_requested};
 use alloc::vec::Vec;
+use base_kernel_thread::exchange::Turn;
 use core::sync::atomic::Ordering;
-
-/// Where a shard's queue pair is.
-enum Place {
-    /// With its owner.
-    Owner,
-    /// Handed in: `None` once it has been taken to reset the device, or if the owner had none.
-    HandedIn(Option<QueuePair>),
-    /// Replaced by a new one, which the owner has not taken yet: `None` if the device could not be set up again.
-    Replaced(Option<QueuePair>),
-}
-
-/// A reset's progress. What an owner does depends on this alone, and not on how often it is notified, because a late signal from one reset can arrive during the next.
-pub(super) struct Reset {
-    in_progress: bool,
-    /// How many owners have yet to hand in their queue pair.
-    remaining: usize,
-    places: Vec<Place>,
-}
-
-impl Reset {
-    pub fn new(shards: usize) -> Self {
-        Self {
-            in_progress: false,
-            remaining: 0,
-            places: (0..shards).map(|_| Place::Owner).collect(),
-        }
-    }
-}
 
 impl Owners {
     /// For shard 0's owner: start a reset if the device asks for one.
     pub(super) fn reset_if_requested(&self) {
         // A request that comes during a reset is left until that is over.
-        if ATTENTION.load(Ordering::Relaxed) && !self.reset.lock().in_progress && reset_requested()
+        if ATTENTION.load(Ordering::Relaxed)
+            && !self.reset.lock().in_progress()
+            && reset_requested()
         {
             self.begin_reset("the device asked");
         }
@@ -58,15 +35,11 @@ impl Owners {
 
     /// Start a reset, unless one is in progress.
     fn begin_reset(&self, why: &str) {
-        let mut reset = self.reset.lock();
-        if reset.in_progress {
-            return;
+        let began = self.reset.lock().begin();
+        if began {
+            kprintln!("base-kernel: network: resetting the device: {why}");
+            self.notify_all();
         }
-        reset.in_progress = true;
-        reset.remaining = self.inboxes.len();
-        drop(reset);
-        kprintln!("base-kernel: network: resetting the device: {why}");
-        self.notify_all();
     }
 
     fn notify_all(&self) {
@@ -77,46 +50,20 @@ impl Owners {
 
     /// For the owner of `shard`, when it finds the signal: take its new queue pair, hand in the one it has, or both. The last owner to hand one in also resets the device. Returns whether the shard got a new queue pair.
     pub(super) fn exchange_queue_pair(&self, shard: &mut Shard) -> bool {
-        let mut reset = self.reset.lock();
-        let place = &mut reset.places[shard.index];
-        // Take the new queue pair first. If the next reset has already begun, handing one in would otherwise overwrite it, while the device still uses its memory.
-        let mut replaced = false;
-        if let Place::Replaced(pair) = place {
-            if let Some(pair) = pair.take() {
-                shard.replace_queue_pair(pair);
-                replaced = true;
-            }
-            *place = Place::Owner;
+        // The lock is held for the turn alone: the other owners go on polling while the device is reset.
+        let Turn { replaced, all } = self.reset.lock().turn(shard.index, &mut shard.device);
+        if replaced {
+            shard.route_interrupts();
         }
-        if !reset.in_progress || !matches!(reset.places[shard.index], Place::Owner) {
-            return replaced;
-        }
-        reset.places[shard.index] = Place::HandedIn(shard.device.take());
-        reset.remaining -= 1;
-        if reset.remaining > 0 {
-            return replaced;
-        }
-        let old = reset.places.iter_mut().filter_map(|place| match place {
-            Place::HandedIn(pair) => pair.take(),
-            _ => None,
-        });
-        let old = old.collect();
-        // The other owners go on polling while the device is reset.
-        drop(reset);
-        let mut new = net::restart(old)
-            .unwrap_or_else(|message| {
+        if let Some(old) = all {
+            let new = net::restart(old).unwrap_or_else(|message| {
                 kprintln!("base-kernel: network: the device could not be set up again: {message}");
                 Vec::new()
-            })
-            .into_iter();
-        net::set_flow_key(&self.key);
-        let mut reset = self.reset.lock();
-        for place in &mut reset.places {
-            *place = Place::Replaced(new.next());
+            });
+            net::set_flow_key(&self.key);
+            self.reset.lock().finish(new);
+            self.notify_all();
         }
-        reset.in_progress = false;
-        drop(reset);
-        self.notify_all();
         replaced
     }
 }

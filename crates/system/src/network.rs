@@ -1,6 +1,6 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Elijah McPherson.
 
 //! The network: a shard for each of the network device's queue pairs (one per CPU, as far as the device allows), or one per CPU, for loopback, without a device. Each shard is an IPv4 and IPv6 stack (`base_kernel_net::Stack`) and its queue pair behind its own lock.
 //!
@@ -720,7 +720,8 @@ pub fn reset_device(why: &str) -> Result<(), alloc::string::String> {
             .collect();
         let result = crate::drivers::net::restart(old).map(|pairs| {
             for (shard, pair) in shards.iter_mut().zip(pairs) {
-                shard.replace_queue_pair(pair);
+                shard.device = Some(pair);
+                shard.route_interrupts();
             }
         });
         // Whether or not the device is set up again: without a pair, senders find room, their frames going nowhere.
@@ -951,9 +952,10 @@ impl Shard {
         }
     }
 
-    /// Take `pair` as the shard's queue pair, after a device reset, with its interrupts routed as the old one's were.
-    fn replace_queue_pair(&mut self, pair: QueuePair) {
+    /// Route the interrupts of the shard's new queue pair, if it has one, after a device reset, as the old one's were.
+    fn route_interrupts(&self) {
         if let Some(registration) = &self.registration
+            && let Some(pair) = &self.device
             && let Err(message) =
                 pair.route_interrupts(registration.hardware_id, registration.vector)
         {
@@ -962,7 +964,6 @@ impl Shard {
                 self.index
             );
         }
-        self.device = Some(pair);
     }
 
     /// Send a UDP datagram (see `Stack::send_udp`), reclaiming transmitted buffers first and notifying the device of any frame. If the send gives the stack an earlier timer, such as an ARP retry, the owner is woken to keep it. Fails with `QueueFull` when the transmit queue has no room; the sender may then `wait_for_transmit`.

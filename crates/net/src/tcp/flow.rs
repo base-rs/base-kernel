@@ -1,5 +1,5 @@
 // Released under the MIT License.
-// Copyright, 2026, by Elijah McPherson.
+// Copyright, 2026-2027, by Elijah McPherson.
 
 //! Maps each TCP connection to the shard that owns it.
 //!
@@ -80,6 +80,11 @@ fn hash(key: &[u8; FlowKey::LENGTH], input: &[u8]) -> u32 {
     }
     hash
 }
+
+// Kani's proofs.
+#[cfg(kani)]
+#[path = "flow/kani.rs"]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

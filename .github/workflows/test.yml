@@ -62,13 +62,13 @@ jobs:
           test "$expected" -gt 0 && test "$listed" -eq "$expected"
           cargo test --release --package base-kernel-thread --lib --locked 'loom::'
 
-  # Kani's proofs, in each package's `kani.rs` files: of `base-kernel-heap`, that its size classes are in range and have valid layouts, as its unchecked indexing and Talc's freeing by layout rely on, and that a cache hands out and gives back each block once. Each takes under a minute.
+  # Kani's proofs, in each package's `kani.rs` files: of `base-kernel-heap`, that its size classes are in range and have valid layouts, as its unchecked indexing and Talc's freeing by layout rely on, and that a cache hands out and gives back each block once; and of `base-kernel-net`, that its flow key hashes as receive-side scaling does, and leaves every shard a local port for every peer. Each takes under a minute.
   kani:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       # The packages with proofs, by directory, space-separated: Kani reads each one's flags, its `[package.metadata.kani]`, from the directory it runs in.
-      KANI_PACKAGES: crates/heap
+      KANI_PACKAGES: crates/heap crates/net
     steps:
       - uses: actions/checkout@v7
       # `cargo kani` reads the workspace with the toolchain `rust-toolchain.toml` pins, and verifies with its own.

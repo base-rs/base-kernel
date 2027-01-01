@@ -32,9 +32,10 @@ Native needs shared shards even with `placement=exclusive`: its sockets work fro
 
 ## Validation
 
-1. `cargo test -p base-kernel-net -p base-kernel-gvnic`, with and without default features. The hash must match the published examples, and every shard must have ports for every peer.
-2. `./test.sh`. It boots the [example](../crates/system/examples/exclusive.rs) on both architectures, and runs it as a proxy on a tap device: over IPv4, over IPv6, and with fewer owners than CPUs. A tap device cannot use the key, so this also tests forwarding. Every record must come back intact. Which connections map to which shard must not matter to the check, which `bench/exclusive_test.py` tests with a model of the example.
-3. The same proxy on a machine with gVNIC, which no emulator has, between the clients and echo server of `bench/exclusive.py`. No TCP packet may be forwarded.
-4. The same with `bench/exclusive.py --reset`. Every shard must get a new queue pair, and a block sent while a shard has none must come back intact.
-5. The optimized code of a program that uses `ExclusiveShard`. Its socket operations must reach no function that locks a shard.
-6. `cloud/gcp_bench.sh --baseline` on the shared network against `main`, as in [Throughput Against Linux](throughput-against-linux.md#validation). At equal offered load, CPU time per request must not rise beyond the spread between rounds. Check unpaced throughput separately.
+1. `cargo test -p base-kernel-net -p base-kernel-gvnic`, with and without default features. The hash must match the published examples, and every shard must have ports for every peer. `cargo kani`, in `crates/net`, proves both for every key, address and port: the first against the hash's definition.
+2. `RUSTFLAGS="--cfg loom" cargo test --release -p base-kernel-thread --lib loom::`. In every interleaving of two owners, within a bound on preemptions, one reset and two in a row must replace every queue pair, and the device must never be reset while an owner has one. No signal may be missed by an owner that is starting, polling or about to park. The kernel runs the code that is checked.
+3. `./test.sh`. It boots the [example](../crates/system/examples/exclusive.rs) on both architectures, and runs it as a proxy on a tap device: over IPv4, over IPv6, and with fewer owners than CPUs. A tap device cannot use the key, so this also tests forwarding. Every record must come back intact. Which connections map to which shard must not matter to the check, which `bench/exclusive_test.py` tests with a model of the example.
+4. The same proxy on a machine with gVNIC, which no emulator has, between the clients and echo server of `bench/exclusive.py`. No TCP packet may be forwarded.
+5. The same with `bench/exclusive.py --reset`. Every shard must get a new queue pair, and a block sent while a shard has none must come back intact.
+6. The optimized code of a program that uses `ExclusiveShard`. Its socket operations must reach no function that locks a shard.
+7. `cloud/gcp_bench.sh --baseline` on the shared network against `main`, as in [Throughput Against Linux](throughput-against-linux.md#validation). At equal offered load, CPU time per request must not rise beyond the spread between rounds. Check unpaced throughput separately.
