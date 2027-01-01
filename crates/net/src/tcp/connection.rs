@@ -617,10 +617,12 @@ impl Connection {
         let read = (self.read_total - self.space_since.1) as usize;
         if read > self.space {
             let mut wanted = 2 * read + 16 * self.segment_size;
-            if let Some(more) =
-                (2 * wanted.min(BUFFER_LIMIT) * (read - self.space)).checked_div(self.space)
+            // Saturating: a peer can stretch the round trip measured, by when it sends segments without timestamps, so that what is read in one may be any amount; and only up to `BUFFER_LIMIT` counts.
+            if let Some(more) = (2 * wanted.min(BUFFER_LIMIT))
+                .saturating_mul(read - self.space)
+                .checked_div(self.space)
             {
-                wanted += more;
+                wanted = wanted.saturating_add(more);
             }
             self.receive_wanted = self.receive_wanted.max(wanted.min(BUFFER_LIMIT));
             self.space = read;
@@ -1243,7 +1245,8 @@ impl Connection {
                 && (!self.sack || segment.options.sack.is_empty()));
         if duplicate {
             // The third, or with SACK enough data held beyond the first unacknowledged byte, means it is lost, unless that is from before the last recovery or timeout (RFC 6582, section 3.2; RFC 6675, section 5); during recovery without SACK, each one means a segment has left the network.
-            self.duplicates += 1;
+            // Saturating: only new data acknowledged or a timeout resets the count, and a peer that keeps the timeout from coming (#122) can send duplicates for as long as it likes.
+            self.duplicates = self.duplicates.saturating_add(1);
             if self.recovery.is_some() {
                 if !self.sack {
                     self.congestion_window += segment_size;
@@ -1382,6 +1385,7 @@ impl Connection {
                 self.close_deadline = Some(now + TIME_WAIT);
             }
         }
+        // SECURITY: Data held beyond a FIN that arrives after it is reassembled past the FIN, which is then never taken (#123). This is not a weakness: only a peer that sends data beyond its own FIN brings it about, and only its own stream, which it could as well have sent so, is affected; nothing grows or panics.
         if !self.fin_received && self.fin_at == Some(self.receive_next) {
             self.receive_next = self.receive_next + 1;
             self.fin_received = true;
