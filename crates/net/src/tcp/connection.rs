@@ -140,7 +140,7 @@ pub struct Connection {
     window: usize,
     /// The largest window the peer has offered.
     largest_window: usize,
-    /// The end of the last short segment sent, for Nagle's algorithm.
+    /// The end of the last short segment sent, for Nagle's algorithm, until it is acknowledged: forgotten then, so that it never falls half the sequence space behind, where it would read as ahead.
     short_end: Option<Sequence>,
     /// SND.WL1 and SND.WL2: the segment that last updated the window.
     window_sequence: Sequence,
@@ -963,6 +963,7 @@ impl Connection {
             return;
         }
         if self.state == State::SynReceived {
+            // SECURITY: Exact, though it orders the peer's number (`receive_acknowledgment`).
             if !(segment.acknowledgment > self.unacknowledged
                 && segment.acknowledgment <= self.high)
             {
@@ -979,6 +980,7 @@ impl Connection {
             return;
         }
         // The timestamp of an accepted segment that reaches the window's left edge is the latest, which acknowledgments echo (section 4.3), as long as it is no older than the last, or that has expired.
+        // SECURITY: Exact while acknowledgments are sent, though it orders the peer's number (`receive_acknowledgment`).
         if let Some(timestamp) = segment.options.timestamp.filter(|_| self.timestamps)
             && segment.sequence <= self.last_acknowledgment
             && (!self.recent_valid(now) || (timestamp.value.wrapping_sub(self.recent) as i32) >= 0)
@@ -992,6 +994,7 @@ impl Connection {
     fn receive_in_syn_sent(&mut self, segment: &Header, now: u64) {
         let flags = segment.flags;
         let acknowledgment = segment.acknowledgment;
+        // SECURITY: Exact, though it orders the peer's number (`receive_acknowledgment`).
         let acceptable = acknowledgment > self.initial_send && acknowledgment <= self.high;
         if flags.contains(Flags::ACK) && !acceptable {
             if !flags.contains(Flags::RST) {
@@ -1040,6 +1043,7 @@ impl Connection {
             .partition_point(|&(start, _)| start <= acknowledgment);
         self.sacked.drain(..behind);
         self.retransmitted_to = self.retransmitted_to.max(acknowledgment);
+        self.short_end = self.short_end.filter(|&end| end > acknowledgment);
         if self
             .recover
             .is_some_and(|recover| acknowledgment >= recover)
@@ -1166,7 +1170,7 @@ impl Connection {
     /// Handle an acceptable segment's acknowledgment and window. Returns whether to go on to its payload.
     fn receive_acknowledgment(&mut self, segment: &Header, payload: &[u8], now: u64) -> bool {
         let acknowledgment = segment.acknowledgment;
-        // SECURITY: These checks order the peer's acknowledgment, which may be any number, against `high` and `unacknowledged`, though the order compares numbers only within half the sequence space. They are exact: together they take an acknowledgment exactly when it is from `largest_window` before `unacknowledged` up to `high`, as what is in flight, at most `BUFFER_LIMIT` and a FIN, and the largest window, at most `u16::MAX << 14`, are together less than half the space. So are the handshake's checks of its acknowledgment, in `receive` and `receive_in_syn_sent`, against a flight of one sequence number, the SYN; and, once an acknowledgment is taken, its comparisons with `recovery`, `recover`, `timed_out_to` and the sample's end, which are within what was sent. The window's update compares the segment's numbers with those of the segment that last updated it, which decides only whether the peer's own window is taken; `receive_payload` orders only a segment that `acceptable` found in the window, by `within`; and the update of TS.Recent orders such a segment's number against `last_acknowledgment`, which is within half the space of `receive_next` while acknowledgments are sent (#120). A SACK block's two edges are not ordered, but checked as distances (`take_sack`); and `accepts_new_syn` has its own comment.
+        // SECURITY: These checks order the peer's acknowledgment, which may be any number, against `high` and `unacknowledged`, though the order compares numbers only within half the sequence space. They are exact: together they take an acknowledgment exactly when it is from `largest_window` before `unacknowledged` up to `high`, as what is in flight, at most `BUFFER_LIMIT` and a FIN, and the largest window, at most `u16::MAX << 14`, are together less than half the space. So are the handshake's checks of its acknowledgment, in `receive` and `receive_in_syn_sent`, against a flight of one sequence number, the SYN; and, once an acknowledgment is taken, its comparisons with `recovery`, `recover`, `timed_out_to`, the sample's end and `short_end`, which are within what was sent, as each is forgotten once acknowledged; and HyStart's with the end of its round, which is left behind only in congestion avoidance, as every return to slow start goes through `reduce`, which resets HyStart. The window's update compares the segment's numbers with those of the segment that last updated it, which decides only whether the peer's own window is taken; `receive_payload` orders only a segment that `acceptable` found in the window, by `within`; and the update of TS.Recent orders such a segment's number against `last_acknowledgment`, which is within half the space of `receive_next` while acknowledgments are sent (#120). A SACK block's two edges are not ordered, but checked as distances (`take_sack`); and `accepts_new_syn` has its own comment.
         if acknowledgment > self.high {
             // It acknowledges something not yet sent.
             self.acknowledge_invalid(now);
@@ -1311,6 +1315,7 @@ impl Connection {
         if receiving && !payload.is_empty() {
             let mut sequence = segment.sequence;
             let mut data = payload;
+            // SECURITY: Exact, though it orders the peer's number, which `acceptable` found in the window (`receive_acknowledgment`).
             if sequence < self.receive_next {
                 let skip = (self.receive_next - sequence) as usize;
                 data = &data[skip.min(data.len())..];
@@ -1850,9 +1855,7 @@ impl Connection {
                 let tail = length % self.segment_size;
                 if length > self.segment_size
                     && tail > 0
-                    && !(length == available
-                        && (self.nodelay
-                            || self.short_end.is_none_or(|end| end <= self.unacknowledged)))
+                    && !(length == available && (self.nodelay || self.short_end.is_none()))
                 {
                     length -= tail;
                 }
@@ -1885,10 +1888,7 @@ impl Connection {
                     break;
                 }
                 // Nagle's algorithm (RFC 896), in Minshall's variant, as on Linux: a short segment waits while an earlier short segment is unacknowledged.
-                if short
-                    && !self.nodelay
-                    && self.short_end.is_some_and(|end| end > self.unacknowledged)
-                {
+                if short && !self.nodelay && self.short_end.is_some() {
                     break;
                 }
                 let mut flags = Flags::ACK;

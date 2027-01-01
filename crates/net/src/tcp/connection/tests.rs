@@ -1247,9 +1247,7 @@ fn keeps_sending_after_a_sack_block_that_spans_half_the_sequence_space() {
         .sack
         .push(unacknowledged + 0x1000_0000, unacknowledged + 0x8800_0000);
     deliver(&mut client, &acknowledgment, 0);
-    assert!(client.sacked.is_empty());
-    assert_eq!(client.recovery, None);
-    assert_eq!(client.pipe(), 8 * SEGMENT);
+    // The two segments acknowledged make room for two new ones, which go.
     let first_new = edges(&segments[9]).1;
     assert_eq!(
         emitted(&mut client, 0)
@@ -1258,6 +1256,31 @@ fn keeps_sending_after_a_sack_block_that_spans_half_the_sequence_space() {
             .collect::<Vec<_>>(),
         [first_new, first_new + SEGMENT as u32]
     );
+    assert!(client.sacked.is_empty());
+    assert_eq!(client.recovery, None);
+    assert_eq!(client.pipe(), 10 * SEGMENT);
+}
+
+/// Nagle's algorithm holds a short segment while an earlier one is unacknowledged. Once acknowledged, the earlier one is forgotten: remembered through more than half the sequence space sent since in full segments, it would read as ahead of what is acknowledged, and hold every short segment from then on, with nothing in flight to release it.
+#[test]
+fn sends_a_short_segment_after_half_the_sequence_space_of_full_ones() {
+    let (mut client, mut server) = pair();
+    client.write([&[1u8; 100][..]]).unwrap();
+    server.quick_acks = 1;
+    deliver(&mut server, &emitted(&mut client, 0), 0);
+    let mut acknowledgment = emitted(&mut server, 0);
+    deliver(&mut client, &acknowledgment, 0);
+    assert_eq!(client.unacknowledged, client.high);
+    // Three quarters of the sequence space, sent as full segments and acknowledged a quarter at a time.
+    for _ in 0..3 {
+        client.next = client.high + 0x4000_0000;
+        client.high = client.next;
+        acknowledgment[0].0.acknowledgment = client.high;
+        deliver(&mut client, &acknowledgment, 0);
+        assert_eq!(client.unacknowledged, client.high);
+    }
+    client.write([&[2u8; 100][..]]).unwrap();
+    assert_eq!(lengths(&emitted(&mut client, 0)), [100]);
 }
 
 #[test]
