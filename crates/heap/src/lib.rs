@@ -1,6 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Elijah McPherson.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 //! A cache of free memory blocks for one CPU.
 //!
@@ -17,6 +17,10 @@
 #[cfg(test)]
 extern crate std;
 
+// Kani's proofs, in `kani.rs` as Loom's models are in `loom.rs`, under another name: Kani's contracts, expanded here, name its crate as `kani`.
+#[cfg(kani)]
+#[path = "kani.rs"]
+mod proofs;
 pub mod statistics;
 #[cfg(test)]
 mod tests;
@@ -93,6 +97,7 @@ pub struct SizeClass(usize);
 impl SizeClass {
     /// The class for `layout`, whether a limit caches it or not, or `None` if it is too large, needs too much alignment, or has no size.
     #[inline]
+    #[cfg_attr(kani, kani::ensures(|class: &Option<Self>| proofs::is_class_of(layout, *class)))]
     pub const fn of(layout: Layout) -> Option<Self> {
         let (size, align) = (layout.size(), layout.align());
         if size == 0 || size > LARGEST {
