@@ -476,7 +476,7 @@ image_check() {
 	rm -rf "$directory"
 }
 
-# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, the network leased by DHCP and echoing TCP (`dhcp_check`), the profiler sampling (`profile_check`), and Ctrl-C raising SIGINT (`interrupt_check`), booted directly and, where AAVMF, aarch64's UEFI firmware, is found, through UEFI, as GCP's Axion machines boot, the machine then described by ACPI's tables, and every conformance case on 2 CPUs.
+# aarch64_check: boot the examples and the conformance suites built for aarch64, in QEMU's `virt` machine, emulated on any other host, where qemu-system-aarch64 and Hermit's aarch64 standard library are found: `hello` on 1 CPU, `threads` on 4, `overflow`'s fault reported as a thread's stack overflowing, `virtqueue`'s used ring, the network leased by DHCP and echoing TCP (`dhcp_check`), the profiler sampling (`profile_check`), and Ctrl-C raising SIGINT (`interrupt_check`), booted directly and, where AAVMF, aarch64's UEFI firmware, is found, through UEFI, as GCP's Axion machines boot, the machine then described by ACPI's tables, and every conformance case on 2 CPUs.
 # Skipped without them, but for `--aarch64`, which asks for these checks alone and fails without them.
 aarch64_check() {
 	local missing=""
@@ -494,7 +494,7 @@ aarch64_check() {
 		return
 	fi
 	local check status cpus package example output actual
-	for check in "0 1 base-kernel-system hello" "0 4 base-kernel-system threads" "70 2 base-kernel-system overflow" "0 4 base-kernel-system service" "0 4 base-kernel rescue"; do
+	for check in "0 1 base-kernel-system hello" "0 4 base-kernel-system threads" "70 2 base-kernel-system overflow" "0 4 base-kernel-system service" "0 1 base-kernel-system virtqueue" "0 4 base-kernel rescue"; do
 		read -r status cpus package example <<<"$check"
 		output=$(BASE_KERNEL_CPUS="$cpus" BASE_KERNEL_PARAMETERS="env=GREETING=hello" timeout 300 \
 			cargo run -q ${PROFILE:-} --target aarch64-unknown-hermit -p "$package" --example "$example" 2>&1)
@@ -666,6 +666,8 @@ for cpus in 2 4; do
 	expect 0 "$cpus" base-kernel-system service
 done
 expect 70 2 base-kernel-system overflow
+# A virtqueue hands on only the buffers its device holds, whatever its used ring names (`drivers::virtio::queue`).
+expect 0 1 base-kernel-system virtqueue
 for cpus in 1 4 8; do
 	expect 0 "$cpus" base-kernel smoke
 done
