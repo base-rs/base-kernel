@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Milestone 2's checks: threads on every CPU, blocking and waking across CPUs, timed waits, and thread lifetimes. Exits with status 1 if a check fails.
@@ -103,6 +104,68 @@ fn unpark_kept() -> bool {
             )),
             woken_parked / 1000
         ),
+    )
+}
+
+/// A park sees everything written before each unpark, even one that finds the thread notified already. In each round this thread is notified, and then another CPU sets a flag and unparks it again, at about the moment that it takes the first notification. If it takes that one without seeing the flag, the second must end its next park, which, with no deadline, returns only for it, so that a lost notification hangs the example until its boot's timeout, with no bound on the time here, as in `unpark_kept`.
+#[cfg(target_os = "hermit")]
+fn unparks_seen(cpus: usize) -> bool {
+    use base_kernel_system::thread::{current, scheduler};
+    const ROUNDS: usize = 100_000;
+    if cpus == 1 {
+        // The two threads would take turns.
+        return true;
+    }
+    // Threads are placed on the CPUs in turn, so the one after one that is placed here is on another.
+    while spawn_small(hardware_id).join().unwrap() != hardware_id() {}
+    let here = hardware_id();
+    let (round, flag) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let parker = current();
+    let there = thread::scope(|scope| {
+        let (placed, there) = mpsc::channel();
+        let (round, flag, parker) = (&round, &flag, &parker);
+        scope.spawn(move || {
+            let there = hardware_id();
+            placed.send(there).unwrap();
+            // On this CPU, its spinning would keep the parker from running: none of the rounds are run.
+            if there == here {
+                return;
+            }
+            for number in 1..=ROUNDS {
+                while round.load(Ordering::Acquire) < number {
+                    std::hint::spin_loop();
+                }
+                flag.store(number, Ordering::Relaxed);
+                scheduler::unpark(parker);
+            }
+        });
+        // Received blocking, so that the other thread runs, wherever it is.
+        let there = there.recv().unwrap();
+        if there != here {
+            for number in 1..=ROUNDS {
+                scheduler::unpark(parker);
+                round.store(number, Ordering::Release);
+                // From no delay to more than the other CPU takes to see the round.
+                for _ in 0..number % 64 {
+                    std::hint::spin_loop();
+                }
+                while flag.load(Ordering::Relaxed) < number {
+                    scheduler::park(None);
+                }
+            }
+        }
+        there
+    });
+    check(
+        "a park sees every unpark",
+        there != here,
+        if there == here {
+            format!(
+                "the unparker was placed on this CPU, of hardware ID {here}, rather than another"
+            )
+        } else {
+            format!("{ROUNDS} rounds, from hardware ID {there} to {here}")
+        },
     )
 }
 
@@ -367,6 +430,7 @@ fn main() {
     #[cfg(target_os = "hermit")]
     {
         passed &= unpark_kept();
+        passed &= unparks_seen(cpus);
     }
 
     println!(

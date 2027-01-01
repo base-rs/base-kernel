@@ -11,14 +11,14 @@ readme = "readme.md"
 include = ["src/**", "context/**", "Cargo.toml", "readme.md", "license.md", "releases.md"]
 
 [workspace]
-members = [".", "crates/system", "crates/net", "crates/gvnic", "crates/devicetree", "crates/boot", "crates/image", "bake"]
+members = [".", "crates/system", "crates/net", "crates/thread", "crates/gvnic", "crates/heap", "crates/devicetree", "crates/boot", "crates/image", "bake"]
 
 [workspace.metadata.bake]
 manifest = "bake/Cargo.toml"
 
 [features]
 # IPv4, and every capability of the kernel's, so that an image runs on any platform; a platform's image builds only what it needs with `--no-default-features --features platform-…` (see `base-kernel-system`), and an image for any platform without IPv4 with `--no-default-features --features all-platforms`.
-default = ["ipv4", "all-platforms"]
+default = ["ipv4", "heap-cache", "all-platforms"]
 all-platforms = ["base-kernel-system/all-platforms"]
 # IPv4, with ARP, ICMP and DHCP; without it, an image handles IPv6 alone, refusing IPv4's addresses (see `base-kernel-net`).
 ipv4 = ["base-kernel-net/ipv4", "base-kernel-system/ipv4"]
@@ -30,13 +30,16 @@ virtio-net = ["base-kernel-system/virtio-net"]
 virtio-modern = ["base-kernel-system/virtio-modern"]
 virtio-legacy = ["base-kernel-system/virtio-legacy"]
 gvnic = ["base-kernel-system/gvnic"]
+# Each CPU's cache of free memory blocks, which the kernel parameter `heap-cache=` tunes or turns off, and its counts, for tuning it (see `base-kernel-system`).
+heap-cache = ["base-kernel-system/heap-cache"]
+heap-statistics = ["base-kernel-system/heap-statistics"]
 # The sampling profiler (see `base-kernel-system`'s `profile`), which `examples/bench.rs` serves.
 profiler = ["base-kernel-system/profiler"]
 # Platforms, as `base-kernel-system` defines them.
-platform-qemu = ["ipv4", "base-kernel-system/platform-qemu"]
-platform-firecracker = ["ipv4", "base-kernel-system/platform-firecracker"]
-platform-cloud-hypervisor = ["ipv4", "base-kernel-system/platform-cloud-hypervisor"]
-platform-gce = ["ipv4", "base-kernel-system/platform-gce"]
+platform-qemu = ["ipv4", "heap-cache", "base-kernel-system/platform-qemu"]
+platform-firecracker = ["ipv4", "heap-cache", "base-kernel-system/platform-firecracker"]
+platform-cloud-hypervisor = ["ipv4", "heap-cache", "base-kernel-system/platform-cloud-hypervisor"]
+platform-gce = ["ipv4", "heap-cache", "base-kernel-system/platform-gce"]
 
 [dependencies]
 # base-scheduler's main branch, until a release builds Native without its readiness selector.

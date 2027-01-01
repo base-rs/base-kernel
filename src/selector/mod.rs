@@ -70,6 +70,7 @@ impl Wake for DriverShared {
 
     fn wake_by_ref(self: &Arc<Self>) {
         // Sequentially consistent with the worker's `thread` registration and its check of `woken`: either the worker sees `woken`, or this sees the thread to unpark.
+        // Loom models this wake and the turn's park (`selector_waker` in `crates/thread/src/park/loom.rs`): update it with either.
         self.woken.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.get() {
             scheduler::unpark(thread);
@@ -358,6 +359,7 @@ impl SelectorWorker for KernelWorker {
         // The selector's timers that are due: their tasks are work, which the turn returns to.
         let (fired, timer) = shared.timers.fire(now, self.index);
         // A wake after this, as the shards are polled, unparks the worker too, which makes `park` return at once.
+        // Loom models this take of `woken`, the park and the clearing after it (`selector_waker` in `crates/thread/src/park/loom.rs`): update it with them.
         let woken = shared.woken.swap(false, Ordering::SeqCst);
         let waiting = !(fired || woken || timeout == Some(Duration::ZERO));
         // Polled and, if the worker is to park, the interrupts asked for in the same hold of each shard's lock.

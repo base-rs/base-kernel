@@ -1,0 +1,19 @@
+[package]
+name = "base-kernel-heap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/base-rs/base-kernel"
+description = "base-kernel's per-CPU cache of free memory blocks: no_std and independent of the kernel, so that it builds and tests on the host."
+readme = "readme.md"
+include = ["src/**", "Cargo.toml", "readme.md", "license.md"]
+
+[dependencies]
+
+# Kani's proofs (`src/kani.rs`), with `cargo kani` from this directory: `SizeClass::of`'s contract, proved and then used in its place, and stubs of `Cache::release` and `List::pop`.
+[package.metadata.kani]
+unstable = { function-contracts = true, stubbing = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

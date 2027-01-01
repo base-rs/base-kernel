@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 jobs:
-  # The host: the protocols of `base-kernel-net` and the task package. The kernel compiles to nothing off its target, so the `kernel` job tests it.
+  # The host: the protocols of `base-kernel-net` and `base-kernel-thread`, and the task package. The kernel compiles to nothing off its target, so the `kernel` job tests it.
   test:
     # arm64: the host's protocol tests and the task package, on weakly ordered hardware.
     runs-on: ubuntu-24.04-arm
@@ -38,6 +38,59 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
           cargo test --workspace --locked --no-default-features
+
+  # Loom's models of `base-kernel-thread`, the protocols by which the kernel's threads block and are woken: every interleaving of a few threads within the bound on preemptions each model sets, which takes about a minute.
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: --cfg loom
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: clippy
+          cache-shared-key: loom-v1
+      # The tests alone: under `cfg(loom)` the crate's atomics are Loom's, a dev-dependency.
+      - run: cargo clippy --package base-kernel-thread --tests --locked -- -D warnings
+      - name: Run every model
+        run: |
+          # As many as the crate's Loom modules declare tests, so that a filter or a `cfg` that leaves a model out fails the job rather than passing it.
+          expected=$(cat crates/thread/src/*/loom.rs | grep -c '^#\[test\]$')
+          listed=$(cargo test --release --package base-kernel-thread --lib --locked 'loom::' -- --list | grep -c ': test$')
+          echo "$listed models listed, of $expected declared"
+          test "$expected" -gt 0 && test "$listed" -eq "$expected"
+          cargo test --release --package base-kernel-thread --lib --locked 'loom::'
+
+  # Kani's proofs, in each package's `kani.rs` files: of `base-kernel-heap`, that its size classes are in range and have valid layouts, as its unchecked indexing and Talc's freeing by layout rely on, and that a cache hands out and gives back each block once. Each takes under a minute.
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # The packages with proofs, by directory, space-separated: Kani reads each one's flags, its `[package.metadata.kani]`, from the directory it runs in.
+      KANI_PACKAGES: crates/heap
+    steps:
+      - uses: actions/checkout@v7
+      # `cargo kani` reads the workspace with the toolchain `rust-toolchain.toml` pins, and verifies with its own.
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Install Kani
+        uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: '0.69.0'
+          args: --version
+      - name: Run every proof
+        # With `pipefail`, so that a failing proof fails the step through `tee`.
+        shell: bash
+        run: |
+          for package in $KANI_PACKAGES; do
+            # As many as the package's `kani.rs` files declare, indented in a nested module or not, so that a filter or a `cfg` that leaves a proof out fails the job rather than passing it.
+            expected=$(find "$package/src" -name kani.rs -exec cat {} + | grep -c '^[[:space:]]*#\[kani::proof')
+            (cd "$package" && cargo kani --output-format terse) | tee "$RUNNER_TEMP/kani.log"
+            verified=$(sed -n 's/^Complete - \([0-9]*\) successfully verified harnesses, 0 failures, .*/\1/p' "$RUNNER_TEMP/kani.log")
+            echo "$package: ${verified:-0} proofs verified, of $expected declared"
+            test "$expected" -gt 0 && test "$verified" = "$expected"
+          done
 
   # The kernel on its target: Clippy, then every example booted in QEMU with KVM, including answering pings on a tap device.
   kernel:
@@ -75,6 +128,9 @@ jobs:
       # The profiler, which no platform builds: alone, and with GCE's.
       - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features profiler -- -D warnings
       - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features platform-gce,profiler -- -D warnings
+      # The heap cache's counts, which no platform builds: alone, and with the profiler, whose report shows them. Images without the cache are those of `all-platforms` alone above, and without a network driver below.
+      - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features heap-statistics -- -D warnings
+      - run: cargo clippy --target x86_64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features heap-statistics,profiler -- -D warnings
       - name: Check each platform's image, built for it alone
         run: |
           for platform in qemu firecracker cloud-hypervisor gce; do
@@ -114,6 +170,8 @@ jobs:
         run: |
           cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features profiler -- -D warnings
           cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --no-default-features --features platform-gce,profiler -- -D warnings
+      - name: Lint the heap cache's counts, in the profiler's report too
+        run: cargo clippy --target aarch64-unknown-hermit --package base-kernel-system --package base-kernel --lib --examples --tests --locked --features heap-statistics,profiler -- -D warnings
       - name: Boot the examples and conformance suites built for aarch64
         run: ./test.sh --release --aarch64
 
@@ -174,7 +232,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, kernel, kernel-aarch64, minimum-rust, license, releases]
+    needs: [test, loom, kani, kernel, kernel-aarch64, minimum-rust, license, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

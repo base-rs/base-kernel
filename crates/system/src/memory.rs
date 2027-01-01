@@ -1,4 +1,5 @@
 // Released under the MIT License.
+// Copyright, 2026, by Elijah McPherson.
 // Copyright, 2026, by Samuel Williams.
 
 //! Physical memory: one identity map, built once on the boot CPU, and the heap.
@@ -13,9 +14,14 @@ use crate::arch::paging::{self, Memory};
 use crate::boot_info::{BootInfo, MemoryRegion};
 use crate::padded::Padded;
 use core::alloc::Layout;
-use core::ptr::{self, NonNull};
+use core::ptr;
+#[cfg(not(feature = "heap-cache"))]
+use core::ptr::NonNull;
 use spin::Mutex;
 use talc::{DefaultBinning, base::Talc, source::Manual};
+
+#[cfg(feature = "heap-cache")]
+pub(crate) mod cache;
 
 const PAGE_SIZE: u64 = 4096;
 const LARGE_PAGE: u64 = 2 << 20;
@@ -56,6 +62,26 @@ unsafe impl Send for Heap {}
 #[used]
 static HEAP: Padded<Mutex<Heap>> = Padded(Mutex::new(Heap(Talc::new(Manual))));
 
+/// The memory given to the heap, in bytes, its arenas together, which no block it allocates is larger than: so that no CPU is asked for its cached blocks for a larger one (`cache::allocate_from_heap`). Added to by the boot CPU alone, before any other starts.
+#[cfg(feature = "heap-cache")]
+static HEAP_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The memory given to the heap, as `HEAP_BYTES` says.
+#[cfg(feature = "heap-cache")]
+pub(crate) fn heap_bytes() -> usize {
+    HEAP_BYTES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count `bytes` given to the heap (`HEAP_BYTES`).
+#[cfg(feature = "heap-cache")]
+fn claimed(bytes: usize) {
+    HEAP_BYTES.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Without the cache, nothing counts the heap's memory.
+#[cfg(not(feature = "heap-cache"))]
+fn claimed(_bytes: usize) {}
+
 /// A small arena in the image, for what is allocated before `init`: on aarch64, the device tree, which the console and the memory map are read from, is parsed into vectors first. In the image, so that `init` does not claim it again.
 #[cfg(target_arch = "aarch64")]
 #[repr(C, align(4096))]
@@ -68,16 +94,25 @@ static BOOT_ARENA: crate::BootCell<BootArena> = crate::BootCell::new(BootArena([
 static BOOT_ARENA_CLAIMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Give the heap the boot arena, once, for allocations before `init`.
+/// Give the heap the boot arena, once, for allocations before `init`; then, booted with a device tree, fix the heap cache's limit from the tree's `bootargs` (`configure_cache`), read in a parse of the tree whose vectors, the arena's first blocks, are freed before the limit is fixed, so that no block allocated before it outlives it. Booted through UEFI, the command line comes with the start information, and `init` fixes the limit, before the heap has any block.
 #[cfg(target_arch = "aarch64")]
 pub fn claim_boot_arena() {
     if !BOOT_ARENA_CLAIMED.swap(true, core::sync::atomic::Ordering::Relaxed) {
         // SAFETY: The arena is the image's, used by nothing else, and claimed once.
-        unsafe {
+        if unsafe {
             HEAP.lock()
                 .0
                 .claim(BOOT_ARENA.get().cast(), core::mem::size_of::<BootArena>())
-        };
+        }
+        .is_some()
+        {
+            claimed(core::mem::size_of::<BootArena>());
+        }
+        #[cfg(feature = "heap-cache")]
+        if let Some(command_line) = crate::arch::device_tree_command_line() {
+            // SAFETY: On the boot CPU, as the first claim is, before any other starts; the parse's vectors, the heap's only blocks, were freed as it returned.
+            unsafe { configure_cache(command_line) };
+        }
     }
 }
 
@@ -106,6 +141,14 @@ pub fn image() -> (u64, u64) {
 /// # Safety
 /// Call once, on the boot CPU, before any other CPU starts or the heap is used.
 pub unsafe fn init(info: &BootInfo) -> Result<(), &'static str> {
+    // Before the heap has any RAM, and so any block, but those of the boot arena's, if it fixed the limit first; and said so, the console up, before the RAM the command line may lie in is the heap's.
+    // SAFETY: Upheld by the caller.
+    unsafe { configure_cache(info.command_line) };
+    // SAFETY: Once, on the boot CPU, after `configure_cache`, and before the heap has the RAM.
+    #[cfg(feature = "heap-cache")]
+    unsafe {
+        cache::report();
+    }
     // RAM, and the first 4 GiB, which hold the devices below 4 GiB. Device memory elsewhere is mapped when its device is found.
     let end = info
         .memory_map
@@ -143,6 +186,7 @@ pub unsafe fn init(info: &BootInfo) -> Result<(), &'static str> {
         }
     }
     drop(heap);
+    claimed(total as usize);
     if total == 0 {
         return Err("the memory map has no usable RAM for the heap");
     }
@@ -301,6 +345,7 @@ pub fn map_device(physical: u64, size: u64) -> Result<(), &'static str> {
 }
 
 /// Allocate from the heap; null when it is exhausted.
+#[cfg(not(feature = "heap-cache"))]
 pub fn allocate(layout: Layout) -> *mut u8 {
     if layout.size() == 0 {
         return ptr::without_provenance_mut(layout.align());
@@ -311,6 +356,7 @@ pub fn allocate(layout: Layout) -> *mut u8 {
 
 /// # Safety
 /// `pointer` must have been allocated with `layout` and not freed.
+#[cfg(not(feature = "heap-cache"))]
 pub unsafe fn deallocate(pointer: *mut u8, layout: Layout) {
     if layout.size() != 0 && !pointer.is_null() {
         // SAFETY: Upheld by the caller.
@@ -320,6 +366,7 @@ pub unsafe fn deallocate(pointer: *mut u8, layout: Layout) {
 
 /// # Safety
 /// As for `deallocate`; `new_size` must be nonzero.
+#[cfg(not(feature = "heap-cache"))]
 pub unsafe fn reallocate(pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
     if layout.size() != 0 {
         // SAFETY: Upheld by the caller.
@@ -343,6 +390,34 @@ pub unsafe fn reallocate(pointer: *mut u8, layout: Layout, new_size: usize) -> *
         }
     }
     new
+}
+
+#[cfg(feature = "heap-cache")]
+pub use cache::{allocate, deallocate, reallocate};
+
+/// Fix the heap cache's limit from the kernel parameters in `command_line` (`cache::configure`).
+///
+/// # Safety
+/// As for `cache::configure`: on the boot CPU, before any other starts, and before the heap holds any block that outlives the call.
+#[cfg(feature = "heap-cache")]
+unsafe fn configure_cache(command_line: &'static [u8]) {
+    // SAFETY: Upheld by the caller.
+    unsafe { cache::configure(command_line) };
+}
+
+/// Without the heap cache built in, say that a `heap-cache=` other than `off` is ignored, as `ip=` is without IPv4.
+///
+/// # Safety
+/// None: as the cached build's, for one call.
+#[cfg(not(feature = "heap-cache"))]
+unsafe fn configure_cache(command_line: &[u8]) {
+    if let Some(value) = base_kernel_heap::parameter(command_line).filter(|value| *value != b"off")
+    {
+        crate::kprintln!(
+            "base-kernel: the heap cache is not built in; ignoring heap-cache={}",
+            value.escape_ascii()
+        );
+    }
 }
 
 /// The kernel heap as Rust's global allocator, for the application to install with `#[global_allocator]`.

@@ -1,6 +1,6 @@
 // Released under the MIT License.
 // Copyright, 2026, by Elijah McPherson.
-// Copyright, 2026, by Samuel Williams.
+// Copyright, 2026-2027, by Samuel Williams.
 
 //! One connection's state machine (RFC 9293, section 3.10), with copying send and receive buffers.
 //!
@@ -141,7 +141,7 @@ pub struct Connection {
     window: usize,
     /// The largest window the peer has offered.
     largest_window: usize,
-    /// The end of the last short segment sent, for Nagle's algorithm.
+    /// The end of the last short segment sent, for Nagle's algorithm, until it is acknowledged: forgotten then, so that it never falls half the sequence space behind, where it would read as ahead.
     short_end: Option<Sequence>,
     /// SND.WL1 and SND.WL2: the segment that last updated the window.
     window_sequence: Sequence,
@@ -618,10 +618,12 @@ impl Connection {
         let read = (self.read_total - self.space_since.1) as usize;
         if read > self.space {
             let mut wanted = 2 * read + 16 * self.segment_size;
-            if let Some(more) =
-                (2 * wanted.min(BUFFER_LIMIT) * (read - self.space)).checked_div(self.space)
+            // Saturating: a peer can stretch the round trip measured, by when it sends segments without timestamps, so that what is read in one may be any amount; and only up to `BUFFER_LIMIT` counts.
+            if let Some(more) = (2 * wanted.min(BUFFER_LIMIT))
+                .saturating_mul(read - self.space)
+                .checked_div(self.space)
             {
-                wanted += more;
+                wanted = wanted.saturating_add(more);
             }
             self.receive_wanted = self.receive_wanted.max(wanted.min(BUFFER_LIMIT));
             self.space = read;
@@ -890,6 +892,7 @@ impl Connection {
     }
 
     /// Whether a SYN may reopen this connection's addresses: a SYN beyond its sequence numbers, while it waits out TIME-WAIT (RFC 6191).
+    // SECURITY: The SYN's sequence number may be any, and is ordered against `receive_next`, which compares numbers only within half the sequence space: one fewer than 2^31 beyond it is beyond it, and one exactly 2^31 away is not, which is safe, as that SYN is refused as one behind is, and the connection waits out TIME-WAIT.
     pub fn accepts_new_syn(&self, segment: &Header) -> bool {
         self.state == State::TimeWait
             && segment.flags.contains(Flags::SYN)
@@ -997,6 +1000,7 @@ impl Connection {
             return;
         }
         if self.state == State::SynReceived {
+            // SECURITY: Exact, though it orders the peer's number (`receive_acknowledgment`).
             if !(segment.acknowledgment > self.unacknowledged
                 && segment.acknowledgment <= self.high)
             {
@@ -1013,6 +1017,7 @@ impl Connection {
             return;
         }
         // The timestamp of an accepted segment that reaches the window's left edge is the latest, which acknowledgments echo (section 4.3), as long as it is no older than the last, or that has expired.
+        // SECURITY: Exact while acknowledgments are sent, though it orders the peer's number (`receive_acknowledgment`).
         if let Some(timestamp) = segment.options.timestamp.filter(|_| self.timestamps)
             && segment.sequence <= self.last_acknowledgment
             && (!self.recent_valid(now) || (timestamp.value.wrapping_sub(self.recent) as i32) >= 0)
@@ -1026,6 +1031,7 @@ impl Connection {
     fn receive_in_syn_sent(&mut self, segment: &Header, now: u64) {
         let flags = segment.flags;
         let acknowledgment = segment.acknowledgment;
+        // SECURITY: Exact, though it orders the peer's number (`receive_acknowledgment`).
         let acceptable = acknowledgment > self.initial_send && acknowledgment <= self.high;
         if flags.contains(Flags::ACK) && !acceptable {
             if !flags.contains(Flags::RST) {
@@ -1074,6 +1080,7 @@ impl Connection {
             .partition_point(|&(start, _)| start <= acknowledgment);
         self.sacked.drain(..behind);
         self.retransmitted_to = self.retransmitted_to.max(acknowledgment);
+        self.short_end = self.short_end.filter(|&end| end > acknowledgment);
         if self
             .recover
             .is_some_and(|recover| acknowledgment >= recover)
@@ -1200,6 +1207,7 @@ impl Connection {
     /// Handle an acceptable segment's acknowledgment and window. Returns whether to go on to its payload.
     fn receive_acknowledgment(&mut self, segment: &Header, payload: &[u8], now: u64) -> bool {
         let acknowledgment = segment.acknowledgment;
+        // SECURITY: These checks order the peer's acknowledgment, which may be any number, against `high` and `unacknowledged`, though the order compares numbers only within half the sequence space. They are exact: together they take an acknowledgment exactly when it is from `largest_window` before `unacknowledged` up to `high`, as what is in flight, at most `BUFFER_LIMIT` and a FIN, and the largest window, at most `u16::MAX << 14`, are together less than half the space. So are the handshake's checks of its acknowledgment, in `receive` and `receive_in_syn_sent`, against a flight of one sequence number, the SYN; and, once an acknowledgment is taken, its comparisons with `recovery`, `recover`, `timed_out_to`, the sample's end and `short_end`, which are within what was sent, as each is forgotten once acknowledged; and HyStart's with the end of its round, which is left behind only in congestion avoidance, as every return to slow start goes through `reduce`, which resets HyStart. The window's update compares the segment's numbers with those of the segment that last updated it, which decides only whether the peer's own window is taken; `receive_payload` orders only a segment that `acceptable` found in the window, by `within`; and the update of TS.Recent orders such a segment's number against `last_acknowledgment`, which is within half the space of `receive_next` while acknowledgments are sent (#120). A SACK block's two edges are not ordered, but checked as distances (`take_sack`); and `accepts_new_syn` has its own comment.
         if acknowledgment > self.high {
             // It acknowledges something not yet sent.
             self.acknowledge_invalid(now);
@@ -1272,7 +1280,8 @@ impl Connection {
                 && (!self.sack || segment.options.sack.is_empty()));
         if duplicate {
             // The third, or with SACK enough data held beyond the first unacknowledged byte, means it is lost, unless that is from before the last recovery or timeout (RFC 6582, section 3.2; RFC 6675, section 5); during recovery without SACK, each one means a segment has left the network.
-            self.duplicates += 1;
+            // Saturating: only new data acknowledged or a timeout resets the count, and a peer that keeps the timeout from coming (#122) can send duplicates for as long as it likes.
+            self.duplicates = self.duplicates.saturating_add(1);
             if self.recovery.is_some() {
                 if !self.sack {
                     self.congestion_window += segment_size;
@@ -1344,6 +1353,7 @@ impl Connection {
         if receiving && !payload.is_empty() {
             let mut sequence = segment.sequence;
             let mut data = payload;
+            // SECURITY: Exact, though it orders the peer's number, which `acceptable` found in the window (`receive_acknowledgment`).
             if sequence < self.receive_next {
                 let skip = (self.receive_next - sequence) as usize;
                 data = &data[skip.min(data.len())..];
@@ -1410,6 +1420,7 @@ impl Connection {
                 self.close_deadline = Some(now + TIME_WAIT);
             }
         }
+        // SECURITY: Data held beyond a FIN that arrives after it is reassembled past the FIN, which is then never taken (#123). This is not a weakness: only a peer that sends data beyond its own FIN brings it about, and only its own stream, which it could as well have sent so, is affected; nothing grows or panics.
         if !self.fin_received && self.fin_at == Some(self.receive_next) {
             self.receive_next = self.receive_next + 1;
             self.fin_received = true;
@@ -1517,8 +1528,11 @@ impl Connection {
     /// Take an acknowledgment's SACK blocks into the scoreboard: those beyond `unacknowledged` and within what was sent; others, from a duplicate's report (RFC 2883), a reordered acknowledgment, or a confused or hostile peer, are ignored. Returns how many sequence numbers they newly acknowledged.
     fn take_sack(&mut self, blocks: &SackBlocks) -> usize {
         let mut newly = 0;
+        let sent = self.high - self.unacknowledged;
         for (start, end) in blocks.iter() {
-            if self.unacknowledged < start && start < end && end <= self.high {
+            // As distances from `unacknowledged`, not by the order of sequence numbers, which compares two only within half the sequence space: a block whose edges are each within half of it from `unacknowledged`, `high` and each other may still span more than half, as `unacknowledged < start && start < end && end <= high` let through, and the scoreboard, out of order, would have `mark_sacked` slice backwards, and panic.
+            let (from, to) = (start - self.unacknowledged, end - self.unacknowledged);
+            if 0 < from && from < to && to <= sent {
                 newly += self.mark_sacked(start, end);
             }
         }
@@ -1880,9 +1894,7 @@ impl Connection {
                 let tail = length % self.segment_size;
                 if length > self.segment_size
                     && tail > 0
-                    && !(length == available
-                        && (self.nodelay
-                            || self.short_end.is_none_or(|end| end <= self.unacknowledged)))
+                    && !(length == available && (self.nodelay || self.short_end.is_none()))
                 {
                     length -= tail;
                 }
@@ -1915,10 +1927,7 @@ impl Connection {
                     break;
                 }
                 // Nagle's algorithm (RFC 896), in Minshall's variant, as on Linux: a short segment waits while an earlier short segment is unacknowledged.
-                if short
-                    && !self.nodelay
-                    && self.short_end.is_some_and(|end| end > self.unacknowledged)
-                {
+                if short && !self.nodelay && self.short_end.is_some() {
                     break;
                 }
                 let mut flags = Flags::ACK;
