@@ -6,7 +6,7 @@ The kernel has one heap behind one lock. Each CPU keeps the blocks it frees in a
 
 The crate is `no_std` and does not depend on the kernel, so it builds and tests on any host. The kernel supplies the heap by implementing the `Source` trait.
 
-[Kani](https://model-checking.github.io/kani/) proves that every layout's size class is in range and fits it, that every class's layout is valid and its own, as the cache's unchecked indexing and the heap's freeing by layout rely on, and that a cache hands out and gives back each block once (`src/kani.rs`). With Kani 0.69.0 installed (`cargo install --locked kani-verifier --version 0.69.0`, then `cargo kani setup`), run them from this directory, where Kani reads its flags from `Cargo.toml`:
+[Kani](https://model-checking.github.io/kani/) proves that a layout has a size class exactly when it is neither too large, too aligned nor of no size, that the class is in range and fits it, and that every class's layout is valid and its own, as the cache's unchecked indexing and the heap's freeing by layout rely on; and, for a cache of the classes of 128 KiB and 10 KiB, that allocating and freeing hand out and give back each block once, with the cases of `release` that `src/kani.rs` lists for them and for the class of 16 bytes, whose list of 256 blocks goes back in two rounds. With Kani 0.69.0 installed (`cargo install --locked kani-verifier --version 0.69.0`, then `cargo kani setup`), run them from this directory, where Kani reads its flags from `Cargo.toml`:
 
 ```bash
 cargo kani

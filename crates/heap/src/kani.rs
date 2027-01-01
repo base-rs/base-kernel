@@ -1,11 +1,17 @@
 // Released under the MIT License.
 // Copyright, 2027, by Samuel Williams.
 
-//! Kani's proofs that every size class is in range and has a valid layout that fits what it is the class of, as the cache's unchecked indexing and Talc's freeing by layout rely on, and that a cache hands out and gives back each block once.
+//! Kani's proofs that every size class is in range and has a valid layout that fits what it is the class of, as the cache's unchecked indexing and Talc's freeing by layout rely on, and that a cache of the classes modeled hands out and gives back each block once.
 //!
-//! The cache's proofs start from any state a cache of one class can be in, its list holding blocks it has room for, the caller others and the source the rest, take one step, `allocate`, `deallocate` or `release`, and check that the state is still one, each block had by one of the three: an induction over every sequence of steps. A sequence of symbolic steps from an empty cache, whose `Drop` walks all of its lists, could be checked only to a few steps in many minutes. `trim` and `clear`, and so `Drop`, are proved over every class in any state with `release` replaced by a spy of what each class is asked to give back, and `release` for those counts apart.
+//! The cache's proofs start from a state a cache of one class can be in, its list holding blocks it has room for, the caller others and the source the rest, take one step, `allocate`, `deallocate` or `release`, and check that the state is still one, each block had by one of the three: an induction over sequences of the steps proved. A sequence of symbolic steps from an empty cache, whose `Drop` walks all of its lists, could be checked only to a few steps in many minutes. `trim` and `clear`, and so `Drop`, are proved over every class in any state with `release` replaced by a spy, to ask each class for the count they should; `release` is proved for those counts only as below.
 //!
-//! Kani follows `release`'s loops far faster over a list whose length it knows than over one of any length, for which it unwinds each to its bound, the outer as far as the inner, though it turns at most twice: so `release` is proved from each length in turn, each a path of its own, and `deallocate` into a list with room, which never reaches `release`, with a stub in its place that fails if it is reached. The classes are the largest ordinary one, whose batch is two blocks and list eight, and that of 10 KiB, three and twelve; over the larger, `release` only as a full list's `deallocate` calls it, as each length of twelve takes Kani several seconds. That any class's batch fits the buffers that move it and the list it fills is proved for every class apart.
+//! Kani follows `release`'s loops far faster over a list whose length it knows than over one of any length, for which it unwinds the outer loop as far as the inner, though the outer turns once for a list of up to `MOST_MOVED` blocks and at most twice for the largest, of 256: so each proof of `release` takes known lengths, each a path of its own, and `deallocate` into a list with room, which never reaches `release`, takes any length, with a stub in `release`'s place that fails if it is reached. What is proved, by class:
+//!
+//! - 128 KiB, a batch of two blocks and a list of eight: `allocate` and `deallocate` from any state; `release` of everything, as `clear` asks, and of what is beyond a batch, as `trim` does, from each length; and of half a full list, as `deallocate` does.
+//! - 10 KiB, a batch of three and a list of twelve: `allocate` and `deallocate` from any state, `release` only of half a full list, 6 of 12, as `deallocate` does, as each length of twelve takes Kani several seconds: not `trim`'s or `clear`'s counts.
+//! - 16 bytes, a list of 256, as every class of under 1 KiB has, which `release` gives back in two rounds of up to `MOST_MOVED`: `release` of what is beyond a batch from a full list, and of everything from a list of 129, a block more than a round, with `List::pop` replaced by a counter, so that the rounds, their counts and the length left are proved, not the links.
+//!
+//! That any class's batch fits the buffers that move it and the list it fills is proved for every class apart.
 
 use crate::{
     ALIGNMENT, BATCH_BLOCKS, BATCHES, CLASSES, Cache, FreeBlock, LARGEST, LARGEST_ALIGNED, Limit,
@@ -37,23 +43,27 @@ fn any_class() -> SizeClass {
     SizeClass(kani::any_where(|index| *index < CLASSES))
 }
 
-/// What [`SizeClass::of`] promises: a class below `CLASSES`, whose layout fits `layout` in size and alignment, for every layout that has one, and none for those that are too large, need too much alignment, or have no size.
+/// Whether `layout` has no class: too large, needing too much alignment, or of no size.
+fn excluded(layout: Layout) -> bool {
+    let (size, align) = (layout.size(), layout.align());
+    size == 0 || size > LARGEST || align > ALIGNMENT && size.max(align) > LARGEST_ALIGNED
+}
+
+/// What [`SizeClass::of`] promises: no class exactly for the layouts `excluded` names, and for every other a class below `CLASSES`, whose layout fits it in size and alignment.
 pub(crate) fn is_class_of(layout: Layout, class: Option<SizeClass>) -> bool {
     let (size, align) = (layout.size(), layout.align());
-    match class {
-        Some(class) => {
+    let excluded = excluded(layout);
+    class.is_none() == excluded
+        && class.is_none_or(|class| {
+            // In range first, as a stub's class may be any value, whose layout would overflow.
             class.0 < CLASSES && {
                 let block = class.layout();
                 block.size() >= size && block.align() >= align
             }
-        }
-        None => {
-            size == 0 || size > LARGEST || align > ALIGNMENT && size.max(align) > LARGEST_ALIGNED
-        }
-    }
+        })
 }
 
-/// Every layout's class, if it has one, is in range, so that `index`'s `assert_unchecked` holds, and its block fits the layout, so that the cache hands out a block large and aligned enough.
+/// Every layout has a class exactly when it is neither too large, too aligned, nor of no size, and that class is in range, so that `index`'s `assert_unchecked` holds, and its block fits the layout, so that the cache hands out a block large and aligned enough.
 #[kani::proof_for_contract(SizeClass::of)]
 fn size_class_of_every_layout() {
     let _ = SizeClass::of(any_layout());
@@ -128,16 +138,18 @@ fn any_limit() -> Limit {
     }
 }
 
-/// Under any limit, every layout's class, if the limit caches it, is in range, as `caches` and so `index`'s `assert_unchecked` need, and its block fits the layout: from `SizeClass::of`'s contract alone, which a stub that returns any class it allows stands in for.
+/// Under any limit, every layout's class, if the limit caches it, is in range, as `caches` and so `index`'s `assert_unchecked` need, and its block fits the layout, and a layout without a class has none cached: from `SizeClass::of`'s contract alone, which a stub that returns any class it allows stands in for.
 #[kani::proof]
 #[kani::stub_verified(SizeClass::of)]
 fn limit_class_of_every_layout() {
     let layout = any_layout();
-    if let Some(class) = any_limit().class(layout) {
+    let class = any_limit().class(layout);
+    if let Some(class) = class {
         assert!(class.0 < CLASSES);
         let block = class.layout();
         assert!(block.size() >= layout.size() && block.align() >= layout.align());
     }
+    assert!(!excluded(layout) || class.is_none());
 }
 
 /// Under any limit, a block kept in place is of a class cached for both layouts, so that it keeps its class's layout and fits the new one, and one resized in place is of neither, as the shared allocator's own, with a size.
@@ -497,7 +509,7 @@ const TEN_KIB_CLASS: usize = match SizeClass::of(Layout::new::<[u8; 10 << 10]>()
     None => unreachable!(),
 };
 
-/// In place of `Cache::release` where no state reaches it: so that Kani proves that, rather than following `release` over a list of any length.
+/// In place of `Cache::release` where no state reaches it: so that Kani proves that, rather than following `release` over a list whose length is symbolic.
 #[allow(
     dead_code,
     reason = "Kani calls it in place of `Cache::release`, as rustc cannot see."
@@ -510,7 +522,7 @@ fn release_unreached<S: Source, R: Record>(
     unreachable!("a list with room released blocks");
 }
 
-/// Releasing `count(cached)` blocks, if it is some, from a list of the class `index` of any length, `cached`. Each length is a path of its own, which returns when it is done, so that Kani follows each from the state before the first, rather than from the state every earlier one left.
+/// Releasing `count(cached)` blocks, if it is some, from a list of the class `index` of each length `cached` it can hold, empty to full. Each length is a path of its own, which returns when it is done, so that Kani follows each from the state before the first, rather than from the state every earlier one left.
 fn any_release<const SLOTS: usize>(index: usize, count: impl Fn(usize) -> Option<usize>) {
     let most = SizeClass(index).most();
     for cached in 0..most {
@@ -581,6 +593,100 @@ fn cache_frees_into_a_list_of_twelve_with_room() {
 #[kani::unwind(14)]
 fn cache_frees_into_a_full_list_of_twelve() {
     deallocate::<13>(TEN_KIB_CLASS, SizeClass(TEN_KIB_CLASS).most());
+}
+
+/// How many blocks the list `counting_pop` pops holds.
+static mut LENGTH: usize = 0;
+
+/// In place of `List::pop`, so that a list of hundreds of blocks costs Kani no memory: pops one of `LENGTH` blocks, the list's first block none once it is empty, counting the list's room as `pop` does.
+#[allow(
+    dead_code,
+    reason = "Kani calls it in place of `List::pop`, as rustc cannot see."
+)]
+fn counting_pop(list: &mut List) -> Option<NonNull<u8>> {
+    // SAFETY: The proofs run on one thread, and nothing else refers to it.
+    let length = unsafe { &mut *core::ptr::addr_of_mut!(LENGTH) };
+    assert_eq!(list.first.is_some(), *length > 0);
+    if *length == 0 {
+        return None;
+    }
+    *length -= 1;
+    if *length == 0 {
+        list.first = None;
+    }
+    list.room += 1;
+    Some(NonNull::dangling())
+}
+
+/// A source that counts the rounds in which a cache gives blocks back, and checks that each is of one block to `MOST_MOVED`, every one but the last of `MOST_MOVED`.
+struct Rounds {
+    rounds: Cell<usize>,
+    given: Cell<usize>,
+    last: Cell<usize>,
+}
+
+// SAFETY: It hands out no blocks, and touches none it is given.
+unsafe impl Source for Rounds {
+    fn allocate(&self, _class: SizeClass, _blocks: &mut [NonNull<u8>]) -> usize {
+        unreachable!("a release took blocks")
+    }
+
+    unsafe fn deallocate(&self, _class: SizeClass, blocks: &[NonNull<u8>]) {
+        assert!(0 < blocks.len() && blocks.len() <= MOST_MOVED);
+        assert!(
+            self.rounds.get() == 0 || self.last.get() == MOST_MOVED,
+            "a round after one that was not full"
+        );
+        self.rounds.set(self.rounds.get() + 1);
+        self.given.set(self.given.get() + blocks.len());
+        self.last.set(blocks.len());
+    }
+}
+
+/// Releasing `count` blocks from a list of `cached` of the smallest class, which holds 256, twice `MOST_MOVED`, gives back as many as the list holds, at most, in as few rounds as fit, and leaves the rest.
+fn release_in_rounds(cached: usize, count: usize) {
+    let class = SizeClass(0);
+    let mut cache = const {
+        Cache::new(
+            Rounds {
+                rounds: Cell::new(0),
+                given: Cell::new(0),
+                last: Cell::new(0),
+            },
+            (),
+        )
+    };
+    let list = &mut cache.lists[0];
+    list.room -= cached;
+    list.first = (cached > 0).then(NonNull::dangling);
+    // SAFETY: The proofs run on one thread, and nothing else refers to it.
+    unsafe { *core::ptr::addr_of_mut!(LENGTH) = cached };
+    cache.release(class, count);
+    let given = cached.min(count);
+    assert_eq!(cache.source.given.get(), given);
+    assert_eq!(cache.source.rounds.get(), given.div_ceil(MOST_MOVED));
+    // SAFETY: As above.
+    assert_eq!(unsafe { *core::ptr::addr_of!(LENGTH) }, cached - given);
+    assert_eq!(cache.held(class), cached - given);
+    core::mem::forget(cache);
+}
+
+/// `clear`'s release from the smallest class's list, of 256 blocks at most, twice `MOST_MOVED`, as every class of under 1 KiB has, holding a block more than a round: a full round, then one of the last block, which ends as the list does, the list's blocks counted by a stub of `List::pop` rather than linked. Each such proof follows every block through `release`, at about a fifth of a second a block, so that this takes one length, and the next, of a full list, one count.
+#[kani::proof]
+#[kani::unwind(130)]
+#[kani::stub(List::pop, counting_pop)]
+fn cache_releases_all_of_a_list_of_129_in_two_rounds() {
+    release_in_rounds(MOST_MOVED + 1, usize::MAX);
+}
+
+/// `trim`'s release from the smallest class's full list of 256 blocks, of all but a batch of 64: a full round, then one of what is left to give, 64, leaving a batch.
+#[kani::proof]
+#[kani::unwind(130)]
+#[kani::stub(List::pop, counting_pop)]
+fn cache_releases_beyond_a_batch_of_a_full_list_of_256_in_two_rounds() {
+    let (most, batch) = (SizeClass(0).most(), SizeClass(0).batch());
+    assert_eq!((most, batch), (2 * MOST_MOVED, 64));
+    release_in_rounds(most, most - batch);
 }
 
 /// A new cache's lists are empty, each with room for its class's most blocks.

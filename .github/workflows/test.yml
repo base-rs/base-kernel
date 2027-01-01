@@ -84,8 +84,8 @@ jobs:
         shell: bash
         run: |
           for package in $KANI_PACKAGES; do
-            # As many as the package's `kani.rs` files declare, so that a filter or a `cfg` that leaves a proof out fails the job rather than passing it.
-            expected=$(find "$package/src" -name kani.rs -exec cat {} + | grep -c '^#\[kani::proof')
+            # As many as the package's `kani.rs` files declare, indented in a nested module or not, so that a filter or a `cfg` that leaves a proof out fails the job rather than passing it.
+            expected=$(find "$package/src" -name kani.rs -exec cat {} + | grep -c '^[[:space:]]*#\[kani::proof')
             (cd "$package" && cargo kani --output-format terse) | tee "$RUNNER_TEMP/kani.log"
             verified=$(sed -n 's/^Complete - \([0-9]*\) successfully verified harnesses, 0 failures, .*/\1/p' "$RUNNER_TEMP/kani.log")
             echo "$package: ${verified:-0} proofs verified, of $expected declared"
