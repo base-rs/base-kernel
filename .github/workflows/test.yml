@@ -62,6 +62,36 @@ jobs:
           test "$expected" -gt 0 && test "$listed" -eq "$expected"
           cargo test --release --package base-kernel-thread --lib --locked 'loom::'
 
+  # Kani's proofs, in each package's `kani.rs` files: of `base-kernel-heap`, that its size classes are in range and have valid layouts, as its unchecked indexing and Talc's freeing by layout rely on, and that a cache hands out and gives back each block once. Each takes under a minute.
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # The packages with proofs, by directory, space-separated: Kani reads each one's flags, its `[package.metadata.kani]`, from the directory it runs in.
+      KANI_PACKAGES: crates/heap
+    steps:
+      - uses: actions/checkout@v7
+      # `cargo kani` reads the workspace with the toolchain `rust-toolchain.toml` pins, and verifies with its own.
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Install Kani
+        uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: '0.69.0'
+          args: --version
+      - name: Run every proof
+        # With `pipefail`, so that a failing proof fails the step through `tee`.
+        shell: bash
+        run: |
+          for package in $KANI_PACKAGES; do
+            # As many as the package's `kani.rs` files declare, so that a filter or a `cfg` that leaves a proof out fails the job rather than passing it.
+            expected=$(find "$package/src" -name kani.rs -exec cat {} + | grep -c '^#\[kani::proof')
+            (cd "$package" && cargo kani --output-format terse) | tee "$RUNNER_TEMP/kani.log"
+            verified=$(sed -n 's/^Complete - \([0-9]*\) successfully verified harnesses, 0 failures, .*/\1/p' "$RUNNER_TEMP/kani.log")
+            echo "$package: ${verified:-0} proofs verified, of $expected declared"
+            test "$expected" -gt 0 && test "$verified" = "$expected"
+          done
+
   # The kernel on its target: Clippy, then every example booted in QEMU with KVM, including answering pings on a tap device.
   kernel:
     runs-on: ubuntu-latest
@@ -202,7 +232,7 @@ jobs:
 
   test-result:
     if: always()
-    needs: [test, loom, kernel, kernel-aarch64, minimum-rust, license, releases]
+    needs: [test, loom, kani, kernel, kernel-aarch64, minimum-rust, license, releases]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
